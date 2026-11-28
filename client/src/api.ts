@@ -139,6 +139,12 @@ export const deleteTemplate = (name: string) => api.delete(`/reports/templates/$
 export const runCleanup = () => api.post('/reports/cleanup');
 export const uploadInspectionDocument = (inspectionId: string, formData: FormData) =>
   api.post(`/inspections/${inspectionId}/upload-doc`, formData, { headers: { 'Content-Type': 'multipart/form-data' } });
+export const getReportLogs = (inspectionId?: string) =>
+  api.get('/reports/logs', { params: inspectionId ? { inspectionId } : {} });
+export const getTemplateStatus = (inspectionId: string, templateName?: string) =>
+  api.get(`/reports/template-status/${inspectionId}`, { params: templateName ? { templateName } : {} });
+export const useDocumentAsTemplate = (inspectionId: string, documentId: string) =>
+  api.post(`/reports/use-document-as-template/${inspectionId}/${documentId}`);
 
 // Admin & Releases
 export const getReleases = () => api.get('/admin/releases');

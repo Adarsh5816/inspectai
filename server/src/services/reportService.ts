@@ -27,7 +27,333 @@ export interface ReportOptions {
   onlyCompleted?: boolean;
 }
 
+export interface TemplateResolutionResult {
+  requestedName: string;
+  resolvedPath: string;
+  resolvedName: string;
+  resolutionMethod: 'EXACT_DOCX' | 'DOC_TO_DOCX_COUNTERPART' | 'NORMALIZED_MATCH' | 'INSPECTION_DOCUMENT' | 'PROJECT_DOCUMENT' | 'FALLBACK';
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  fileSizeBytes: number;
+}
+
+export interface GenerationLogEntry {
+  id: string;
+  timestamp: string;
+  inspectionId: string;
+  reportNumber: string;
+  projectName?: string;
+  customerName?: string;
+  requestedTemplate: string;
+  resolvedTemplate: string;
+  resolvedPath: string;
+  resolutionMethod: string;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  outputFormat: 'docx' | 'pdf';
+  outputPath?: string;
+  outputFilename?: string;
+  outputSizeBytes?: number;
+  durationMs: number;
+  itemsCount: number;
+  activitiesCount: number;
+  photosCount: number;
+  isSuccess: boolean;
+  errorMessage?: string;
+}
+
+const LOGS_FILE = path.join(REPORTS_DIR, 'generation_logs.json');
+
 export class ReportService {
+  private lastResolution: TemplateResolutionResult | null = null;
+  private inMemoryLogs: GenerationLogEntry[] = [];
+
+  getLastResolution(): TemplateResolutionResult | null {
+    return this.lastResolution;
+  }
+
+  async recordGenerationLog(entry: GenerationLogEntry): Promise<void> {
+    try {
+      this.inMemoryLogs.unshift(entry);
+      if (this.inMemoryLogs.length > 300) this.inMemoryLogs.pop();
+
+      let diskLogs: GenerationLogEntry[] = [];
+      if (fs.existsSync(LOGS_FILE)) {
+        try {
+          diskLogs = JSON.parse(fs.readFileSync(LOGS_FILE, 'utf8'));
+        } catch {}
+      }
+      diskLogs.unshift(entry);
+      if (diskLogs.length > 500) diskLogs = diskLogs.slice(0, 500);
+      fs.writeFileSync(LOGS_FILE, JSON.stringify(diskLogs, null, 2), 'utf8');
+    } catch (logErr) {
+      console.warn('[ReportService] Could not persist generation log:', logErr);
+    }
+  }
+
+  async getGenerationLogs(inspectionId?: string, limit = 100): Promise<GenerationLogEntry[]> {
+    let combinedLogs: GenerationLogEntry[] = [...this.inMemoryLogs];
+    if (fs.existsSync(LOGS_FILE)) {
+      try {
+        const diskLogs: GenerationLogEntry[] = JSON.parse(fs.readFileSync(LOGS_FILE, 'utf8'));
+        const seenIds = new Set(combinedLogs.map(l => l.id));
+        for (const dl of diskLogs) {
+          if (!seenIds.has(dl.id)) {
+            combinedLogs.push(dl);
+            seenIds.add(dl.id);
+          }
+        }
+      } catch {}
+    }
+
+    // Also supplement with ReportVersion history from DB if available
+    try {
+      const versions = await prisma.reportVersion.findMany({
+        where: inspectionId ? { inspectionId } : undefined,
+        orderBy: { generatedAt: 'desc' },
+        take: 50,
+        include: {
+          inspection: {
+            include: { project: true }
+          }
+        }
+      });
+
+      const seenTimestamps = new Set(combinedLogs.map(l => `${l.inspectionId}_${l.timestamp}`));
+      for (const v of versions) {
+        let snap: any = {};
+        try { snap = JSON.parse(v.snapshotData || '{}'); } catch {}
+        const ts = v.generatedAt.toISOString();
+        const key = `${v.inspectionId}_${ts}`;
+        if (!seenTimestamps.has(key)) {
+          seenTimestamps.add(key);
+          combinedLogs.push({
+            id: `v-${v.id}`,
+            timestamp: ts,
+            inspectionId: v.inspectionId,
+            reportNumber: v.inspection?.reportNumber || 'draft',
+            projectName: v.inspection?.project?.projectName,
+            customerName: v.inspection?.project?.customerName,
+            requestedTemplate: snap.requestedTemplate || snap.template || 'master-template.docx',
+            resolvedTemplate: snap.resolvedTemplate || snap.template || 'master-template.docx',
+            resolvedPath: snap.resolvedPath || v.docxStorageKey || '',
+            resolutionMethod: snap.resolutionMethod || (snap.fallbackUsed ? 'FALLBACK' : 'DATABASE_ARCHIVE'),
+            fallbackUsed: !!snap.fallbackUsed,
+            fallbackReason: snap.fallbackReason,
+            outputFormat: v.pdfStorageKey ? 'pdf' : 'docx',
+            outputPath: v.docxStorageKey || '',
+            outputFilename: path.basename(v.docxStorageKey || ''),
+            durationMs: snap.durationMs || 0,
+            itemsCount: snap.items || 0,
+            activitiesCount: snap.activities || 0,
+            photosCount: snap.photos || 0,
+            isSuccess: true,
+          });
+        }
+      }
+    } catch {}
+
+    combinedLogs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    if (inspectionId) {
+      combinedLogs = combinedLogs.filter(l => l.inspectionId === inspectionId);
+    }
+    return combinedLogs.slice(0, limit);
+  }
+
+  async resolveTemplateWithDiagnostics(name: string, inspection?: any): Promise<TemplateResolutionResult> {
+    const isFR = String(name || '').toLowerCase().includes('fr') || String(name || '').toLowerCase().includes('flash') || String(name || '').toLowerCase().includes('fir');
+    const fallbackTemplate = isFR ? 'NPCC-ADNOC-Flash-Report-Template.docx' : 'master-template.docx';
+    const rawTarget = (name || inspection?.selectedTemplate || '').trim();
+    const effectiveTarget = rawTarget || fallbackTemplate;
+
+    // 1. Direct .docx match if target was .doc
+    const docxName = effectiveTarget.replace(/\.doc$/i, '.docx');
+    if (docxName !== effectiveTarget && fs.existsSync(path.join(TEMPLATES_DIR, docxName))) {
+      const p = path.join(TEMPLATES_DIR, docxName);
+      return {
+        requestedName: effectiveTarget,
+        resolvedPath: p,
+        resolvedName: docxName,
+        resolutionMethod: 'DOC_TO_DOCX_COUNTERPART',
+        fallbackUsed: false,
+        fileSizeBytes: fs.statSync(p).size,
+      };
+    }
+
+    // 2. Direct exact match in TEMPLATES_DIR
+    const directPath = path.join(TEMPLATES_DIR, effectiveTarget);
+    if (fs.existsSync(directPath)) {
+      if (effectiveTarget.toLowerCase().endsWith('.doc')) {
+        const counterpartDocx = effectiveTarget.replace(/\.doc$/i, '.docx');
+        const counterpartPath = path.join(TEMPLATES_DIR, counterpartDocx);
+        if (fs.existsSync(counterpartPath)) {
+          return {
+            requestedName: effectiveTarget,
+            resolvedPath: counterpartPath,
+            resolvedName: counterpartDocx,
+            resolutionMethod: 'DOC_TO_DOCX_COUNTERPART',
+            fallbackUsed: false,
+            fileSizeBytes: fs.statSync(counterpartPath).size,
+          };
+        }
+      }
+      return {
+        requestedName: effectiveTarget,
+        resolvedPath: directPath,
+        resolvedName: effectiveTarget,
+        resolutionMethod: 'EXACT_DOCX',
+        fallbackUsed: false,
+        fileSizeBytes: fs.statSync(directPath).size,
+      };
+    }
+
+    // 3. Absolute path or relative to cwd
+    if (fs.existsSync(path.resolve(docxName))) {
+      const p = path.resolve(docxName);
+      return {
+        requestedName: effectiveTarget,
+        resolvedPath: p,
+        resolvedName: path.basename(p),
+        resolutionMethod: 'EXACT_DOCX',
+        fallbackUsed: false,
+        fileSizeBytes: fs.statSync(p).size,
+      };
+    }
+    if (fs.existsSync(path.resolve(effectiveTarget))) {
+      const p = path.resolve(effectiveTarget);
+      return {
+        requestedName: effectiveTarget,
+        resolvedPath: p,
+        resolvedName: path.basename(p),
+        resolutionMethod: 'EXACT_DOCX',
+        fallbackUsed: false,
+        fileSizeBytes: fs.statSync(p).size,
+      };
+    }
+
+    // 4. Normalized lookup in TEMPLATES_DIR
+    if (fs.existsSync(TEMPLATES_DIR)) {
+      const files = fs.readdirSync(TEMPLATES_DIR);
+      const normTarget = effectiveTarget.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '');
+      const docxFiles = files.filter(f => f.toLowerCase().endsWith('.docx'));
+      const exactNorm = docxFiles.find(f => f.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '') === normTarget);
+      if (exactNorm) {
+        const p = path.join(TEMPLATES_DIR, exactNorm);
+        return {
+          requestedName: effectiveTarget,
+          resolvedPath: p,
+          resolvedName: exactNorm,
+          resolutionMethod: 'NORMALIZED_MATCH',
+          fallbackUsed: false,
+          fileSizeBytes: fs.statSync(p).size,
+        };
+      }
+      const partialNorm = docxFiles.find(f => {
+        const fn = f.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '');
+        return fn.includes(normTarget) || normTarget.includes(fn);
+      });
+      if (partialNorm) {
+        const p = path.join(TEMPLATES_DIR, partialNorm);
+        return {
+          requestedName: effectiveTarget,
+          resolvedPath: p,
+          resolvedName: partialNorm,
+          resolutionMethod: 'NORMALIZED_MATCH',
+          fallbackUsed: false,
+          fileSizeBytes: fs.statSync(p).size,
+        };
+      }
+    }
+
+    // 5. Look in inspection documents (if uploaded under Documents tab)
+    if (inspection?.documents?.length > 0) {
+      const norm = effectiveTarget.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '');
+      const docMatch = inspection.documents.find((d: any) => {
+        const orig = (d.originalFilename || '').toLowerCase();
+        return orig === effectiveTarget.toLowerCase() ||
+               orig === docxName.toLowerCase() ||
+               orig.replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '') === norm ||
+               d.documentType === 'INSPECTION_REPORT';
+      });
+      if (docMatch && docMatch.storageKey) {
+        let p = path.resolve(docMatch.storageKey);
+        if (!fs.existsSync(p)) {
+          p = path.join(STORAGE_DIR, docMatch.storageKey);
+        }
+        if (fs.existsSync(p)) {
+          return {
+            requestedName: effectiveTarget,
+            resolvedPath: p,
+            resolvedName: docMatch.originalFilename,
+            resolutionMethod: 'INSPECTION_DOCUMENT',
+            fallbackUsed: false,
+            fileSizeBytes: fs.statSync(p).size,
+          };
+        }
+      }
+    }
+
+    // 6. Safe Fallback to standard master template
+    const fbPath = path.join(TEMPLATES_DIR, fallbackTemplate);
+    const fbSize = fs.existsSync(fbPath) ? fs.statSync(fbPath).size : 0;
+    return {
+      requestedName: effectiveTarget,
+      resolvedPath: fbPath,
+      resolvedName: fallbackTemplate,
+      resolutionMethod: 'FALLBACK',
+      fallbackUsed: true,
+      fallbackReason: `Template file "${effectiveTarget}" was not found on server disk. Standard system template "${fallbackTemplate}" was automatically selected.`,
+      fileSizeBytes: fbSize,
+    };
+  }
+
+  async useDocumentAsTemplate(inspectionId: string, documentId: string): Promise<{ success: boolean; templateName: string; message: string }> {
+    const doc = await prisma.document.findUnique({ where: { id: documentId } });
+    if (!doc) throw new Error('Document not found');
+    const ext = path.extname(doc.originalFilename).toLowerCase();
+    if (ext !== '.docx' && ext !== '.doc') {
+      throw new Error('Only .docx or .doc files can be used as report templates');
+    }
+
+    let sourcePath = path.resolve(doc.storageKey);
+    if (!fs.existsSync(sourcePath)) {
+      sourcePath = path.join(STORAGE_DIR, doc.storageKey);
+    }
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error(`Document file not found on disk: ${doc.storageKey}`);
+    }
+
+    let finalName = doc.originalFilename;
+    const destPath = path.join(TEMPLATES_DIR, finalName);
+    fs.copyFileSync(sourcePath, destPath);
+
+    if (ext === '.doc') {
+      const buffer = fs.readFileSync(destPath);
+      const docxPath = destPath.replace(/\.doc$/i, '.docx');
+      if (buffer.length > 4 && buffer[0] === 0x50 && buffer[1] === 0x4b) {
+        fs.copyFileSync(destPath, docxPath);
+        finalName = path.basename(docxPath);
+      }
+    }
+
+    const tplType = finalName.toLowerCase().includes('fr') ? 'FR' : 'IR';
+    await this.updateTemplateCategory(finalName, tplType);
+
+    await prisma.inspection.update({
+      where: { id: inspectionId },
+      data: {
+        selectedTemplate: finalName,
+        reportFormatType: tplType,
+      },
+    });
+
+    return {
+      success: true,
+      templateName: finalName,
+      message: `Document "${doc.originalFilename}" is now set as the active format template!`,
+    };
+  }
 
   async getTemplates(): Promise<{ name: string; path: string; size: number; type: 'IR' | 'FR'; displayName: string; description?: string }[]> {
     if (!fs.existsSync(TEMPLATES_DIR)) return [];
@@ -190,49 +516,16 @@ export class ReportService {
     }
     options = effectiveOptions;
 
-    // 2. Load DOCX template
+    const generationStartTime = Date.now();
+
+    // 2. Load DOCX template using robust diagnostics
     const tplName = effectiveTplName || options?.templateName || (inspection as any).selectedTemplate || 'master-template.docx';
     const isFR = String(tplName).toLowerCase().includes('fr') || String(tplName).toLowerCase().includes('flash') || String(tplName).toLowerCase().includes('fir');
     const fallbackTemplate = isFR ? 'NPCC-ADNOC-Flash-Report-Template.docx' : 'master-template.docx';
 
-    // Resolve template file path (always prefer .docx since JSZip only parses OpenXML archives)
-    const resolveTemplate = (name: string): string => {
-      // 1. Direct .docx match in TEMPLATES_DIR
-      const docxName = name.replace(/\.doc$/i, '.docx');
-      if (fs.existsSync(path.join(TEMPLATES_DIR, docxName))) {
-        return path.join(TEMPLATES_DIR, docxName);
-      }
-      // 2. Direct exact match in TEMPLATES_DIR
-      if (fs.existsSync(path.join(TEMPLATES_DIR, name))) {
-        return path.join(TEMPLATES_DIR, name);
-      }
-      // 3. Absolute path or relative to cwd
-      if (fs.existsSync(path.resolve(docxName))) {
-        return path.resolve(docxName);
-      }
-      if (fs.existsSync(path.resolve(name))) {
-        return path.resolve(name);
-      }
-      // 4. Normalized lookup in TEMPLATES_DIR (stripping .doc/.docx and punctuation)
-      if (fs.existsSync(TEMPLATES_DIR)) {
-        const files = fs.readdirSync(TEMPLATES_DIR);
-        const normTarget = name.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '');
-        const docxFiles = files.filter(f => f.toLowerCase().endsWith('.docx'));
-        const exactNorm = docxFiles.find(f => f.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '') === normTarget);
-        if (exactNorm) return path.join(TEMPLATES_DIR, exactNorm);
-
-        const partialNorm = docxFiles.find(f => {
-          const fn = f.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '');
-          return fn.includes(normTarget) || normTarget.includes(fn);
-        });
-        if (partialNorm) return path.join(TEMPLATES_DIR, partialNorm);
-      }
-      // 5. Fallback
-      console.warn(`[ReportService] Template not found: "${name}", falling back to ${fallbackTemplate}`);
-      return path.join(TEMPLATES_DIR, fallbackTemplate);
-    };
-
-    let tplPath = resolveTemplate(tplName);
+    const resolution = await this.resolveTemplateWithDiagnostics(tplName, inspection);
+    this.lastResolution = resolution;
+    let tplPath = resolution.resolvedPath;
     const docXmlPath = 'word/document.xml';
     let zip: JSZip;
 
@@ -240,13 +533,19 @@ export class ReportService {
       const tplBuffer = fs.readFileSync(tplPath);
       zip = await JSZip.loadAsync(tplBuffer);
       if (!zip.file(docXmlPath)) {
-        throw new Error(`Template file "${tplPath}" is not a valid OpenXML document (missing ${docXmlPath})`);
+        throw new Error(`Template file "${path.basename(tplPath)}" is not a valid OpenXML document (missing ${docXmlPath})`);
       }
     } catch (zipErr: any) {
       console.warn(`[ReportService] Failed to load template from "${tplPath}": ${zipErr?.message || zipErr}. Falling back to ${fallbackTemplate}`);
       tplPath = path.join(TEMPLATES_DIR, fallbackTemplate);
       const fallbackBuffer = fs.readFileSync(tplPath);
       zip = await JSZip.loadAsync(fallbackBuffer);
+      resolution.resolvedPath = tplPath;
+      resolution.resolvedName = fallbackTemplate;
+      resolution.resolutionMethod = 'FALLBACK';
+      resolution.fallbackUsed = true;
+      resolution.fallbackReason = `Template file "${path.basename(tplPath)}" could not be opened as OpenXML Word (.docx) document: ${zipErr?.message || zipErr}. Safely fell back to "${fallbackTemplate}".`;
+      this.lastResolution = resolution;
     }
 
     // 3. Parse Document AI extractions early
@@ -1291,25 +1590,61 @@ export class ReportService {
     });
     fs.writeFileSync(outputPath, outputBuffer);
 
-    // 11. Archive report version
+    const durationMs = Date.now() - generationStartTime;
+
+    // 11. Archive report version & record generation log entry
     try {
       const adminUser = await prisma.user.findFirst({ where: { role: 'ADMIN' } });
       const versionCount = await prisma.reportVersion.count({ where: { inspectionId } });
+      const snapshotObj = {
+        generatedAt: new Date().toISOString(),
+        template: tplName,
+        requestedTemplate: resolution.requestedName,
+        resolvedTemplate: resolution.resolvedName,
+        resolvedPath: resolution.resolvedPath,
+        resolutionMethod: resolution.resolutionMethod,
+        fallbackUsed: resolution.fallbackUsed,
+        fallbackReason: resolution.fallbackReason,
+        durationMs,
+        items: inspection.items?.length || 0,
+        activities: attendedActivities.length,
+        photos: inspection.photos?.length || 0,
+      };
+
       await prisma.reportVersion.create({
         data: {
           inspectionId,
           versionNumber: versionCount + 1,
           docxStorageKey: outputPath,
-          snapshotData: JSON.stringify({
-            generatedAt: new Date().toISOString(),
-            template: tplName,
-            items: inspection.items?.length || 0,
-            activities: attendedActivities.length,
-            photos: inspection.photos?.length || 0,
-          }),
+          snapshotData: JSON.stringify(snapshotObj),
           generatedById: adminUser?.id || inspection.inspectorId,
         },
       });
+
+      const logEntry: GenerationLogEntry = {
+        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toISOString(),
+        inspectionId,
+        reportNumber: inspection.reportNumber || 'draft',
+        projectName: inspection.project?.projectName,
+        customerName: inspection.project?.customerName,
+        requestedTemplate: resolution.requestedName,
+        resolvedTemplate: resolution.resolvedName,
+        resolvedPath: resolution.resolvedPath,
+        resolutionMethod: resolution.resolutionMethod,
+        fallbackUsed: resolution.fallbackUsed,
+        fallbackReason: resolution.fallbackReason,
+        outputFormat: 'docx',
+        outputPath,
+        outputFilename,
+        outputSizeBytes: outputBuffer.length,
+        durationMs,
+        itemsCount: inspection.items?.length || 0,
+        activitiesCount: attendedActivities.length,
+        photosCount: inspection.photos?.length || 0,
+        isSuccess: true,
+      };
+      await this.recordGenerationLog(logEntry);
     } catch { /* non-critical */ }
 
     return outputPath;

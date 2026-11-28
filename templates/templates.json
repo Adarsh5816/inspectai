@@ -76,5 +76,17 @@
     "type": "IR",
     "displayName": "Wood P5-DBN Inspection Report (Updated)",
     "description": "Updated Wood Habshan DBN Project Inspection Report Format"
+  },
+  {
+    "name": "03 Appendix03 Inspection Report (Format).docx",
+    "type": "IR",
+    "displayName": "ERAM NMDC Appendix 03 Inspection Report (IR)",
+    "description": "Standard ERAM NMDC Appendix 03 Inspection Report Format"
+  },
+  {
+    "name": "03 Appendix03 Inspection Report (Format).doc",
+    "type": "IR",
+    "displayName": "ERAM NMDC Appendix 03 Inspection Report (.doc)",
+    "description": "Standard ERAM NMDC Appendix 03 Inspection Report Format (.doc)"
   }
 ]

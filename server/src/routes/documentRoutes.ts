@@ -82,6 +82,33 @@ router.post('/upload', upload.single('file'), async (req, res) => {
               data: { itpDocumentId: document.id },
             });
           }
+        } else if (documentType === 'INSPECTION_REPORT' || (req.file.originalname.toLowerCase().includes('format') && (req.file.originalname.toLowerCase().endsWith('.docx') || req.file.originalname.toLowerCase().endsWith('.doc')))) {
+          // Format template uploaded for inspection: register in report templates and set as active format
+          try {
+            const templatesDir = process.env.TEMPLATES_DIR || path.resolve(__dirname, '../../../templates');
+            const dest = path.join(templatesDir, req.file.originalname);
+            fs.copyFileSync(path.resolve(document.storageKey), dest);
+            let finalName = req.file.originalname;
+            if (finalName.toLowerCase().endsWith('.doc')) {
+              const docxName = finalName.replace(/\.doc$/i, '.docx');
+              const buf = fs.readFileSync(dest);
+              if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
+                fs.copyFileSync(dest, path.join(templatesDir, docxName));
+                finalName = docxName;
+              }
+            }
+            const isFR = finalName.toLowerCase().includes('fr') || finalName.toLowerCase().includes('flash');
+            await prisma.inspection.update({
+              where: { id: inspectionId },
+              data: {
+                selectedTemplate: finalName,
+                reportFormatType: isFR ? 'FR' : 'IR',
+              },
+            });
+            console.log(`[DocumentRoutes] Automatically linked uploaded format "${finalName}" to inspection ${inspectionId}`);
+          } catch (tplErr) {
+            console.warn('[DocumentRoutes] Could not auto-register uploaded format template:', tplErr);
+          }
         }
       } catch (procErr) {
         console.warn('Auto-processing error for uploaded inspection document:', procErr);

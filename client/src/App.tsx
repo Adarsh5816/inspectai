@@ -94,6 +94,7 @@ function Layout({ user, onLogout, children }: { user: any; onLogout: () => void;
     { path: '/inspections', label: 'Inspections', icon: '🔍' },
     { path: '/documents', label: 'Documents', icon: '📄' },
     { path: '/photos', label: 'Photos', icon: '📸' },
+    { path: '/logs', label: 'Template Logs', icon: '📋' },
     ...(user?.role === 'ADMIN' || user?.role === 'MANAGER'
       ? [{ path: '/admin', label: user.role === 'ADMIN' ? 'Admin & Team' : 'Team Management', icon: '👥' }]
       : []),
@@ -2943,11 +2944,39 @@ function ChangeFormatModal({ inspection, isOpen, onClose, onReload }: { inspecti
   const [templates, setTemplates] = useState<any[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState(inspection.selectedTemplate || 'master-template.docx');
   const [formatType, setFormatType] = useState(inspection.reportFormatType || 'IR');
+  const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     API.getTemplates().then(r => setTemplates(r.data || [])).catch(() => {});
   }, []);
+
+  const handleModalUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!e.target.files?.[0]) return;
+    const file = e.target.files[0];
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.docx') && !lower.endsWith('.doc')) {
+      alert('Please upload a valid .docx or .doc format template');
+      return;
+    }
+    setUploading(true);
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('formatType', formatType);
+    try {
+      const uploadRes = await API.uploadTemplate(fd);
+      const chosenName = uploadRes.data?.name || file.name;
+      const res = await API.getTemplates();
+      setTemplates(res.data || []);
+      setSelectedTemplate(chosenName);
+      alert(`Format "${chosenName}" uploaded and selected! Click "Set Active Format" to apply.`);
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to upload format');
+    } finally {
+      setUploading(false);
+      e.target.value = '';
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -2977,6 +3006,13 @@ function ChangeFormatModal({ inspection, isOpen, onClose, onReload }: { inspecti
         <p className="text-xs text-slate-500">
           Select which template and layout format should be used when rendering and exporting the Word (.docx) inspection report.
         </p>
+
+        {/* Upload new format in modal */}
+        <label className="flex items-center justify-center gap-2 p-3 bg-blue-50/60 border border-dashed border-blue-300 hover:border-blue-500 hover:bg-blue-50 rounded-xl cursor-pointer text-xs font-bold text-blue-700 transition">
+          <span>{uploading ? '⏳' : '📤'}</span>
+          <span>{uploading ? 'Uploading Format Template...' : '+ Upload New Format Template (.docx / .doc)'}</span>
+          <input type="file" accept=".docx,.doc" onChange={handleModalUpload} className="hidden" disabled={uploading} />
+        </label>
 
         <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
           {templates.map((tpl: any) => {
@@ -3042,11 +3078,26 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
   const [uploadingType, setUploadingType] = useState<string | null>(null);
   const [syncingDocId, setSyncingDocId] = useState<string | null>(null);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+  const [settingFormatDocId, setSettingFormatDocId] = useState<string | null>(null);
 
   const docs = inspection.documents || [];
   const rfiDocs = docs.filter((d: any) => d.documentType === 'RFI' || d.originalFilename.toLowerCase().includes('rfi'));
   const itpDocs = docs.filter((d: any) => d.documentType === 'ITP' || d.originalFilename.toLowerCase().includes('itp') || d.originalFilename.toLowerCase().includes('plan'));
-  const otherDocs = docs.filter((d: any) => !rfiDocs.includes(d) && !itpDocs.includes(d));
+  const formatDocs = docs.filter((d: any) => d.documentType === 'INSPECTION_REPORT' || d.originalFilename.toLowerCase().includes('format') || d.originalFilename.toLowerCase().includes('report'));
+  const otherDocs = docs.filter((d: any) => !rfiDocs.includes(d) && !itpDocs.includes(d) && !formatDocs.includes(d));
+
+  const handleSetFormat = async (docId: string, filename: string) => {
+    setSettingFormatDocId(docId);
+    try {
+      const res = await API.useDocumentAsTemplate(inspection.id, docId);
+      alert(res.data?.message || `Format "${filename}" activated for this inspection!`);
+      onReload();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to set document as template');
+    } finally {
+      setSettingFormatDocId(null);
+    }
+  };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>, docType: string) => {
     const files = e.target.files;
@@ -3132,19 +3183,19 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
           <div>
             <p className="font-bold text-sm text-blue-950">Per-Inspection Document Uploads &amp; Multi-RFI Support</p>
             <p className="text-blue-800 mt-0.5">
-              Each inspection has its own independent document repository. Upload multiple independent RFIs and an ITP. Material items, tag numbers, and activities accumulate automatically so multiple RFIs do not overwrite each other.
+              Each inspection has its own independent document repository. Upload multiple independent RFIs, an ITP, and custom Word (.docx) report formats.
             </p>
           </div>
         </div>
       )}
 
       {/* Quick Upload Boxes */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {/* Upload RFI */}
         <label className={`p-4 rounded-xl border-2 border-dashed border-blue-300 hover:border-blue-500 bg-blue-50/30 hover:bg-blue-50 cursor-pointer transition flex flex-col items-center justify-center text-center group ${uploadingType === 'RFI' ? 'opacity-50 pointer-events-none' : ''}`}>
           <span className="text-2xl mb-1 group-hover:scale-110 transition">📄</span>
           <span className="font-bold text-sm text-blue-900">+ Upload RFI(s)</span>
-          <span className="text-[11px] text-blue-600 mt-0.5">Supports Multiple RFIs (.pdf, .docx, .xlsx)</span>
+          <span className="text-[11px] text-blue-600 mt-0.5">Multiple RFIs (.pdf, .docx, .xlsx)</span>
           <input type="file" multiple accept=".pdf,.docx,.doc,.xlsx,.xls,.csv" onChange={e => handleUpload(e, 'RFI')} className="hidden" />
           {uploadingType === 'RFI' && <span className="text-xs text-blue-600 font-bold mt-1">Uploading &amp; Parsing...</span>}
         </label>
@@ -3153,16 +3204,25 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
         <label className={`p-4 rounded-xl border-2 border-dashed border-emerald-300 hover:border-emerald-500 bg-emerald-50/30 hover:bg-emerald-50 cursor-pointer transition flex flex-col items-center justify-center text-center group ${uploadingType === 'ITP' ? 'opacity-50 pointer-events-none' : ''}`}>
           <span className="text-2xl mb-1 group-hover:scale-110 transition">📋</span>
           <span className="font-bold text-sm text-emerald-900">+ Upload ITP Plan</span>
-          <span className="text-[11px] text-emerald-700 mt-0.5">Inspection &amp; Test Plan (.pdf, .docx, .xlsx)</span>
+          <span className="text-[11px] text-emerald-700 mt-0.5">Test Plan (.pdf, .docx, .xlsx)</span>
           <input type="file" accept=".pdf,.docx,.doc,.xlsx,.xls,.csv" onChange={e => handleUpload(e, 'ITP')} className="hidden" />
           {uploadingType === 'ITP' && <span className="text-xs text-emerald-600 font-bold mt-1">Uploading &amp; Extracting...</span>}
+        </label>
+
+        {/* Upload Report Format */}
+        <label className={`p-4 rounded-xl border-2 border-dashed border-purple-300 hover:border-purple-500 bg-purple-50/30 hover:bg-purple-50 cursor-pointer transition flex flex-col items-center justify-center text-center group ${uploadingType === 'INSPECTION_REPORT' ? 'opacity-50 pointer-events-none' : ''}`}>
+          <span className="text-2xl mb-1 group-hover:scale-110 transition">📝</span>
+          <span className="font-bold text-sm text-purple-900">+ Upload Format</span>
+          <span className="text-[11px] text-purple-700 mt-0.5">Report Template (.docx / .doc)</span>
+          <input type="file" accept=".docx,.doc" onChange={e => handleUpload(e, 'INSPECTION_REPORT')} className="hidden" />
+          {uploadingType === 'INSPECTION_REPORT' && <span className="text-xs text-purple-600 font-bold mt-1">Uploading &amp; Activating...</span>}
         </label>
 
         {/* Upload Other Docs */}
         <label className={`p-4 rounded-xl border-2 border-dashed border-slate-300 hover:border-slate-500 bg-slate-50 hover:bg-slate-100/70 cursor-pointer transition flex flex-col items-center justify-center text-center group ${uploadingType === 'OTHER' ? 'opacity-50 pointer-events-none' : ''}`}>
           <span className="text-2xl mb-1 group-hover:scale-110 transition">📎</span>
-          <span className="font-bold text-sm text-slate-800">+ Upload Other Documents</span>
-          <span className="text-[11px] text-slate-500 mt-0.5">Drawings, Specs, Offer Lists, MTCs</span>
+          <span className="font-bold text-sm text-slate-800">+ Other Docs</span>
+          <span className="text-[11px] text-slate-500 mt-0.5">Drawings, Specs, Offer Lists</span>
           <input type="file" multiple accept=".pdf,.docx,.doc,.xlsx,.xls,.csv,.png,.jpg,.jpeg" onChange={e => handleUpload(e, 'OTHER')} className="hidden" />
           {uploadingType === 'OTHER' && <span className="text-xs text-slate-600 font-bold mt-1">Uploading...</span>}
         </label>
@@ -3181,6 +3241,9 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
             <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-semibold border border-emerald-200">
               {itpDocs.length} ITP{itpDocs.length === 1 ? '' : 's'}
             </span>
+            <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-700 font-semibold border border-purple-200">
+              {formatDocs.length} Format{formatDocs.length === 1 ? '' : 's'}
+            </span>
             <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold border border-slate-200">
               {otherDocs.length} Other
             </span>
@@ -3196,13 +3259,15 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
             {docs.map((doc: any) => {
               const isRfi = doc.documentType === 'RFI' || doc.originalFilename.toLowerCase().includes('rfi');
               const isItp = doc.documentType === 'ITP' || doc.originalFilename.toLowerCase().includes('itp');
+              const isFormatDoc = doc.documentType === 'INSPECTION_REPORT' || doc.originalFilename.toLowerCase().endsWith('.docx') || doc.originalFilename.toLowerCase().endsWith('.doc');
+              const isCurrentTemplate = inspection.selectedTemplate === doc.originalFilename || inspection.selectedTemplate === doc.originalFilename.replace(/\.doc$/i, '.docx');
               const extraction = doc.extractions?.[0];
 
               return (
                 <div key={doc.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/80 transition">
                   <div className="flex items-start gap-3 flex-1 min-w-0">
                     <span className="text-2xl mt-0.5">
-                      {isRfi ? '📄' : isItp ? '📋' : '📎'}
+                      {isRfi ? '📄' : isItp ? '📋' : isFormatDoc ? '📝' : '📎'}
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
@@ -3220,10 +3285,17 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
                             ? 'bg-blue-100 text-blue-800 border border-blue-200'
                             : isItp
                             ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                            : isFormatDoc
+                            ? 'bg-purple-100 text-purple-800 border border-purple-200'
                             : 'bg-slate-100 text-slate-700 border border-slate-200'
                         }`}>
                           {doc.documentType}
                         </span>
+                        {isCurrentTemplate && (
+                          <span className="text-[10px] font-bold text-purple-800 bg-purple-100 px-2 py-0.5 rounded-full border border-purple-300">
+                            ⭐ Active Report Format
+                          </span>
+                        )}
                         {doc.isVerified && (
                           <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
                             ✅ Extracted
@@ -3247,7 +3319,17 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 self-end sm:self-center">
+                  <div className="flex items-center gap-2 self-end sm:self-center flex-wrap">
+                    {isFormatDoc && !isCurrentTemplate && (
+                      <button
+                        onClick={() => handleSetFormat(doc.id, doc.originalFilename)}
+                        disabled={settingFormatDocId === doc.id}
+                        className="px-3 py-1.5 bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 rounded-lg text-xs font-bold transition disabled:opacity-50"
+                        title="Use this document as the active Word report layout format"
+                      >
+                        {settingFormatDocId === doc.id ? 'Activating...' : '📝 Use as Format'}
+                      </button>
+                    )}
                     {isRfi && (
                       <button
                         onClick={() => handleSyncRfi(doc.id)}
@@ -5662,6 +5744,13 @@ function ReportTab({ inspection, onReload }: any) {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [previewZoom, setPreviewZoom] = useState<number>(100);
+  const [resolutionInfo, setResolutionInfo] = useState<{
+    requested?: string;
+    resolved?: string;
+    isFallback?: boolean;
+    fallbackReason?: string;
+    method?: string;
+  } | null>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
 
   // Render docx Blob into DOM
@@ -5687,6 +5776,20 @@ function ReportTab({ inspection, onReload }: any) {
       const blob = res.data;
       setPreviewBlob(blob);
       await renderDocxBlob(blob);
+
+      const requested = res.headers?.['x-template-requested'] ? decodeURIComponent(res.headers['x-template-requested']) : tmpl;
+      const resolved = res.headers?.['x-template-resolved'] ? decodeURIComponent(res.headers['x-template-resolved']) : tmpl;
+      const isFallback = res.headers?.['x-template-fallback'] === 'true';
+      const fallbackReason = res.headers?.['x-template-fallback-reason'] ? decodeURIComponent(res.headers['x-template-fallback-reason']) : undefined;
+      const method = res.headers?.['x-template-resolution-method'] || (isFallback ? 'FALLBACK' : 'EXACT_DOCX');
+
+      setResolutionInfo({
+        requested,
+        resolved,
+        isFallback,
+        fallbackReason,
+        method,
+      });
     } catch (err: any) {
       console.error('Preview generation failed:', err);
       let errMsg = 'Failed to generate document preview. Check that required inspection data is present.';
@@ -5778,7 +5881,8 @@ function ReportTab({ inspection, onReload }: any) {
   const handleTemplateUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files?.[0]) return;
     const file = e.target.files[0];
-    if (!file.name.endsWith('.docx') && !file.name.endsWith('.doc')) {
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.docx') && !lower.endsWith('.doc')) {
       alert('Please upload a valid .docx or .doc format template');
       return;
     }
@@ -5787,16 +5891,17 @@ function ReportTab({ inspection, onReload }: any) {
     fd.append('file', file);
     fd.append('formatType', reportType);
     try {
-      await API.uploadTemplate(fd);
+      const uploadRes = await API.uploadTemplate(fd);
+      const chosenName = uploadRes.data?.name || file.name;
       const res = await API.getTemplates();
       setTemplates(res.data);
-      setSelectedTemplate(file.name);
-      await API.updateInspection(inspection.id, { selectedTemplate: file.name, reportFormatType: reportType });
+      setSelectedTemplate(chosenName);
+      await API.updateInspection(inspection.id, { selectedTemplate: chosenName, reportFormatType: reportType });
       if (onReload) onReload();
-      loadPreview(file.name);
-      alert(`Format template "${file.name}" uploaded successfully into ${reportType} category!`);
-    } catch {
-      alert('Failed to upload template format');
+      loadPreview(chosenName);
+      alert(`Format template "${chosenName}" uploaded and activated successfully into ${reportType} category!`);
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to upload template format');
     }
     setUploadingTemplate(false);
     e.target.value = '';
@@ -6082,6 +6187,46 @@ function ReportTab({ inspection, onReload }: any) {
           </div>
         </div>
       </div>
+
+      {/* Template Resolution Status Bar */}
+      {resolutionInfo && (
+        <div className={`p-4 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs ${
+          resolutionInfo.isFallback
+            ? 'bg-amber-50 border-amber-300 text-amber-900'
+            : 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+        }`}>
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span className="text-xl mt-0.5">{resolutionInfo.isFallback ? '⚠️' : '✅'}</span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold">
+                  {resolutionInfo.isFallback ? 'Default Template Fallback Active' : 'Format Template Verified'}
+                </span>
+                <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase ${
+                  resolutionInfo.isFallback ? 'bg-amber-200 text-amber-900' : 'bg-emerald-200 text-emerald-900'
+                }`}>
+                  {resolutionInfo.isFallback ? 'Fallback' : resolutionInfo.method || 'Matched'}
+                </span>
+              </div>
+              <p className="mt-0.5">
+                Requested: <code className="font-bold bg-white/70 px-1 py-0.5 rounded border border-slate-200/60">{resolutionInfo.requested}</code> • File Picked on Disk: <code className="font-bold text-blue-800 bg-white/70 px-1 py-0.5 rounded border border-slate-200/60">{resolutionInfo.resolved}</code>
+              </p>
+              {resolutionInfo.isFallback && resolutionInfo.fallbackReason && (
+                <p className="text-amber-800 mt-1 font-medium bg-amber-100/70 p-2 rounded border border-amber-200 leading-relaxed">
+                  {resolutionInfo.fallbackReason}
+                </p>
+              )}
+            </div>
+          </div>
+          <Link
+            to="/logs"
+            className="px-3.5 py-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold rounded-lg text-xs transition shadow-2xs shrink-0 self-start sm:self-center flex items-center gap-1.5"
+          >
+            <span>📋</span>
+            <span>View Template Logs →</span>
+          </Link>
+        </div>
+      )}
 
       {/* 2. Interactive Word Document Live Preview */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm space-y-0">
@@ -6439,6 +6584,359 @@ function Input({ label, value, onChange, placeholder, type, required }: { label:
 }
 
 // ============================================================
+// Template Resolution & Generation Logs Page
+// ============================================================
+function TemplateLogsPage() {
+  const [logs, setLogs] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'EXACT' | 'FALLBACK' | 'DOCS'>('ALL');
+  const [selectedLog, setSelectedLog] = useState<any | null>(null);
+
+  const fetchLogs = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await API.getReportLogs();
+      setLogs(res.data || []);
+    } catch (err: any) {
+      setError(err.response?.data?.error || 'Failed to fetch template logs');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchLogs();
+  }, []);
+
+  const filteredLogs = logs.filter(l => {
+    if (statusFilter === 'FALLBACK' && !l.fallbackUsed) return false;
+    if (statusFilter === 'EXACT' && (l.fallbackUsed || (l.resolutionMethod !== 'EXACT_DOCX' && l.resolutionMethod !== 'DOC_TO_DOCX_COUNTERPART'))) return false;
+    if (statusFilter === 'DOCS' && l.resolutionMethod !== 'INSPECTION_DOCUMENT') return false;
+
+    if (!search.trim()) return true;
+    const q = search.toLowerCase();
+    return (
+      (l.reportNumber && l.reportNumber.toLowerCase().includes(q)) ||
+      (l.requestedTemplate && l.requestedTemplate.toLowerCase().includes(q)) ||
+      (l.resolvedTemplate && l.resolvedTemplate.toLowerCase().includes(q)) ||
+      (l.projectName && l.projectName.toLowerCase().includes(q)) ||
+      (l.customerName && l.customerName.toLowerCase().includes(q))
+    );
+  });
+
+  const exactCount = logs.filter(l => !l.fallbackUsed && (l.resolutionMethod === 'EXACT_DOCX' || l.resolutionMethod === 'DOC_TO_DOCX_COUNTERPART')).length;
+  const fallbackCount = logs.filter(l => l.fallbackUsed).length;
+  const docsCount = logs.filter(l => l.resolutionMethod === 'INSPECTION_DOCUMENT').length;
+
+  const getMethodBadge = (log: any) => {
+    if (log.fallbackUsed) {
+      return (
+        <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-300 flex items-center gap-1">
+          <span>⚠️</span> Fallback to Default
+        </span>
+      );
+    }
+    switch (log.resolutionMethod) {
+      case 'EXACT_DOCX':
+        return (
+          <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1">
+            <span>✅</span> Exact Match (.docx)
+          </span>
+        );
+      case 'DOC_TO_DOCX_COUNTERPART':
+        return (
+          <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-800 border border-blue-300 flex items-center gap-1">
+            <span>🔄</span> Matched .docx Counterpart
+          </span>
+        );
+      case 'INSPECTION_DOCUMENT':
+        return (
+          <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 border border-indigo-300 flex items-center gap-1">
+            <span>📎</span> From Inspection Docs
+          </span>
+        );
+      case 'NORMALIZED_MATCH':
+        return (
+          <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-sky-100 text-sky-800 border border-sky-300 flex items-center gap-1">
+            <span>🔍</span> Normalized Match
+          </span>
+        );
+      default:
+        return (
+          <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-700 border border-slate-300">
+            {log.resolutionMethod || 'Verified'}
+          </span>
+        );
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-black text-slate-800 tracking-tight flex items-center gap-2">
+            <span>📋</span> Template Resolution &amp; Generation Logs
+          </h1>
+          <p className="text-slate-500 text-sm mt-1">
+            Live audit trail showing every report preview and download, the requested format, the exact file picked on disk, and fallback diagnostics.
+          </p>
+        </div>
+        <button
+          onClick={fetchLogs}
+          disabled={loading}
+          className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-sm font-bold shadow-xs transition flex items-center gap-2 self-start sm:self-auto disabled:opacity-50"
+        >
+          <span>{loading ? '⏳' : '🔄'}</span>
+          <span>Refresh Logs</span>
+        </button>
+      </div>
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
+        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs">
+          <p className="text-xs font-semibold text-slate-500 uppercase">Total Reports Logged</p>
+          <p className="text-2xl font-black text-slate-800 mt-1">{logs.length}</p>
+        </div>
+        <div className="bg-emerald-50/60 rounded-xl border border-emerald-200 p-4 shadow-2xs">
+          <p className="text-xs font-semibold text-emerald-800 uppercase">Exact Format Matches</p>
+          <p className="text-2xl font-black text-emerald-700 mt-1">{exactCount}</p>
+        </div>
+        <div className="bg-indigo-50/60 rounded-xl border border-indigo-200 p-4 shadow-2xs">
+          <p className="text-xs font-semibold text-indigo-800 uppercase">From Inspection Docs</p>
+          <p className="text-2xl font-black text-indigo-700 mt-1">{docsCount}</p>
+        </div>
+        <div className={`rounded-xl border p-4 shadow-2xs ${fallbackCount > 0 ? 'bg-amber-50 border-amber-300' : 'bg-slate-50 border-slate-200'}`}>
+          <p className={`text-xs font-semibold uppercase ${fallbackCount > 0 ? 'text-amber-800' : 'text-slate-500'}`}>
+            Fallback Defaults Used
+          </p>
+          <p className={`text-2xl font-black mt-1 ${fallbackCount > 0 ? 'text-amber-700' : 'text-slate-800'}`}>
+            {fallbackCount}
+          </p>
+        </div>
+      </div>
+
+      {/* Filters & Search */}
+      <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs flex flex-col md:flex-row gap-3 md:items-center justify-between">
+        <div className="flex-1 max-w-md">
+          <input
+            type="text"
+            placeholder="Search by report #, template name, or project..."
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition"
+          />
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            onClick={() => setStatusFilter('ALL')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${statusFilter === 'ALL' ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}
+          >
+            All ({logs.length})
+          </button>
+          <button
+            onClick={() => setStatusFilter('EXACT')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${statusFilter === 'EXACT' ? 'bg-emerald-600 text-white' : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'}`}
+          >
+            Exact Matches ({exactCount})
+          </button>
+          <button
+            onClick={() => setStatusFilter('DOCS')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${statusFilter === 'DOCS' ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200'}`}
+          >
+            From Docs ({docsCount})
+          </button>
+          <button
+            onClick={() => setStatusFilter('FALLBACK')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${statusFilter === 'FALLBACK' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200'}`}
+          >
+            Fallbacks ({fallbackCount})
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-4 bg-red-50 border border-red-200 text-red-700 rounded-xl text-sm font-medium">
+          {error}
+        </div>
+      )}
+
+      {/* Logs Table / List */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
+        {loading && logs.length === 0 ? (
+          <div className="py-16 text-center text-slate-400">Loading generation logs...</div>
+        ) : filteredLogs.length === 0 ? (
+          <div className="py-16 text-center text-slate-400">
+            No report generation logs match your search or filter.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {filteredLogs.map(log => (
+              <div key={log.id} className="p-4 sm:p-5 hover:bg-slate-50/70 transition space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <Link
+                      to={`/inspections/${log.inspectionId}`}
+                      className="font-black text-blue-600 hover:text-blue-800 hover:underline text-base"
+                    >
+                      Report #{log.reportNumber}
+                    </Link>
+                    {getMethodBadge(log)}
+                    <span className="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold uppercase">
+                      {log.outputFormat || 'docx'}
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-400 font-medium">
+                    {new Date(log.timestamp).toLocaleString()}
+                  </div>
+                </div>
+
+                {/* Template comparison grid */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-slate-50/90 rounded-xl p-3 border border-slate-200/80">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                      1. Requested Template
+                    </p>
+                    <p className="font-mono text-xs font-bold text-slate-800 truncate mt-0.5" title={log.requestedTemplate}>
+                      {log.requestedTemplate}
+                    </p>
+                  </div>
+
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                      <span>2. File Picked On Disk</span>
+                      {log.fallbackUsed && <span className="text-amber-600 font-extrabold">(Default Fallback)</span>}
+                    </p>
+                    <p className={`font-mono text-xs font-bold truncate mt-0.5 ${log.fallbackUsed ? 'text-amber-800' : 'text-emerald-800'}`} title={log.resolvedTemplate}>
+                      {log.resolvedTemplate}
+                    </p>
+                    {log.resolvedPath && (
+                      <p className="text-[10px] text-slate-400 truncate font-mono mt-0.5" title={log.resolvedPath}>
+                        Path: {log.resolvedPath}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* If fallback was used: explain WHY */}
+                {log.fallbackUsed && (
+                  <div className="p-3 bg-amber-50/90 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold text-amber-800">
+                      <span>⚠️ Why was the fallback template picked instead?</span>
+                    </div>
+                    <p className="text-amber-800/90 leading-relaxed">
+                      {log.fallbackReason || `The requested template "${log.requestedTemplate}" was not found on the server or could not be parsed as an OpenXML Word document.`}
+                    </p>
+                    <p className="text-amber-700 text-[11px] font-medium pt-1 border-t border-amber-200/60">
+                      💡 Tip: Upload the modern <code>.docx</code> format directly in the Documents tab or Report tab for this inspection.
+                    </p>
+                  </div>
+                )}
+
+                {/* Bottom metadata */}
+                <div className="flex items-center justify-between text-xs text-slate-500 pt-1 flex-wrap gap-2">
+                  <div className="flex items-center gap-3 flex-wrap">
+                    {log.projectName && <span>Project: <strong className="text-slate-700">{log.projectName}</strong></span>}
+                    {log.durationMs > 0 && <span>Duration: <strong className="text-slate-700">{log.durationMs}ms</strong></span>}
+                    {log.outputSizeBytes > 0 && <span>Size: <strong className="text-slate-700">{(log.outputSizeBytes / 1024).toFixed(0)} KB</strong></span>}
+                    <span>Items: <strong className="text-slate-700">{log.itemsCount || 0}</strong></span>
+                    <span>Activities: <strong className="text-slate-700">{log.activitiesCount || 0}</strong></span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setSelectedLog(log)}
+                      className="px-2.5 py-1 text-slate-600 hover:text-blue-600 hover:bg-blue-50 rounded text-xs font-semibold transition"
+                    >
+                      Diagnostics
+                    </button>
+                    <Link
+                      to={`/inspections/${log.inspectionId}`}
+                      className="px-3 py-1 bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-lg font-bold text-xs transition"
+                    >
+                      Open Workspace →
+                    </Link>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Diagnostics Modal */}
+      {selectedLog && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex justify-between items-center pb-2 border-b border-slate-100">
+              <h3 className="font-bold text-lg text-slate-800 flex items-center gap-2">
+                <span>🔍</span> Report Resolution Diagnostics
+              </h3>
+              <button onClick={() => setSelectedLog(null)} className="text-slate-400 hover:text-slate-600 font-bold">✕</button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2 p-3 bg-slate-50 rounded-xl border border-slate-200">
+                <div>
+                  <span className="text-slate-400 uppercase font-bold text-[10px]">Report No</span>
+                  <p className="font-bold text-slate-800 text-sm mt-0.5">{selectedLog.reportNumber}</p>
+                </div>
+                <div>
+                  <span className="text-slate-400 uppercase font-bold text-[10px]">Timestamp</span>
+                  <p className="font-bold text-slate-800 text-sm mt-0.5">{new Date(selectedLog.timestamp).toLocaleString()}</p>
+                </div>
+                <div>
+                  <span className="text-slate-400 uppercase font-bold text-[10px]">Requested</span>
+                  <p className="font-mono font-bold text-slate-800 mt-0.5">{selectedLog.requestedTemplate}</p>
+                </div>
+                <div>
+                  <span className="text-slate-400 uppercase font-bold text-[10px]">Picked File</span>
+                  <p className="font-mono font-bold text-blue-700 mt-0.5">{selectedLog.resolvedTemplate}</p>
+                </div>
+              </div>
+
+              <div>
+                <span className="text-slate-500 font-bold uppercase text-[10px]">Resolved Disk Path:</span>
+                <p className="font-mono text-[11px] p-2 bg-slate-100 rounded border border-slate-200 break-all select-all mt-1">
+                  {selectedLog.resolvedPath || 'N/A'}
+                </p>
+              </div>
+
+              {selectedLog.fallbackReason && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-900">
+                  <span className="font-bold block mb-1">Fallback Reason:</span>
+                  <p className="text-amber-800">{selectedLog.fallbackReason}</p>
+                </div>
+              )}
+
+              <div>
+                <span className="text-slate-500 font-bold uppercase text-[10px]">Raw Telemetry Object:</span>
+                <pre className="p-3 bg-slate-900 text-emerald-400 rounded-lg font-mono text-[11px] overflow-x-auto max-h-48 mt-1">
+                  {JSON.stringify(selectedLog, null, 2)}
+                </pre>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100 flex justify-end">
+              <button
+                onClick={() => setSelectedLog(null)}
+                className="px-4 py-2 bg-slate-800 text-white rounded-lg text-xs font-bold hover:bg-slate-900 transition"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================
 // Main App
 // ============================================================
 export default function App() {
@@ -6459,6 +6957,7 @@ export default function App() {
           <Route path="/inspections/:id" element={<InspectionWorkspacePage />} />
           <Route path="/documents" element={<DocumentsPage />} />
           <Route path="/photos" element={<PhotosPage />} />
+          <Route path="/logs" element={<TemplateLogsPage />} />
           <Route path="/admin" element={<AdminPage currentUser={user} />} />
           <Route path="*" element={<Navigate to="/" />} />
         </Routes>
