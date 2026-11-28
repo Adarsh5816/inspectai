@@ -1466,13 +1466,21 @@ export class ReportService {
 
     // === 8. REPAIR & POPULATE PHOTO SECTION ===
     const photos = inspection.photos || [];
-    const photoHeaderIdx = this.findHeaderIndex(docXml, [
+    const possiblePhotoHeaders = [
       '13- PHOTOS',
       '13-PHOTOS',
       '13.0 PHOTOGRAPHS',
       '13.0 PHOTOS',
       '13. PHOTOGRAPHS',
       '13. PHOTOS',
+      '14. PHOTOS',
+      '14. PHOTOGRAPHS',
+      '14- PHOTOS',
+      '12. PHOTOS',
+      '12. PHOTOGRAPHS',
+      '12- PHOTOS',
+      '15. PHOTOS',
+      '15- PHOTOS',
       'DIGITAL PHOTOS this visit',
       'DIGITAL PHOTOS THIS VISIT',
       'DIGITAL PHOTOS',
@@ -1481,8 +1489,37 @@ export class ReportService {
       'INSPECTION PHOTOS',
       'PHOTOGRAPHS',
       'PHOTO SHEET',
-      'PHOTOS:'
-    ]);
+      'PHOTOS:',
+      'PHOTOS',
+      'PHOTO LOG',
+      'PHOTO REPORT',
+      'PHOTOGRAPHIC RECORD',
+      'PHOTOGRAPHIC EVIDENCE',
+      'ATTACHMENTS: PHOTOS',
+      'ATTACHMENTS - PHOTOS',
+      'ATTACHMENT: PHOTOS',
+      'PHOTO',
+      'PICTURES',
+      'ATTACHMENTS',
+    ];
+
+    let photoHeaderIdx = -1;
+    for (const h of possiblePhotoHeaders) {
+      let idx = this.findHeaderIndex(docXml, [h]);
+      if (idx !== -1) {
+        // If this match is in the early part (< 35%) of the document (e.g. Table of Contents) and there's another occurrence later, use the later one
+        if (idx < docXml.length * 0.35) {
+          const laterIdx = docXml.lastIndexOf(h);
+          if (laterIdx > docXml.length * 0.35) {
+            idx = laterIdx;
+          }
+        }
+        if (photoHeaderIdx === -1 || idx < photoHeaderIdx) {
+          photoHeaderIdx = idx;
+        }
+      }
+    }
+
     if (photoHeaderIdx !== -1) {
       const containingTblStart = this.findPrecedingTableStart(docXml, photoHeaderIdx);
       let isInsideTable = false;
@@ -1507,35 +1544,66 @@ export class ReportService {
         }
       }
 
-      if (!isInsideTable) {
-        tblStart = docXml.indexOf('<w:tbl', photoHeaderIdx);
-        if (tblStart !== -1) {
-          tblEnd = this.findMatchingTableEnd(docXml, tblStart);
-        }
-      }
-
       const photoResult = await this.embedUploadedPhotos(zip, photos);
 
-      if (isBannerTable) {
-        // The header is in a 1-row banner table (e.g. KTI Table 7). The actual photo grid table is the NEXT table following it.
-        const nextTblStart = docXml.indexOf('<w:tbl', tblEnd);
-        if (nextTblStart !== -1) {
-          const nextTblEnd = this.findMatchingTableEnd(docXml, nextTblStart);
-          if (nextTblEnd !== -1) {
-            docXml = docXml.substring(0, nextTblStart) + photoResult.tableXml + docXml.substring(nextTblEnd);
-          }
-        } else {
-          docXml = docXml.substring(0, tblEnd) + photoResult.tableXml + docXml.substring(tblEnd);
-        }
-      } else if (isInsideTable && tblStart !== -1 && tblEnd !== -1) {
+      if (isInsideTable && !isBannerTable) {
         // Multi-row table (e.g. Table 13 in master-template): Keep Row 0 and replace rows 1..N
         const row0End = docXml.indexOf('</w:tr>', photoHeaderIdx) + 7;
         if (row0End > photoHeaderIdx && row0End < tblEnd) {
           docXml = docXml.substring(0, row0End) + photoResult.rowsXml + docXml.substring(tblEnd - 8);
         }
-      } else if (tblStart !== -1 && tblEnd !== -1) {
-        // Standalone table following photo header in paragraph
-        docXml = docXml.substring(0, tblStart) + photoResult.tableXml + docXml.substring(tblEnd);
+      } else {
+        // Standalone photo section (after a 1-row banner table or after a paragraph header like in 03 Appendix03)
+        let replaceStart = -1;
+        if (isBannerTable) {
+          replaceStart = tblEnd;
+        } else {
+          // Paragraph header: replace starts immediately after this header paragraph
+          const pEnd = docXml.indexOf('</w:p>', photoHeaderIdx);
+          replaceStart = pEnd !== -1 ? pEnd + 6 : photoHeaderIdx;
+        }
+
+        // Determine where photo content ends: look for subsequent major section markers
+        const nextMarkers = [
+          'Inspection results',
+          'KTI Middle East Inspector',
+          'Inspector Name',
+          'Stamp & Sign',
+          'SIGNATURES',
+          'CLIENT / COMPANY',
+          'Distribution List',
+        ];
+
+        let nextSectionStart = -1;
+        for (const marker of nextMarkers) {
+          const markerIdx = docXml.indexOf(marker, replaceStart);
+          if (markerIdx !== -1) {
+            const markerTblStart = this.findPrecedingTableStart(docXml, markerIdx);
+            const candidateStart = (markerTblStart !== -1 && markerTblStart >= replaceStart)
+              ? markerTblStart
+              : docXml.lastIndexOf('<w:p', markerIdx);
+            if (candidateStart !== -1 && candidateStart >= replaceStart) {
+              if (nextSectionStart === -1 || candidateStart < nextSectionStart) {
+                nextSectionStart = candidateStart;
+              }
+            }
+          }
+        }
+
+        // If no subsequent section marker is found, replace up to the document's final <w:sectPr or </w:body>
+        let replaceEnd = nextSectionStart;
+        if (replaceEnd === -1) {
+          const lastSectPr = docXml.lastIndexOf('<w:sectPr');
+          if (lastSectPr > replaceStart) {
+            replaceEnd = lastSectPr;
+          } else {
+            const bodyClose = docXml.lastIndexOf('</w:body>');
+            replaceEnd = bodyClose !== -1 ? bodyClose : docXml.length;
+          }
+        }
+
+        // Replace the entire photo section (removes ALL sample photo tables/drawings)
+        docXml = docXml.substring(0, replaceStart) + photoResult.tableXml + docXml.substring(replaceEnd);
       }
 
       // Ensure DrawingML namespaces are present on <w:document>
@@ -1576,6 +1644,9 @@ export class ReportService {
 
     // Save modified document.xml
     zip.file(docXmlPath, docXml);
+
+    // Clean orphaned template sample photos and unreferenced relationships
+    await this.cleanOrphanedMedia(zip, docXml);
 
     // === 9. UPDATE HEADERS & FOOTERS ===
     await this.updateHeadersAndFooters(zip, inspection, project, dateLong, dateStr);
@@ -3484,17 +3555,6 @@ ${rowsXml}
     for (const cand of candidates) {
       if (cand && fs.existsSync(cand)) return cand;
     }
-    // Dev fallback: if target photo is missing locally (e.g. uploaded in cloud container),
-    // pick any existing photo from storage/photos so local test doesn't fail to embed an image
-    try {
-      const photosDir = path.join(process.cwd(), 'storage', 'photos');
-      if (fs.existsSync(photosDir)) {
-        const localPhotos = fs.readdirSync(photosDir).filter(f => /\.(jpe?g|png|webp)$/i.test(f));
-        if (localPhotos.length > 0) {
-          return path.join(photosDir, localPhotos[0]);
-        }
-      }
-    } catch {}
     return '';
   }
 
@@ -3563,16 +3623,6 @@ ${rowsXml}
           }
         }
 
-        // 3. Fallback: load available sample image so an actual photo image is ALWAYS rendered
-        if (!buf) {
-          const fallbackPath = this.resolvePhotoPath('');
-          if (fallbackPath && fs.existsSync(fallbackPath)) {
-            try {
-              buf = fs.readFileSync(fallbackPath);
-            } catch {}
-          }
-        }
-
         if (buf) {
           const mediaExt = ext === 'png' ? 'png' : 'jpeg';
           const mediaName = `insp_photo_${i + 1}.${mediaExt}`;
@@ -3617,8 +3667,8 @@ ${rowsXml}
 
     if (photoCards.length === 0) {
       return {
-        tableXml: `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>No photographs attached for this inspection report.</w:t></w:r></w:p>`,
-        rowsXml: '',
+        tableXml: `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:i/><w:color w:val="7F7F7F"/><w:sz w:val="20"/></w:rPr><w:t>No photographs attached for this inspection report.</w:t></w:r></w:p>`,
+        rowsXml: `<w:tr w:rsidR="00ED010A"><w:tc><w:tcPr><w:tcW w:w="10790" w:type="dxa"/><w:gridSpan w:val="2"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:i/><w:color w:val="7F7F7F"/><w:sz w:val="20"/></w:rPr><w:t>No photographs attached for this inspection report.</w:t></w:r></w:p></w:tc></w:tr>`,
         hasPhotos: false,
       };
     }
@@ -3892,6 +3942,68 @@ ${rowsXml}
     });
 
     return result;
+  }
+
+  /**
+   * Purge template sample photos and unreferenced relationships from the DOCX package.
+   * Ensures zero leftover placeholder/sample images in generated reports and preview.
+   * Preserves header logos, footer stamps, and newly embedded inspection photos.
+   */
+  private async cleanOrphanedMedia(zip: JSZip, docXml: string): Promise<void> {
+    try {
+      const relsPath = 'word/_rels/document.xml.rels';
+      const relsEntry = zip.file(relsPath);
+      if (relsEntry) {
+        let relsXml = await relsEntry.async('string');
+        const relRegex = /<Relationship\s+[^>]*?Id="([^"]+)"[^>]*?Target="([^"]+)"[^>]*\/>/g;
+        let m;
+        const toRemoveIds: string[] = [];
+        while ((m = relRegex.exec(relsXml)) !== null) {
+          const rId = m[1];
+          const target = m[2];
+          // Only check image relationships targeted at media/
+          if (target.includes('media/') || m[0].includes('image')) {
+            // Check if rId is actually used in docXml
+            const isUsed = docXml.includes(`"${rId}"`) || docXml.includes(`=${rId} `) || docXml.includes(`>${rId}<`);
+            if (!isUsed) {
+              toRemoveIds.push(rId);
+            }
+          }
+        }
+
+        if (toRemoveIds.length > 0) {
+          for (const rId of toRemoveIds) {
+            const rx = new RegExp(`<Relationship\\b[^>]*?Id="${rId}"[^>]*\\/>`, 'g');
+            relsXml = relsXml.replace(rx, '');
+          }
+          zip.file(relsPath, relsXml);
+        }
+      }
+
+      // Collect all referenced media filenames across all .rels files in the archive
+      const allRelsTexts: string[] = [];
+      for (const name of Object.keys(zip.files)) {
+        if (name.endsWith('.rels')) {
+          const entry = zip.file(name);
+          if (entry) {
+            const txt = await entry.async('string');
+            allRelsTexts.push(txt);
+          }
+        }
+      }
+      const combinedRels = allRelsTexts.join(' ');
+
+      // Remove any word/media/ file not referenced in any .rels
+      const mediaFiles = Object.keys(zip.files).filter(k => k.startsWith('word/media/'));
+      for (const mf of mediaFiles) {
+        const baseName = path.basename(mf);
+        if (!combinedRels.includes(baseName)) {
+          zip.remove(mf);
+        }
+      }
+    } catch (err) {
+      console.warn('Media cleanup warning (non-critical):', err);
+    }
   }
 
   /**
