@@ -580,16 +580,18 @@ export class ReportService {
     const project = inspection.project!;
 
     // === 1. METADATA REPLACEMENTS ===
+    // Strip template sample text and replace strictly with actual project/inspection metadata
     const replacements: [RegExp | string, string][] = [
-      [/ADNOC Onshore/g, escapeXml(project.customerName)],
-      [/P\.O\. Box 270, Abu Dhabi, UAE/g, escapeXml(project.customerAddress || 'P.O. Box 270, Abu Dhabi, UAE')],
-      [/KSB MIL CONTROLS LIMITED/g, escapeXml(project.supplierName)],
-      [/P30339B-RFI-INST-008-ARC-INT-KSB-010\s*9/g, escapeXml(inspection.reportNumber)],
+      [/ADNOC Onshore/g, escapeXml(project.customerName || '')],
+      [/P\.O\. Box 270, Abu Dhabi, UAE/g, escapeXml(project.customerAddress || '')],
+      [/KSB MIL CONTROLS LIMITED/gi, escapeXml(project.supplierName || '')],
+      [/Mr\.\s*Alex\s*Davis\s*\(KSB\s*MIL\s*Contract\s*Management\)/gi, escapeXml((project as any).contactPerson || rfiExtracted.contactPerson || project.supplierName || '')],
+      [/P30339B-RFI-INST-008-ARC-INT-KSB-010\s*9/g, escapeXml(inspection.reportNumber || '')],
       [/15\s*\/\s*0\s*9\s*\/\s*2026/g, dateStr],
-      [/04108-PM-INST-008/g, escapeXml(project.poNumber)],
-      [/EPC for SE AiP5 Project \(On plot\) - ASAB\/SAHIL \(Package 1\)/g, escapeXml(project.projectName)],
+      [/04108-PM-INST-008/g, escapeXml(project.poNumber || '')],
+      [/EPC for SE AiP5 Project \(On plot\) - ASAB\/SAHIL \(Package 1\)/g, escapeXml(project.projectName || '')],
       [/Meladoor\s*,\s*Annamanada\s*-\s*680741,\s*Kerala,\s*India\./g, escapeXml(inspection.location || project.supplierAddress || '')],
-      [/Report No:\s*001/g, `Report No: ${escapeXml(inspection.reportNumber)}`],
+      [/Report No:\s*001/g, `Report No: ${escapeXml(inspection.reportNumber || '')}`],
       [/15 Sept 2026/g, dateLong],
       [/15\s*\/0\s*9\s*\/2026/g, dateStr],
       [/<w:t>po<\/w:t>/g, `<w:t>${escapeXml(project.poNumber || '')}</w:t>`],
@@ -601,23 +603,28 @@ export class ReportService {
 
     // === 2. DYNAMIC ITP & MATERIAL EXTRACTION ===
 
-    const itpNo = inspection.itpNumber || itpExtracted.itpNumber || rfiExtracted.itpReference || (project as any).itpNumber || 'P30339B-30-99-52-4607';
-    const itpRev = inspection.itpRevision || itpExtracted.revision || rfiExtracted.itpRevision || (project as any).itpRevision || 'C';
+    const itpNo = inspection.itpNumber || itpExtracted.itpNumber || rfiExtracted.itpReference || (project as any).itpNumber || '';
+    const itpRev = inspection.itpRevision || itpExtracted.revision || rfiExtracted.itpRevision || (project as any).itpRevision || '';
     let itpFullRef = itpNo;
-    if (itpRev && !new RegExp(`Rev\\.?\\s*${itpRev}`, 'i').test(itpNo) && !itpNo.includes(itpRev)) {
+    if (itpNo && itpRev && !new RegExp(`Rev\\.?\\s*${itpRev}`, 'i').test(itpNo) && !itpNo.includes(itpRev)) {
       itpFullRef = `${itpNo} Rev ${itpRev}`;
     }
 
-    let materialSummary = inspection.materialDescription || rfiExtracted.materialDescription || 'CONTROL VALVES AND ITS COMPONENTS';
+    const itemsSummaryFallback = (inspection.items || [])
+      .map((i: any) => i.itemName || i.description || i.tagNumber)
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(', ');
+    let materialSummary = inspection.materialDescription || rfiExtracted.materialDescription || itpExtracted.materialDescription || itemsSummaryFallback || '';
     if (/Certification 3\.2/i.test(materialSummary)) {
-      materialSummary = 'CONTROL VALVES AND ITS COMPONENTS';
+      materialSummary = itemsSummaryFallback || '';
     }
-    const effectiveProjectName = project.projectName || rfiExtracted.projectName || 'EPC for SE AiP5 Project (On plot) - ASAB/SAHIL (Package 1)';
+    const effectiveProjectName = project.projectName || rfiExtracted.projectName || itpExtracted.projectName || '';
 
     // === 2.1 PAGE 1 FORM FIELD UPDATES (Robust Label Matching for Blank & Custom Templates) ===
     const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
     const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
-    const supplierJobs = listToRender.map((i: any) => i.jobNo).filter(Boolean).join(', ') || 'CD77E001-1';
+    const supplierJobs = listToRender.map((i: any) => i.jobNo).filter(Boolean).join(', ');
 
     // PO Number
     docXml = this.setCellValueAfterLabel(docXml, 'P.O. No:', project.poNumber || '');
@@ -628,20 +635,20 @@ export class ReportService {
     docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No.:', project.poNumber || '');
 
     // Requisition & Report No
-    docXml = this.setCellValueAfterLabel(docXml, 'Requisition No:', inspection.reportNumber);
-    docXml = this.setCellValueAfterLabel(docXml, 'Requisition No.:', inspection.reportNumber);
-    docXml = this.setCellValueAfterLabel(docXml, 'Report No:', inspection.reportNumber);
-    docXml = this.setCellValueAfterLabel(docXml, 'Report No.:', inspection.reportNumber);
-    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No:', inspection.reportNumber);
-    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No.:', inspection.reportNumber);
+    docXml = this.setCellValueAfterLabel(docXml, 'Requisition No:', inspection.reportNumber || '');
+    docXml = this.setCellValueAfterLabel(docXml, 'Requisition No.:', inspection.reportNumber || '');
+    docXml = this.setCellValueAfterLabel(docXml, 'Report No:', inspection.reportNumber || '');
+    docXml = this.setCellValueAfterLabel(docXml, 'Report No.:', inspection.reportNumber || '');
+    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No:', inspection.reportNumber || '');
+    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No.:', inspection.reportNumber || '');
 
     // Dates
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Order:', dateLong);
+    docXml = this.setCellValueAfterLabel(docXml, 'Date of Order:', rfiExtracted.orderDate || dateLong);
     docXml = this.setCellValueAfterLabel(docXml, 'Date(s) of Visit(s):', dateStr);
     docXml = this.setCellValueAfterLabel(docXml, 'Date of Visit:', dateStr);
     docXml = this.setCellValueAfterLabel(docXml, 'Inspection Date:', dateStr);
     docXml = this.setCellValueAfterLabel(docXml, 'Date of Previous Visit:', inspection.previousVisitDate ? new Date(inspection.previousVisitDate).toLocaleDateString('en-GB') : 'NA');
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Next Scheduled Visit:', inspection.nextVisitDate ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB') : '16/09/2026');
+    docXml = this.setCellValueAfterLabel(docXml, 'Date of Next Scheduled Visit:', inspection.nextVisitDate ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB') : 'NA');
 
     // Supplier Job No & Project Name
     docXml = this.setCellValueAfterLabel(docXml, 'Supplier Job No:', supplierJobs);
@@ -650,12 +657,13 @@ export class ReportService {
     docXml = this.setCellValueAfterLabel(docXml, 'Project:', effectiveProjectName);
 
     // Supplier & Location
-    const supplierFull = [project.supplierName, project.supplierAddress].filter(Boolean).join('\n') || project.supplierName || 'KSB MIL Controls Limited';
+    const supplierFull = [project.supplierName, project.supplierAddress].filter(Boolean).join('\n') || project.supplierName || rfiExtracted.supplierName || '';
     docXml = this.setCellValueAfterLabel(docXml, 'Supplier:', supplierFull);
     docXml = this.setCellValueAfterLabel(docXml, 'Vendor:', supplierFull);
     docXml = this.setCellValueAfterLabel(docXml, 'Manufacturer:', supplierFull);
-    docXml = this.setCellValueAfterLabel(docXml, 'Location:', inspection.location || project.supplierAddress || 'Meladoor, Annamanada, Kerala, India');
-    docXml = this.setCellValueAfterLabel(docXml, 'Place of Inspection:', inspection.location || project.supplierAddress || 'Meladoor, Annamanada, Kerala, India');
+    const effectiveLocation = inspection.location || project.supplierAddress || rfiExtracted.inspectionLocation || '';
+    docXml = this.setCellValueAfterLabel(docXml, 'Location:', effectiveLocation);
+    docXml = this.setCellValueAfterLabel(docXml, 'Place of Inspection:', effectiveLocation);
 
     // Customer
     if (project.customerName) {
@@ -671,8 +679,10 @@ export class ReportService {
     // Filter attended activities (or fall back to all inspection activities if none are graded yet)
     let attendedActivities = (inspection.activities || []).filter((act: any) => {
       const result = inspection.results?.find((r: any) => r.activityId === act.id);
-      return act.status === 'ACCEPTABLE' || act.status === 'ACCEPTED' || act.status === 'SATISFACTORY' ||
-             act.status === 'COMPLETED' || act.status === 'NOT_ACCEPTABLE' || (result && result.status !== 'PENDING');
+      const st = (act.status || '').toUpperCase();
+      return st === 'ACCEPTABLE' || st === 'ACCEPTED' || st === 'SATISFACTORY' ||
+             st === 'PASSED' || st === 'COMPLETED' || st === 'NOT_ACCEPTABLE' ||
+             st === 'ON_HOLD' || (result && result.status !== 'PENDING');
     });
     if (attendedActivities.length === 0 && (inspection.activities || []).length > 0) {
       attendedActivities = inspection.activities || [];
@@ -725,11 +735,11 @@ export class ReportService {
       rfiExtracted.contactPerson ||
       '';
 
-    const inspectorName = inspection.inspector?.fullName || 'Inspection Engineer';
+    const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted.inspectorName || '';
 
     // Wood Template Table 1 Header Population
     if (isWoodTemplate) {
-      docXml = this.populateWoodTable1(docXml, inspection, project, dateStr, rfiExtracted);
+      docXml = this.populateWoodTable1(docXml, inspection, project, dateStr, rfiExtracted, itpExtracted, attendedActivities);
     }
 
     // Flash Report Table 1 & Table 2 Header Fields
@@ -739,7 +749,7 @@ export class ReportService {
       docXml = this.setCellValueInNextCell(docXml, ['FIR Rev. № ►', 'FIR Rev. №', 'FIR Rev No', 'FIR Rev. No'], (inspection as any).revisionNumber || rfiExtracted.poRevision || '0');
       docXml = this.setCellValueInNextCell(docXml, ['VISIT DATE/PERIOD ►', 'VISIT DATE/PERIOD'], effectiveInspectionDate);
       docXml = this.setCellValueInNextCell(docXml, ['RFI (NOI) № ►', 'RFI (NOI) №', 'RFI (NOI) No'], effectiveNotificationNo);
-      docXml = this.setCellValueInNextCell(docXml, ['RFI (NOI) Rev. № ►', 'RFI (NOI) Rev. №', 'RFI (NOI) Rev'], (inspection as any).rfiRevision || 'Rev A');
+      docXml = this.setCellValueInNextCell(docXml, ['RFI (NOI) Rev. № ►', 'RFI (NOI) Rev. №', 'RFI (NOI) Rev'], (inspection as any).rfiRevision || rfiExtracted.rfiRevision || '');
       docXml = this.setCellValueInNextCell(docXml, ['ITP № ►', 'ITP №', 'ITP No'], itpNo);
       // ITP Activity entry: Must provide ITP SL. No. / Clause No. and activity name
       const actEntries = attendedActivities.map((a: any) => {
@@ -758,19 +768,19 @@ export class ReportService {
           return cleanName;
         }
       }).filter(Boolean);
-      const itpActName = actEntries.join(', ') || 'ITP SL. NO. 59 - Impeller Balancing';
+      const itpActName = actEntries.join(', ');
       docXml = this.setCellValueInNextCell(docXml, ['ITP ACTIVIY № ►', 'ITP ACTIVITY № ►', 'ITP ACTIVIY №', 'ITP ACTIVITY №'], itpActName);
       docXml = this.setCellValueInNextCell(docXml, ['PROJECT NAME ►'], effectiveProjectName);
-      docXml = this.setCellValueInNextCell(docXml, ['PROJECT № ►', 'PROJECT №', 'PROJECT NO'], project.projectNumber || 'P12567A');
+      docXml = this.setCellValueInNextCell(docXml, ['PROJECT № ►', 'PROJECT №', 'PROJECT NO'], project.projectNumber || rfiExtracted.projectNumber || '');
       docXml = this.setCellValueInNextCell(docXml, ['CLIENT (EPC) NAME ►', 'CLIENT (EPC) NAME'], effectiveContractor || effectiveClientName);
       docXml = this.setCellValueInNextCell(docXml, ['END USER NAME ►', 'END USER NAME'], effectiveClientName);
       docXml = this.setCellValueInNextCell(docXml, ['VENDOR NAME ►', 'VENDOR NAME'], effectiveVendor);
-      docXml = this.setCellValueInNextCell(docXml, ['SUBVENDOR NAME ►', 'SUBVENDOR NAME'], (project as any).subvendorName || '-');
-      docXml = this.setCellValueInNextCell(docXml, ['INSPECTION LOCATION ►', 'INSPECTION LOCATION'], inspection.location || project.supplierAddress || 'Meladoor, Annamanada, Kerala, India');
-      docXml = this.setCellValueInNextCell(docXml, ['COUNTRY ►', 'COUNTRY'], (inspection as any).country || 'India');
+      docXml = this.setCellValueInNextCell(docXml, ['SUBVENDOR NAME ►', 'SUBVENDOR NAME'], (project as any).subvendorName || rfiExtracted.subVendor || '-');
+      docXml = this.setCellValueInNextCell(docXml, ['INSPECTION LOCATION ►', 'INSPECTION LOCATION'], effectiveLocation);
+      docXml = this.setCellValueInNextCell(docXml, ['COUNTRY ►', 'COUNTRY'], (inspection as any).country || rfiExtracted.country || '');
       docXml = this.setCellValueInNextCell(docXml, ['KTI Inspector Name ►', 'KTI Inspector Name'], inspectorName);
-      docXml = this.setCellValueInNextCell(docXml, ['CLIENT VENDOR PO/WO № ►', 'CLIENT VENDOR PO/WO №'], project.poNumber || '');
-      docXml = this.setCellValueInNextCell(docXml, ['PO/WO № DATE ►', 'PO/WO № DATE'], dateStr);
+      docXml = this.setCellValueInNextCell(docXml, ['CLIENT VENDOR PO/WO № ►', 'CLIENT VENDOR PO/WO №'], project.poNumber || rfiExtracted.poNumber || '');
+      docXml = this.setCellValueInNextCell(docXml, ['PO/WO № DATE ►', 'PO/WO № DATE'], rfiExtracted.orderDate || dateStr);
 
       docXml = this.setCellValueInNextCell(docXml, ['Flash Report No', 'Flash  Report  No'], effectiveReportNo);
       docXml = this.setCellValueInNextCell(docXml, ['Rev #', 'Rev#'], (inspection as any).revisionNumber || rfiExtracted.poRevision || '0');
@@ -796,29 +806,32 @@ export class ReportService {
       ], effectiveNotificationNo);
       docXml = this.setCellValueInNextCell(docXml, ['Inspection Date'], effectiveInspectionDate);
 
-      // Check "During Mfg." checkbox in Table 2
-      const duringMfgIdx = docXml.indexOf('During Mfg.');
-      if (duringMfgIdx !== -1) {
-        const prevCheckBox = docXml.lastIndexOf('<w:checkBox>', duringMfgIdx);
+      // Check appropriate inspection stage checkbox in Table 2 based on inspectionType
+      const stageCheckboxLabel = /final/i.test(inspection.inspectionType || '') ? 'Final'
+        : /pre/i.test(inspection.inspectionType || '') ? 'PIM'
+        : 'During Mfg.';
+      const stageIdx = docXml.indexOf(stageCheckboxLabel);
+      if (stageIdx !== -1) {
+        const prevCheckBox = docXml.lastIndexOf('<w:checkBox>', stageIdx);
         const nextCheckBoxEnd = docXml.indexOf('</w:checkBox>', prevCheckBox);
-        if (prevCheckBox !== -1 && nextCheckBoxEnd !== -1 && nextCheckBoxEnd < duringMfgIdx) {
+        if (prevCheckBox !== -1 && nextCheckBoxEnd !== -1 && nextCheckBoxEnd < stageIdx) {
           const checkedBoxXml = '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>';
           docXml = docXml.substring(0, prevCheckBox) + checkedBoxXml + docXml.substring(nextCheckBoxEnd + 13);
         }
       }
     } else if (!isWoodTemplate) {
-      docXml = this.setCellValueInNextCell(docXml, ['Flash Report No', 'Flash  Report  No'], inspection.reportNumber || '001');
+      docXml = this.setCellValueInNextCell(docXml, ['Flash Report No', 'Flash  Report  No'], inspection.reportNumber || '');
       docXml = this.setCellValueInNextCell(docXml, ['Date:'], dateStr);
       docXml = this.setCellValueInNextCell(docXml, ['PROJECT NAME'], effectiveProjectName);
       docXml = this.setCellValueInNextCell(docXml, ['CLIENT/ COMPANY', 'CLIENT / COMPANY', 'CLIENT/COMPANY'], effectiveClientName);
       docXml = this.setCellValueInNextCell(docXml, ['CONTRACTOR', 'CONTRACTOR '], effectiveContractor);
       docXml = this.setCellValueInNextCell(docXml, ['Vendor / Supplier', 'Vendor/Supplier', 'VENDOR / SUPPLIER'], effectiveVendor);
       docXml = this.setCellValueInNextCell(docXml, ['Contact Person'], effectiveContactPerson);
-      docXml = this.setCellValueInNextCell(docXml, ['Contractor PO No:', 'Contractor PO No'], project.poNumber || '2745-2024-73004-AC');
-      docXml = this.setCellValueInNextCell(docXml, ['Contractor  Project #', 'Contractor Project #'], project.projectNumber || '2745');
-      docXml = this.setCellValueInNextCell(docXml, ['Inspector'], inspection.inspector?.fullName || 'Jithin KB');
-      docXml = this.setCellValueInNextCell(docXml, ['Inspection Agency'], inspection.inspector?.organization || 'ERAM');
-      docXml = this.setCellValueInNextCell(docXml, ['Inspection Location'], inspection.location || 'Udupi');
+      docXml = this.setCellValueInNextCell(docXml, ['Contractor PO No:', 'Contractor PO No'], project.poNumber || rfiExtracted.poNumber || '');
+      docXml = this.setCellValueInNextCell(docXml, ['Contractor  Project #', 'Contractor Project #'], project.projectNumber || rfiExtracted.projectNumber || '');
+      docXml = this.setCellValueInNextCell(docXml, ['Inspector'], inspectorName);
+      docXml = this.setCellValueInNextCell(docXml, ['Inspection Agency'], inspection.inspector?.organization || (inspection as any).inspectionAgency || '');
+      docXml = this.setCellValueInNextCell(docXml, ['Inspection Location'], effectiveLocation);
       docXml = this.setCellValueInNextCell(docXml, ['Ins pection Date & Time', 'Inspection Date & Time'], effectiveInspectionDate);
       docXml = this.setCellValueInNextCell(docXml, ['Material Description', 'Material  Description'], materialSummary);
     }
@@ -887,12 +900,7 @@ export class ReportService {
         if (row2Start !== -1 && row2End !== -1 && row2End > row2Start) {
           const isTable3Format = docXml.substring(summaryHeaderIdx, row1End).toLowerCase().includes('area of concern');
           if (isTable3Format) {
-            let summaryText = '';
-            if (inspection.summaryNarrative && inspection.summaryNarrative.trim().length > 15) {
-              summaryText = inspection.summaryNarrative;
-            } else {
-              summaryText = this.synthesizeInspectionSummary(inspection, project, itpFullRef);
-            }
+            const summaryText = this.resolveSummaryNarrative(inspection, project, itpFullRef, attendedActivities);
             const paras = summaryText.split(/\r?\n/).filter(p => p.trim().length > 0);
             const pXml = paras.map(p =>
               `<w:p><w:pPr><w:ind w:left="720" w:right="72"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="16"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="16"/></w:rPr><w:t>${escapeXml(p)}</w:t></w:r></w:p>`
@@ -906,13 +914,14 @@ export class ReportService {
             docXml = docXml.substring(0, row2Start) + table3Row + docXml.substring(row2End);
           } else {
             let summaryBody = '';
-            if (inspection.summaryNarrative && inspection.summaryNarrative.trim().length > 15) {
-              summaryBody = inspection.summaryNarrative.replace(/\s*Result\s*:\s*(Acceptable|Nonconformance|Hold)[^\r\n]*/gi, '').trim();
+            const resolvedSummary = this.resolveSummaryNarrative(inspection, project, itpFullRef, attendedActivities);
+            const hasCustomSummary = inspection.summaryNarrative && inspection.summaryNarrative.trim().length > 15 && !/^conducted\s+below\b/i.test(inspection.summaryNarrative.trim());
+            if (hasCustomSummary) {
+              summaryBody = resolvedSummary.replace(/\s*Result\s*:\s*(Acceptable|Nonconformance|Hold)[^\r\n]*/gi, '').trim();
             } else {
-              const clausesList = (inspection.activities || [])
-                .filter((a: any) => a.status === 'ACCEPTABLE' || a.status === 'NOT_ACCEPTABLE')
+              const clausesList = attendedActivities
                 .map((a: any) => a.clauseNumber).filter(Boolean).join(', ');
-              summaryBody = `The inspection was conducted in accordance with ITP No. ${itpFullRef}, covering the inspection of ${materialSummary}. All inspection activities were carried out as per ITP Clause Nos ${clausesList || '7.3, 7.4(a), 7.5(b), 7.6(c), 7.7(d), 7.8(e), 7.9(e), 7.10(f), 7.12'}.`;
+              summaryBody = `The inspection was conducted in accordance with ITP No. ${itpFullRef}, covering the inspection of ${materialSummary}.${clausesList ? ` All inspection activities were carried out as per ITP Clause Nos ${clausesList}.` : ''}`;
             }
 
             const disp = inspection.disposition || 'Acceptable';
@@ -962,12 +971,7 @@ export class ReportService {
     if (flashSummaryIdx !== -1) {
       const pEnd = docXml.indexOf('</w:p>', flashSummaryIdx) + 6;
       if (pEnd !== -1) {
-        let summaryText = '';
-        if (inspection.summaryNarrative && inspection.summaryNarrative.trim().length > 15) {
-          summaryText = inspection.summaryNarrative.trim();
-        } else {
-          summaryText = this.synthesizeInspectionSummary(inspection, project, itpFullRef);
-        }
+        const summaryText = this.resolveSummaryNarrative(inspection, project, itpFullRef, attendedActivities);
 
         const lines = summaryText.split(/\r?\n/).filter(l => l.trim().length > 0);
         const summaryP = lines.map(line => {
@@ -1001,12 +1005,7 @@ export class ReportService {
       const witnessedIdx = docXml.indexOf('INSPECTION AND TESTS WITNESSED:', p5SummaryIdx);
       if (witnessedIdx !== -1) {
         const rowEnd = docXml.indexOf('</w:tr>', witnessedIdx);
-        let summaryText = '';
-        if (inspection.summaryNarrative && inspection.summaryNarrative.trim().length > 10) {
-          summaryText = inspection.summaryNarrative.trim();
-        } else {
-          summaryText = this.synthesizeInspectionSummary(inspection, project, itpFullRef);
-        }
+        const summaryText = this.resolveSummaryNarrative(inspection, project, itpFullRef, attendedActivities);
 
         const instrIdx = docXml.indexOf('Report the inspections and tests witnessed as per', witnessedIdx);
         if (instrIdx !== -1 && instrIdx < rowEnd) {
@@ -1020,22 +1019,65 @@ export class ReportService {
           }
           const pEnd = docXml.indexOf('</w:p>', instrIdx) + 6;
           if (pStart !== -1 && pEnd !== -1 && pEnd > pStart) {
-            const summaryP = `<w:p><w:pPr><w:jc w:val="both"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(summaryText)}</w:t></w:r></w:p>`;
-            docXml = docXml.substring(0, pStart) + summaryP + docXml.substring(pEnd);
+            const paras = summaryText.split(/\r?\n/).filter(p => p.trim().length > 0);
+            const summaryPs = (paras.length > 0 ? paras : [summaryText]).map(p => {
+              const trimmed = p.trim();
+              const isHeader = /^conducted below/i.test(trimmed);
+              const isEquip = /^\d+\.\s+/i.test(trimmed);
+              const isBullet = /^[•\-\*]/.test(trimmed);
+              const boldTag = (isHeader || isEquip || isBullet) ? '<w:b/><w:bCs/>' : '';
+              const indTag = isEquip ? '<w:ind w:left="720"/>' : isBullet ? '<w:ind w:left="180"/>' : (!isHeader ? '<w:ind w:left="360"/>' : '');
+              return `<w:p><w:pPr>${indTag}<w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:jc w:val="both"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/>${boldTag}</w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/>${boldTag}</w:rPr><w:t xml:space="preserve">${escapeXml(p)}</w:t></w:r></w:p>`;
+            }).join('');
+            docXml = docXml.substring(0, pStart) + summaryPs + docXml.substring(pEnd);
           }
         }
       }
 
-      // Check "further fabrication stages." checkbox in Row 5
-      const furtherFabIdx = docXml.indexOf('further fabrication stages.', p5SummaryIdx);
-      if (furtherFabIdx !== -1) {
-        const prevTr = docXml.lastIndexOf('<w:tr', furtherFabIdx);
-        const nextTr = docXml.indexOf('</w:tr>', furtherFabIdx);
-        const checkIdx = docXml.indexOf('<w:checkBox>', prevTr);
-        const checkEnd = docXml.indexOf('</w:checkBox>', checkIdx);
-        if (checkIdx !== -1 && checkEnd !== -1 && checkEnd < nextTr) {
-          const checkedXml = '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>';
-          docXml = docXml.substring(0, checkIdx) + checkedXml + docXml.substring(checkEnd + 13);
+      // Check appropriate CONCLUSIONS checkboxes based on inspection type, disposition, and activity/observation status
+      const p5TblStart = this.findPrecedingTableStart(docXml, p5SummaryIdx);
+      const p5TblEnd = p5TblStart !== -1 ? this.findMatchingTableEnd(docXml, p5TblStart) : -1;
+      const conclusionsBound = p5TblEnd !== -1 ? p5TblEnd : docXml.length;
+
+      const dispLower = (inspection.disposition || '').toLowerCase();
+      const hasNonAcceptable = attendedActivities.some((a: any) => {
+        const res = inspection.results?.find((r: any) => r.activityId === a.id);
+        const st = ((res?.status || a.status) || '').toUpperCase();
+        return st === 'NOT_ACCEPTABLE' || st === 'ON_HOLD' || st === 'REJECTED';
+      });
+      const isNotReleased = hasNonAcceptable || /reject|not\s*accept|hold|ncr/.test(dispLower);
+      const isFinalInspection = /final/i.test(inspection.inspectionType || '') ||
+        (inspection.reportFormatType || '').toUpperCase() === 'FR' ||
+        attendedActivities.some((a: any) => /release\s*note|before\s*shipment|final\s*inspection|final\s*release|dispatch|shipment/i.test(a.activityName || ''));
+      const hasObservations = (inspection.observations || []).length > 0;
+
+      const checkRowBox = (targetText: string) => {
+        const idx = docXml.indexOf(targetText, p5SummaryIdx);
+        if (idx !== -1 && idx < conclusionsBound) {
+          const prevTr = docXml.lastIndexOf('<w:tr', idx);
+          const nextTr = docXml.indexOf('</w:tr>', idx);
+          const checkIdx = docXml.indexOf('<w:checkBox>', prevTr);
+          const checkEnd = docXml.indexOf('</w:checkBox>', checkIdx);
+          if (checkIdx !== -1 && checkEnd !== -1 && checkEnd < nextTr) {
+            const checkedXml = '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>';
+            docXml = docXml.substring(0, checkIdx) + checkedXml + docXml.substring(checkEnd + 13);
+          }
+        }
+      };
+
+      if (isNotReleased) {
+        checkRowBox('ARE NOT RELEASED');
+        if (hasObservations) {
+          checkRowBox('critical concerns/issues');
+        }
+      } else {
+        checkRowBox('ARE RELEASED');
+        if (isFinalInspection) {
+          checkRowBox('shipment.');
+        } else if (hasObservations) {
+          checkRowBox('subject to completion of the works listed in sect. 8');
+        } else {
+          checkRowBox('further fabrication stages.');
         }
       }
     }
@@ -1046,12 +1088,7 @@ export class ReportService {
       const row0End = docXml.indexOf('</w:tr>', ktiSummaryIdx) + 7;
       const tblEnd = docXml.indexOf('</w:tbl>', row0End);
       if (row0End !== -1 && tblEnd !== -1 && tblEnd > row0End) {
-        let summaryText = '';
-        if (inspection.summaryNarrative && inspection.summaryNarrative.trim().length > 15) {
-          summaryText = inspection.summaryNarrative.trim();
-        } else {
-          summaryText = this.synthesizeInspectionSummary(inspection, project, itpFullRef);
-        }
+        const summaryText = this.resolveSummaryNarrative(inspection, project, itpFullRef, attendedActivities);
         const paras = summaryText.split(/\r?\n/).filter(p => p.trim().length > 0);
         const pXml = paras.map(p => {
           const trimmed = p.trim();
@@ -1162,9 +1199,7 @@ export class ReportService {
             });
           }
           if (stdList.length === 0) {
-            stdList = (inspection as any).standards || (project as any).standards || [
-              { docNo: 'ASTM A961', rev: '', description: '' }
-            ];
+            stdList = (inspection as any).standards || (project as any).standards || [];
           }
           const standardsRows = this.buildStandardsRowsXml(stdList);
           docXml = docXml.substring(0, headerTrEnd) + standardsRows + docXml.substring(innerTableEnd);
@@ -1194,10 +1229,7 @@ export class ReportService {
             dwgList = itpExtracted.drawings;
           }
           if (dwgList.length === 0) {
-            dwgList = (inspection as any).drawings || (project as any).drawings || [
-              { docNo: itpNo || 'PNC105- PMVALVEITP', rev: itpRev || '5', statusNmdc: '', statusCompany: '', description: 'ITP' },
-              { docNo: '2745-73004AC-J005-019- Manual Valves Drawing', rev: '', statusNmdc: '', statusCompany: '', description: '' }
-            ];
+            dwgList = (inspection as any).drawings || (project as any).drawings || [];
           }
           const drawingsRows = this.buildDrawingsRowsXml(dwgList, itpNo, itpRev);
           docXml = docXml.substring(0, headerTrEnd) + drawingsRows + docXml.substring(innerTableEnd);
@@ -1243,10 +1275,7 @@ export class ReportService {
         const headerTrEnd = docXml.indexOf('</w:tr>', threeColInstIdx) + 7;
         const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
         if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          const instList = (inspection.instruments && inspection.instruments.length > 0) ? inspection.instruments : [
-            { instrumentName: 'Vernier Caliper', description: '', expiryDate: null },
-            { instrumentName: 'PMI Machine', description: 'SciAps   X200', expiryDate: '2027-07-13' }
-          ];
+          const instList = inspection.instruments || [];
           const instRows = this.buildThreeColInstrumentRowsXml(instList);
           docXml = docXml.substring(0, headerTrEnd) + instRows + docXml.substring(innerTableEnd);
         }
@@ -1279,7 +1308,7 @@ export class ReportService {
           const row0 = rows[0];
           const row2 = rows[2];
           const newRow1 = this.buildTestResultsRowXml(attendedActivities, inspection.items || [], inspection.results || []);
-          const newRow3 = this.buildCertificationReviewedRowXml((inspection as any).certificationNotes);
+          const newRow3 = this.buildCertificationReviewedRowXml((inspection as any).certificationNotes, inspection);
 
           const row0Start = tblXml.indexOf(row0);
           const tablePrefix = tblXml.substring(0, row0Start);
@@ -1927,9 +1956,61 @@ export class ReportService {
   }
 
   /**
+   * Check whether a summary narrative was auto-generated by synthesizeInspectionSummary
+   */
+  public isAutoSynthesizedSummary(text?: string | null): boolean {
+    if (!text) return false;
+    return /^conducted\s+below\b/i.test(text.trim());
+  }
+
+  /**
+   * Resolve summary narrative for report generation.
+   * Respects manually authored custom narratives, but refreshes stale auto-generated
+   * narratives (e.g. legacy 3.11/3.13/3.14 placeholders or unselected ITP clauses).
+   */
+  private resolveSummaryNarrative(
+    inspection: any,
+    project: any,
+    itpFullRef?: string,
+    attendedActivities?: any[]
+  ): string {
+    const raw = (inspection?.summaryNarrative || '').trim();
+    if (raw.length <= 10) {
+      return this.synthesizeInspectionSummary(inspection, project, itpFullRef);
+    }
+
+    if (this.isAutoSynthesizedSummary(raw)) {
+      const normalizeClause = (c: string) =>
+        (c || '').trim().replace(/^sl\s*(?:no\.?)?\s*/i, '').replace(/^clause\s*/i, '').toLowerCase();
+
+      const narrativeClauses = [...raw.matchAll(/ITP\s+SL\s+No\s+([^\s–-]+)/gi)].map(m => normalizeClause(m[1]));
+      const activeList = (attendedActivities && attendedActivities.length > 0)
+        ? attendedActivities
+        : (inspection?.activities || []);
+      const activeClauses = activeList
+        .map((a: any) => normalizeClause(a.clauseNumber || ''))
+        .filter(Boolean);
+
+      if (activeClauses.length > 0) {
+        const activeSet = new Set(activeClauses);
+        const narrativeSet = new Set(narrativeClauses);
+        const hasUnselectedClause = narrativeClauses.some(c => !activeSet.has(c));
+        const missingSelectedClause = activeClauses.some(c => !narrativeSet.has(c));
+        if (narrativeClauses.length === 0 || hasUnselectedClause || missingSelectedClause) {
+          return this.synthesizeInspectionSummary(inspection, project, itpFullRef);
+        }
+      } else if (narrativeClauses.some(c => c === '3.11' || c === '3.13' || c === '3.14')) {
+        return this.synthesizeInspectionSummary(inspection, project, itpFullRef);
+      }
+    }
+
+    return raw;
+  }
+
+  /**
    * Synthesize rich engineering narrative for report summary.
    * Format:
-   * Conducted below activates as per the ITP
+   * Conducted below activities as per the ITP
    *                 1. <Equipment/System Name>
    * •	ITP  SL No <Clause> – <Activity Name>
    *  <Detailed technical verification citing standards and acceptance criteria>
@@ -1952,39 +2033,63 @@ export class ReportService {
       equipName = project.projectName;
     }
     if (!equipName) {
-      equipName = 'Jacking Oil System';
+      equipName = 'Inspected Equipment / Materials';
     }
 
-    // 2. Attended / witnessed activities (prefer acceptable/satisfactory, fallback to offered)
+    // 2. Attended / witnessed activities (prefer selected/evaluated activities, fallback only to this inspection's offered activities)
     let acts = (inspection?.activities || []).filter((a: any) => {
+      const result = (inspection?.results || []).find((r: any) => r.activityId === a.id);
       const st = (a.status || '').toUpperCase();
-      return st === 'ACCEPTABLE' || st === 'ACCEPTED' || st === 'SATISFACTORY' || st === 'PASSED';
+      return st === 'ACCEPTABLE' || st === 'ACCEPTED' || st === 'SATISFACTORY' ||
+             st === 'PASSED' || st === 'COMPLETED' || st === 'NOT_ACCEPTABLE' ||
+             st === 'ON_HOLD' || (result && result.status !== 'PENDING');
     });
     if (acts.length === 0) {
       acts = (inspection?.activities || []).filter((a: any) => a.activityName && a.activityName.trim().length > 1);
     }
+
     if (acts.length === 0) {
-      acts = [
-        { clauseNumber: '3.11', activityName: 'Interconnecting Pipe Visual Testing' },
-        { clauseNumber: '3.13', activityName: 'Interconnecting Pipe Cleanliness Inspection Before Piping Assembly' },
-        { clauseNumber: '3.14', activityName: 'Interconnecting Pipe PMI' },
-      ];
+      const inspTypeLabel = (inspection?.inspectionType || 'Inspection').trim();
+      return [
+        'Conducted below activities as per the ITP',
+        `                1. ${equipName}`,
+        ` ${inspTypeLabel} was conducted for ${equipName} in accordance with the approved ITP${itpFullRef ? ` (${itpFullRef})` : ''} and project specifications.`,
+      ].join('\n');
     }
 
     const lines: string[] = [
-      'Conducted below activates as per the ITP',
+      'Conducted below activities as per the ITP',
       `                1. ${equipName}`,
     ];
 
     for (const a of acts) {
-      const rawClause = (a.clauseNumber || '').trim().replace(/^sl\s*(?:no\.?)?\s*/i, '');
+      const rawClause = (a.clauseNumber || '').trim().replace(/^sl\s*(?:no\.?)?\s*/i, '').replace(/^clause\s*/i, '');
       const clauseStr = rawClause || 'ITP Clause';
       const cleanName = (a.activityName || '')
         .split('\t')[0]
         .replace(/^P\.O\.\s*item\(s\):?\s*/i, '')
         .trim();
+      const result = (inspection?.results || []).find((r: any) => r.activityId === a.id);
+      const effectiveStatus = (result?.status || a.status || 'ACCEPTABLE').toUpperCase();
       const bulletTitle = `•\tITP  SL No ${clauseStr} – ${cleanName}`;
-      const narrative = this.generateActivityNarrative(cleanName, clauseStr, equipName);
+
+      let narrative = '';
+      if (result?.remarks && result.remarks.trim().length > 3) {
+        narrative = result.remarks.trim();
+        const extraParams: string[] = [];
+        if (result.testMedium && !narrative.toLowerCase().includes(String(result.testMedium).toLowerCase())) {
+          extraParams.push(`Test Medium: ${result.testMedium}`);
+        }
+        if (result.testPressure != null && !narrative.includes(String(result.testPressure))) {
+          extraParams.push(`Test Pressure: ${result.testPressure} ${result.pressureUnit || 'kg/cm²'}`);
+        }
+        if (extraParams.length > 0) {
+          narrative = `${narrative} (${extraParams.join(', ')}).`;
+        }
+      } else {
+        narrative = this.generateActivityNarrative(cleanName, clauseStr, equipName, effectiveStatus);
+      }
+
       lines.push(bulletTitle);
       lines.push(` ${narrative}`);
     }
@@ -1995,8 +2100,26 @@ export class ReportService {
   /**
    * Generate technical verification narrative for an inspection activity citing ASME/API/ISO standards
    */
-  private generateActivityNarrative(activityName: string, clauseNumber: string, equipmentName: string): string {
+  private generateActivityNarrative(activityName: string, clauseNumber: string, equipmentName: string, status: string = 'ACCEPTABLE'): string {
     const actLower = (activityName || '').toLowerCase();
+    const stUpper = (status || 'ACCEPTABLE').toUpperCase();
+    const isRejected = stUpper === 'NOT_ACCEPTABLE' || stUpper === 'REJECTED';
+    const isOnHold = stUpper === 'ON_HOLD';
+    const outcomeText = isRejected
+      ? 'found not acceptable (refer to non-conformance / observations).'
+      : isOnHold
+      ? 'placed on hold pending resolution.'
+      : 'found acceptable.';
+
+    // Loose ship items / spares / special tools
+    if (actLower.includes('loose ship') || actLower.includes('spare') || actLower.includes('special tool')) {
+      return `Verification of ${activityName} was carried out against the approved packing list, Bill of Materials (BOM), and PO/ITP requirements. Quantities, part numbers, preservation, and tagging were checked and ${outcomeText}`;
+    }
+
+    // Release note / final release before shipment
+    if (actLower.includes('release note') || actLower.includes('before shipment') || actLower.includes('final release') || actLower.includes('dispatch')) {
+      return `Final inspection and review of quality dossier, fabrication/test records, and release documentation for ${activityName} were completed in accordance with approved ITP clause ${clauseNumber || 'requirements'} and client/project release requirements, and ${outcomeText}`;
+    }
 
     // Visual Testing / Inspection
     if (actLower.includes('visual') || actLower.includes('vt') || actLower.includes('appearance')) {
@@ -2016,17 +2139,17 @@ export class ReportService {
 
     // Dynamic Balancing / Impeller Balancing
     if (actLower.includes('balanc')) {
-      return `Dynamic balancing of the impeller assembly was witnessed. Vibration amplitudes and unbalance levels were recorded and verified to be within the allowable residual unbalance tolerances in accordance with ISO 1940 / API 610, and found acceptable.`;
+      return `Dynamic balancing of the rotating / impeller assembly was witnessed. Vibration amplitudes and unbalance levels were recorded and verified to be within the allowable residual unbalance tolerances in accordance with applicable project standards, and ${outcomeText}`;
     }
 
     // Hydrostatic / Pressure Testing
     if (actLower.includes('hydro') || actLower.includes('leak') || actLower.includes('pressure test')) {
-      return `Hydrostatic pressure test was witnessed at the specified test pressure and held for the required duration. No evidence of leakage, pressure drop, or permanent deformation was observed, and results were found acceptable in accordance with the applicable code and approved procedure.`;
+      return `Hydrostatic / pressure test was witnessed at the specified test pressure and held for the required duration. No evidence of leakage, pressure drop, or permanent deformation was observed, and results were ${outcomeText}`;
     }
 
     // Performance Test
     if (actLower.includes('performance')) {
-      return `Pump performance testing was witnessed. Flow rate, differential head, power consumption, and operating parameters were verified across the operating curve and found acceptable in accordance with the approved test procedure.`;
+      return `Equipment performance testing was witnessed. Operating parameters were verified against the approved data sheets and test procedure, and ${outcomeText}`;
     }
 
     // Vibration Test
@@ -2085,7 +2208,7 @@ export class ReportService {
     }
 
     // Default general narrative
-    return `Inspection and testing for ${activityName} were carried out in accordance with approved ITP clause ${clauseNumber || 'requirements'}, applicable project specifications, and referenced standards. The results were verified and found acceptable.`;
+    return `Inspection and testing for ${activityName} were carried out in accordance with approved ITP clause ${clauseNumber || 'requirements'}, applicable project specifications, and referenced standards. The results were verified and ${outcomeText}`;
   }
 
   /**
@@ -2307,11 +2430,11 @@ export class ReportService {
         actEntries.push(code || rawName.substring(0, 25));
       }
     }
-    const actCodesStr = Array.from(new Set(actEntries)).join(', ') || 'PMI';
+    const actCodesStr = Array.from(new Set(actEntries)).join(', ') || 'Inspection as per ITP';
 
     return listToRender.map((item: any, idx: number) => {
       const tag = item.tagNumber || item.jobNo || item.serialNumber || `Item-${idx + 1}`;
-      const desc = item.itemName || item.valveSeries || item.description || 'Valve Component';
+      const desc = item.itemName || item.valveSeries || item.description || '';
       const qty = String(item.presentedQty || item.totalQty || '1');
 
       return `<w:tr w:rsidR="007937EA" w:rsidTr="008030D9">
@@ -2425,7 +2548,7 @@ export class ReportService {
     const rows = listToRender.map((item, idx) => {
       const poItem = escapeXml(item.poItemNo || `'${idx + 1}`);
       const tag = escapeXml(item.tagNumber || `Item-${idx + 1}`);
-      const desc = escapeXml(item.itemName || item.itemDescription || 'Control Valve');
+      const desc = escapeXml(item.itemName || item.itemDescription || '');
       const qty = String(item.presentedQty || item.orderedQty || 1);
       const accept = String(item.acceptedThisVisit || item.presentedQty || qty);
       const reject = '-';
@@ -2484,25 +2607,29 @@ export class ReportService {
     const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
     const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
 
-    const itpNo = itpFullRef || inspection.itpNumber || project.itpNumber || 'P30339B-30-99-52-4607 Rev C';
-    const supplierName = project.supplierName || 'KSB MIL Controls Limited';
+    const itpNo = itpFullRef || inspection.itpNumber || project.itpNumber || '';
+    const supplierName = project.supplierName || '';
+    const inspTypeLabel = inspection.inspectionType || 'Inspection';
 
     // 1. Visit opening header
-    const p1 = `<w:p><w:pPr><w:spacing w:before="120" w:after="120"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="20"/></w:rPr><w:t>Visited ${escapeXml(supplierName)} on ${escapeXml(dateLong)}, the inspection was conducted according to ITP- ${escapeXml(itpNo)}</w:t></w:r></w:p>`;
+    const visitTarget = supplierName ? `Visited ${supplierName} on ${dateLong}` : `Inspection conducted on ${dateLong}`;
+    const itpSuffix = itpNo ? `, according to ITP ${itpNo}` : '';
+    const p1 = `<w:p><w:pPr><w:spacing w:before="120" w:after="120"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="20"/></w:rPr><w:t>${escapeXml(visitTarget + itpSuffix)}</w:t></w:r></w:p>`;
 
     // 2. Day header
     const p2 = `<w:p><w:pPr><w:spacing w:before="120" w:after="80"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:u w:val="single"/><w:sz w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:u w:val="single"/><w:sz w:val="20"/></w:rPr><w:t>Day 1 (${escapeXml(dateStr)})</w:t></w:r></w:p>`;
 
-    // 3. Valves inspected summary
+    // 3. Items inspected summary
     const itemsDesc = listToRender.map((item: any, idx: number) => {
       const parts = [`${idx + 1})`];
-      if (item.serialNumber) parts.push(`Valve SL No: ${item.serialNumber}`);
+      if (item.itemName) parts.push(item.itemName);
+      if (item.serialNumber) parts.push(`SL No: ${item.serialNumber}`);
       if (item.jobNo) parts.push(`Job No (${item.jobNo})`);
       if (item.tagNumber) parts.push(`Tag No ${item.tagNumber}`);
       return parts.join(' ');
-    }).join(', ') || 'Control Valves';
+    }).join(', ') || inspection.materialDescription || 'Offered Items';
 
-    const p3 = `<w:p><w:pPr><w:spacing w:before="60" w:after="160"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="19"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="19"/></w:rPr><w:t>FAT Conducted for the ${escapeXml(itemsDesc)}</w:t></w:r></w:p>`;
+    const p3 = `<w:p><w:pPr><w:spacing w:before="60" w:after="160"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="19"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="19"/></w:rPr><w:t>${escapeXml(inspTypeLabel)} Conducted for ${escapeXml(itemsDesc)}</w:t></w:r></w:p>`;
 
     // 4. Activity paragraphs
     let actParagraphs = '';
@@ -2538,64 +2665,69 @@ export class ReportService {
   private synthesizeActivityNarrative(act: any, result?: any): string {
     const actNameLower = (act.activityName || '').toLowerCase();
     const clause = act.clauseNumber || '';
+    const statusUpper = ((result?.status || act.status) || 'ACCEPTABLE').toUpperCase();
+    const resultLabel = statusUpper === 'NOT_ACCEPTABLE' ? 'not acceptable'
+      : statusUpper === 'ON_HOLD' ? 'on hold'
+      : 'acceptable';
 
     if (actNameLower.includes('shell') || actNameLower.includes('body mount') || actNameLower.includes('hydro')) {
-      const press = result?.testPressure ? `${result.testPressure} ${result.pressureUnit || 'bar'}` : '285 bar';
-      const time = result?.holdingTimeMin ? `${result.holdingTimeMin} minutes` : '15 minutes';
-      const medium = result?.testMedium || 'water';
+      const press = result?.testPressure ? ` at a test pressure of ${result.testPressure} ${result.pressureUnit || 'bar'}` : '';
+      const time = result?.holdingTimeMin ? `, with a holding time of ${result.holdingTimeMin} minutes` : '';
+      const medium = result?.testMedium ? ` using ${result.testMedium}` : '';
       const leak = result?.leakageObserved || 'No leakage was observed during the test';
-      return `Conducted the ${act.activityName} using ${medium} at a test pressure of ${press}, with a holding time of ${time}. ${leak}. The test met the acceptance criteria in accordance with approved test procedure and was found acceptable.`;
+      return `Conducted the ${act.activityName}${medium}${press}${time}. ${leak}. The test met the acceptance criteria in accordance with approved test procedure and was found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('seat leakage') || actNameLower.includes('seat leak')) {
-      const press = result?.testPressure ? `${result.testPressure} ${result.pressureUnit || 'kg/cm²'}` : '3.5 kg/cm²';
+      const press = result?.testPressure ? ` at ${result.testPressure} ${result.pressureUnit || 'kg/cm²'}` : '';
+      const medium = result?.testMedium ? ` using ${result.testMedium} as the test medium` : '';
       const leak = result?.leakageObserved || 'No leakage was observed';
-      return `Seat leakage test was conducted using ${result?.testMedium || 'water'} as the test medium at ${press}. The acceptance criteria were in accordance with FCI 70-2 and the leakage class specified in the approved data sheet/approved test procedure. ${leak}. The test was found acceptable.`;
+      return `Seat leakage test was conducted${medium}${press}. The acceptance criteria were verified in accordance with the approved data sheet/approved test procedure. ${leak}. The test was found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('actuator') || actNameLower.includes('chamber')) {
-      const press = result?.testPressure ? `${result.testPressure} ${result.pressureUnit || 'bar'}` : '118 bar';
-      const time = result?.holdingTimeMin ? `${result.holdingTimeMin} minutes` : '10 minutes';
-      return `Conducted the actuator chamber strength and leakage test at a test pressure of ${press}, with a holding time of ${time}. The actuator leakage test was also performed by stroking the actuator, and no leakage was observed during the test.`;
+      const press = result?.testPressure ? ` at a test pressure of ${result.testPressure} ${result.pressureUnit || 'bar'}` : '';
+      const time = result?.holdingTimeMin ? `, with a holding time of ${result.holdingTimeMin} minutes` : '';
+      return `Conducted the actuator chamber strength and leakage test${press}${time}. No leakage was observed during the test and results were found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('stroke') || actNameLower.includes('opening') || actNameLower.includes('closing')) {
-      return `Stroke checking and opening/closing time were verified with reference to the approved data sheet and found acceptable.`;
+      return `Stroke checking and opening/closing time were verified with reference to the approved data sheet and found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('linearity')) {
-      return `Linearity was checked with reference to the approved test procedure, AGES-SP-04-002 and IEC 60534-4, and was found acceptable.`;
+      return `Linearity was checked with reference to the approved test procedure and applicable standards, and was found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('hysteresis')) {
-      return `Hysteresis was checked with reference to the approved test procedure, AGES-SP-04-002 and IEC 60534-4, and was found acceptable.`;
+      return `Hysteresis was checked with reference to the approved test procedure and applicable standards, and was found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('accessories')) {
-      return `Accessories were verified with reference to the approved data sheet and found acceptable.`;
+      return `Accessories were verified with reference to the approved data sheet and found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('failure action') || actNameLower.includes('dead band')) {
-      return `The failure action test/dead band test was conducted with reference to the approved test procedure, AGES-SP-04-002 and IEC 60534-4, and was found acceptable.`;
+      return `The failure action / dead band test was conducted with reference to the approved test procedure and applicable standards, and was found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('dimension') || actNameLower.includes('nameplate') || actNameLower.includes('name plate') || actNameLower.includes('visual')) {
-      return `Overall dimensions, nameplate details, visual inspection, and markings were verified with reference to the approved data sheet and drawings and were found acceptable.`;
+      return `Overall dimensions, nameplate details, visual inspection, and markings were verified with reference to the approved data sheet and drawings and were found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('fugitive')) {
-      return `Fugitive Emission Production Test was conducted using helium gas. No leakage was observed, and the valve met the acceptance criteria.`;
+      return `Fugitive emission test was verified against approved project acceptance criteria and found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('dft') || actNameLower.includes('paint') || actNameLower.includes('surface')) {
-      return `Surface preparation and painting DFT were inspected with calibrated gauge. No sagging, contaminations, orange peel, cracking, blistering, rust, damages or any other defects found. Found acceptable.`;
+      return `Surface preparation and painting DFT were inspected with calibrated gauge. Coating quality was verified against project specification and found ${resultLabel}.`;
     }
 
     if (actNameLower.includes('packing')) {
-      return `As per approved procedure confirmed all the items and packing done making sure there is proper structural and climate proofing done.`;
+      return `Packing and preservation were verified against approved packing procedure and project requirements, and found ${resultLabel}.`;
     }
 
-    return `${act.activityName} was conducted in accordance with approved ITP clause ${clause} and project specifications. Result: Acceptable.`;
+    return `${act.activityName} was conducted in accordance with approved ITP clause ${clause} and project specifications. Result: ${resultLabel.toUpperCase()}.`;
   }
 
   /**
@@ -2606,10 +2738,12 @@ export class ReportService {
     const listToRender = offeredItems.length > 0 ? offeredItems : (items || []);
 
     // Determine fallback ITP Step / SL. No. / Clause No. from active inspection activities
-    const attendedActs = (inspection?.activities || []).filter((a: any) =>
-      a.status === 'ACCEPTABLE' || a.status === 'ACCEPTED' || a.status === 'SATISFACTORY' || a.status === 'COMPLETED' ||
-      (inspection?.results || []).some((r: any) => r.activityId === a.id && (r.status === 'ACCEPTABLE' || r.status === 'ACCEPTED'))
-    );
+    const attendedActs = (inspection?.activities || []).filter((a: any) => {
+      const st = (a.status || '').toUpperCase();
+      return st === 'ACCEPTABLE' || st === 'ACCEPTED' || st === 'SATISFACTORY' ||
+        st === 'PASSED' || st === 'COMPLETED' || st === 'NOT_ACCEPTABLE' || st === 'ON_HOLD' ||
+        (inspection?.results || []).some((r: any) => r.activityId === a.id && r.status !== 'PENDING');
+    });
     const actsToUse = attendedActs.length > 0 ? attendedActs : (inspection?.activities || []);
     const clauseNums = Array.from(new Set(
       actsToUse.map((a: any) => {
@@ -2619,7 +2753,7 @@ export class ReportService {
     ));
     const fallbackStep = clauseNums.length > 0
       ? `ITP SL. NO. ${clauseNums.join(', ')}`
-      : (defaultItpStep && !/visual\s*(?:and|&)?\s*dimension/i.test(defaultItpStep) ? defaultItpStep : 'ITP SL. NO. 1');
+      : (defaultItpStep && !/visual\s*(?:and|&)?\s*dimension/i.test(defaultItpStep) ? defaultItpStep : '');
 
     const blankRow = `<w:tr w:rsidR="00925296" w:rsidTr="00FF4246">
   <w:trPr><w:trHeight w:val="312"/></w:trPr>
@@ -2632,8 +2766,8 @@ export class ReportService {
 
     const rows = listToRender.map((item, idx) => {
       const itemNo = escapeXml(item.poItemNo || String(idx + 1));
-      const tag = escapeXml(item.tagNumber || item.materialCode || 'SODS25195');
-      const desc = escapeXml(item.itemName || item.itemDescription || 'VALVE ITEM');
+      const tag = escapeXml(item.tagNumber || item.materialCode || '');
+      const desc = escapeXml(item.itemName || item.itemDescription || '');
       const qty = escapeXml(String(item.presentedQty || item.orderedQty || 1));
 
       // Determine item-specific ITP step if linked results exist
@@ -2674,20 +2808,22 @@ export class ReportService {
    * Build 3-column Measuring Instruments & Calibration table rows (Table 11: Identification No, Description, Calibration Due Date)
    */
   private buildThreeColInstrumentRowsXml(instruments: any[]): string {
-    const list = (instruments && instruments.length > 0) ? instruments : [
-      { instrumentName: 'Vernier Caliper', description: '', expiryDate: null },
-      { instrumentName: 'PMI Machine', description: 'SciAps   X200', expiryDate: '2027-07-13' }
-    ];
+    const list = (instruments && instruments.length > 0) ? [...instruments] : [];
+    if (list.length === 0) {
+      list.push({ instrumentName: 'NA', description: 'No measuring instruments recorded', calibrationDue: 'NA' });
+    }
 
     return list.map((inst: any) => {
-      const name = escapeXml(inst.instrumentName || inst.name || 'Instrument');
-      const desc = escapeXml(inst.description || inst.model || '');
+      const name = escapeXml(inst.instrumentName || inst.name || '');
+      const desc = escapeXml(inst.description || inst.model || inst.serialNumber || '');
       let due = '';
       if (inst.expiryDate) {
         const d = new Date(inst.expiryDate);
-        due = `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
+        due = !isNaN(d.getTime())
+          ? `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`
+          : String(inst.expiryDate);
       } else {
-        due = inst.calibrationDue || '13-07-2027';
+        due = inst.calibrationDue || 'NA';
       }
 
       return `<w:tr w:rsidR="006318D2" w:rsidTr="00B8677D">
@@ -2715,9 +2851,7 @@ export class ReportService {
    * Build Applicable Standards table rows (Table 4)
    */
   private buildStandardsRowsXml(standards?: any[]): string {
-    const rawList = standards && standards.length > 0 ? [...standards] : [
-      { docNo: 'ASTM A961', rev: '', description: '' }
-    ];
+    const rawList = standards && standards.length > 0 ? [...standards] : [];
     const list = rawList.map(s => typeof s === 'string' ? { docNo: s, rev: '', description: '' } : s);
     while (list.length < 3) {
       list.push({ docNo: '', rev: '', description: '' });
@@ -2741,10 +2875,9 @@ export class ReportService {
    * Build Applicable Drawings / Documents table rows (Table 5)
    */
   private buildDrawingsRowsXml(drawings?: any[], itpNo?: string, itpRev?: string): string {
-    const defaultList = [
-      { docNo: itpNo || 'PNC105- PMVALVEITP', rev: itpRev || '5', statusNmdc: '', statusCompany: '', description: 'ITP' },
-      { docNo: '2745-73004AC-J005-019- Manual Valves Drawing', rev: '', statusNmdc: '', statusCompany: '', description: '' }
-    ];
+    const defaultList: any[] = itpNo
+      ? [{ docNo: itpNo, rev: itpRev || '', statusNmdc: '', statusCompany: '', description: 'ITP' }]
+      : [];
     const rawList = drawings && drawings.length > 0 ? [...drawings] : defaultList;
     const list = rawList.map(d => typeof d === 'string' ? { docNo: d, rev: '', statusNmdc: '', statusCompany: '', description: '' } : d);
     while (list.length < 2) {
@@ -2773,11 +2906,10 @@ export class ReportService {
    * Build ITP Stage Results table rows (Table 8)
    */
   private buildItpStageRowsXml(itpFullRef: string, stages?: any[]): string {
-    const defaultStage = itpFullRef.includes('REV') ? itpFullRef : `${itpFullRef} REV :-5`;
     const rawList = stages && stages.length > 0 ? [...stages] : [];
     const list = rawList.map(st => typeof st === 'string' ? { itpRef: itpFullRef, stage: '', description: st, results: 'Acceptable' } : st);
-    if (list.length === 0) {
-      list.push({ itpRef: defaultStage, stage: '', description: '', results: '' });
+    if (list.length === 0 && itpFullRef) {
+      list.push({ itpRef: itpFullRef, stage: '', description: '', results: '' });
     }
     while (list.length < 3) {
       list.push({ itpRef: '', stage: '', description: '', results: '' });
@@ -2811,20 +2943,33 @@ export class ReportService {
         const clause = act.clauseNumber ? `Clause ${act.clauseNumber}` : 'Clause / ITP Stage';
         const actName = act.activityName || 'Inspection Activity';
         const res = (results || []).find((r: any) => r.activityId === act.id);
+        const effStatus = ((res?.status || act.status) || 'ACCEPTABLE').toUpperCase();
+        const resultLabel = effStatus === 'NOT_ACCEPTABLE' ? 'NOT ACCEPTABLE'
+          : effStatus === 'ON_HOLD' ? 'ON HOLD'
+          : 'ACCEPTABLE';
 
         let findingsText = '';
         if (res && res.remarks) {
           findingsText = res.remarks;
         } else if (/PMI|Positive Material/i.test(actName)) {
-          findingsText = `Witnessed Positive Material Identification (PMI) on casing, pipe material including welds for Item(s): ${defaultItemsText}. Testing was performed utilizing a calibrated PMI Analyzer (SciAps X200). Material chemical composition, key alloying elements (Cr, Ni, Mo, etc.), and alloy grades were verified against approved Material Test Certificates (MTCs) and applicable ASME/ASTM specifications. Results: Conform to requirements - ACCEPTABLE.`;
+          findingsText = `Witnessed Positive Material Identification (PMI) on presented components for Item(s): ${defaultItemsText}. Material chemical composition and alloy grades were verified against approved Material Test Certificates (MTCs) and applicable project specifications. Results: ${resultLabel}.`;
         } else if (/Hydro|Pressure|Leak/i.test(actName)) {
-          findingsText = `Witnessed pressure / leak testing for Item(s): ${defaultItemsText} in accordance with approved test procedures and project specifications. Test pressure held for the designated holding period with zero pressure drop and zero leakage observed. Results: ACCEPTABLE.`;
+          const params = [
+            res?.testMedium ? `Medium: ${res.testMedium}` : '',
+            res?.testPressure ? `Pressure: ${res.testPressure} ${res.pressureUnit || 'kg/cm²'}` : '',
+            res?.holdingTimeMin ? `Hold: ${res.holdingTimeMin} min` : '',
+          ].filter(Boolean).join(', ');
+          findingsText = `Witnessed pressure / leak testing for Item(s): ${defaultItemsText} in accordance with approved test procedures and project specifications.${params ? ` (${params}).` : ''} Results: ${resultLabel}.`;
         } else if (/Visual|Dimension/i.test(actName)) {
-          findingsText = `Carried out visual and dimensional examination on Item(s): ${defaultItemsText}. Dimensions, flange faces, wall thickness, bevel ends, markings, and overall workmanship verified against approved fabrication drawings. Results: ACCEPTABLE.`;
+          findingsText = `Carried out visual and dimensional examination on Item(s): ${defaultItemsText} against approved fabrication drawings and project specifications. Results: ${resultLabel}.`;
         } else if (/Hardness/i.test(actName)) {
-          findingsText = `Witnessed hardness testing on parent metal and weld heat-affected zones for Item(s): ${defaultItemsText}. Recorded hardness values were verified within project specified limits. Results: ACCEPTABLE.`;
+          findingsText = `Witnessed hardness testing on Item(s): ${defaultItemsText}. Recorded hardness values were verified against project specified limits. Results: ${resultLabel}.`;
+        } else if (/Loose ship|spare|special tool/i.test(actName)) {
+          findingsText = `Verified ${actName} for Item(s): ${defaultItemsText} against approved packing list, BOM, and ITP requirements. Quantities, tagging, and preservation checked. Results: ${resultLabel}.`;
+        } else if (/release note|before shipment|final release/i.test(actName)) {
+          findingsText = `Completed final inspection and review of release documentation for ${actName} (${defaultItemsText}) in accordance with approved ITP and client release requirements. Results: ${resultLabel}.`;
         } else {
-          findingsText = `Witnessed and verified ${actName} for Item(s): ${defaultItemsText} in full accordance with approved ITP requirements and project specifications. All quality parameters and acceptance criteria were witnessed and verified. Results: ACCEPTABLE.`;
+          findingsText = `Witnessed and verified ${actName} for Item(s): ${defaultItemsText} in accordance with approved ITP requirements and project specifications. Results: ${resultLabel}.`;
         }
 
         paras.push(`<w:p>
@@ -2853,14 +2998,23 @@ export class ReportService {
   /**
    * Build Table 11 Row 3: 5- CERTIFICATION REVIEWED AND/OR SIGNED content
    */
-  private buildCertificationReviewedRowXml(certNotes?: string): string {
-    const defaultNotes = [
-      '1. Reviewed and verified Vendor Material Test Certificates (EN 10204 Type 3.1 / 3.2) for casing, pipe materials, and consumables against approved project specifications; chemical analysis and mechanical test properties found fully compliant.',
-      '2. Reviewed calibration certificates of measuring & test equipment (SciAps X200 PMI Machine, Vernier Calipers, Pressure Gauges) and confirmed all instruments are valid within their calibration validity period.',
-      '3. Verified Quality Control records, NDT operator qualifications, and welding procedure specifications (WPS/PQR). Inspection & Test Plan (ITP) stage witness signed and endorsed.'
+  private buildCertificationReviewedRowXml(certNotes?: string, inspection?: any): string {
+    const instNames = (inspection?.instruments || [])
+      .map((i: any) => [i.instrumentName, i.serialNumber ? `(S/N: ${i.serialNumber})` : ''].filter(Boolean).join(' '))
+      .filter(Boolean)
+      .join(', ');
+    const itpLabel = inspection?.itpNumber ? `ITP (${inspection.itpNumber})` : 'Inspection & Test Plan (ITP)';
+    const rfiLabel = inspection?.rfiDocument?.originalFilename ? ` / RFI (${inspection.rfiDocument.originalFilename})` : '';
+
+    const generatedNotes: string[] = [
+      `1. Reviewed applicable quality control records, material/test documentation, and inspection dossiers against ${itpLabel}${rfiLabel} and approved project specifications.`,
+      instNames
+        ? `2. Reviewed valid calibration certificates of measuring & test equipment used (${instNames}).`
+        : `2. Reviewed calibration status and validity of measuring & test equipment where applicable to the witnessed activities.`,
+      `3. Verified applicable inspection and test reports and endorsed ${itpLabel} stage sign-off.`
     ];
 
-    const notesList = certNotes ? [certNotes] : defaultNotes;
+    const notesList = certNotes ? [certNotes] : generatedNotes;
     const paras = notesList.map(n => `<w:p>
   <w:pPr><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
   <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(n)}</w:t></w:r>
@@ -2881,7 +3035,9 @@ export class ReportService {
     inspection: any,
     project: any,
     dateStr: string,
-    rfiExtracted: any
+    rfiExtracted: any,
+    itpExtracted: any = {},
+    attendedActivities?: any[]
   ): string {
     const reportNoIdx = docXml.indexOf('REPORT NO.');
     if (reportNoIdx === -1) return docXml;
@@ -2901,70 +3057,83 @@ export class ReportService {
 
     const effectiveReportNo = (inspection.reportNumber && inspection.reportNumber !== '001')
       ? inspection.reportNumber
-      : (effectiveNotificationNo || 'P5-DBN-Vendor PO #- Vendor Name-IR-XXXX');
+      : (effectiveNotificationNo || inspection.reportNumber || '');
 
-    const effectiveContractNo = project.projectNumber && project.projectNumber !== 'Not specified'
-      ? project.projectNumber
-      : (rfiExtracted.projectNumber || 'PROJECT 5.0 (P5)');
+    const effectiveContractNo = (project.projectNumber && project.projectNumber !== 'Not specified' ? project.projectNumber : '') ||
+      rfiExtracted.projectNumber ||
+      itpExtracted.projectNumber ||
+      project.projectName ||
+      '';
 
     const effectiveClientName = project.customerName ||
       rfiExtracted.clientName ||
       rfiExtracted.customerName ||
-      'ADNOC GAS';
+      itpExtracted.clientName ||
+      itpExtracted.customerName ||
+      '';
 
-    let equipmentDesc = inspection.materialDescription ||
+    const equipmentDesc = inspection.materialDescription ||
       rfiExtracted.materialDescription ||
+      itpExtracted.materialDescription ||
       (inspection.items && inspection.items.length > 0
-        ? inspection.items.map((i: any) => i.tagNumber || i.itemName).filter(Boolean).join(', ')
-        : 'POSITIVE MATERIAL IDENTIFICATION ON CASING, PIPE MATERIAL INCLUDING WELDS');
+        ? inspection.items.map((i: any) => i.itemName || i.tagNumber).filter(Boolean).join(', ')
+        : '');
 
     const mrNoAndClass = (inspection as any).mrNumber ||
       rfiExtracted.mrNumber ||
+      itpExtracted.mrNumber ||
       (inspection as any).inspectionClass ||
-      'Class 1 / MR-001';
+      'NA';
 
     const effectiveVendor = project.supplierName ||
       rfiExtracted.vendorName ||
       rfiExtracted.supplierName ||
-      'Triveni Turbines Limited';
+      itpExtracted.supplier ||
+      itpExtracted.supplierName ||
+      '';
 
-    let effectiveOrderNo = project.poNumber && project.poNumber !== 'Not specified'
-      ? project.poNumber
-      : (rfiExtracted.poNumber && rfiExtracted.poNumber !== 'Not specified' ? rfiExtracted.poNumber : '');
+    let effectiveOrderNo = (project.poNumber && project.poNumber !== 'Not specified' ? project.poNumber : '') ||
+      (rfiExtracted.poNumber && rfiExtracted.poNumber !== 'Not specified' ? rfiExtracted.poNumber : '') ||
+      (itpExtracted.poNumber || '');
     if (!effectiveOrderNo) {
       const poMatch = (inspection.reportNumber || effectiveNotificationNo).match(/PO\.?([0-9A-Za-z_-]+)/i);
-      effectiveOrderNo = poMatch ? poMatch[1] : '608200';
+      effectiveOrderNo = poMatch ? poMatch[1] : '';
     }
 
-    const effectiveSubVendor = rfiExtracted.subVendor ||
-      project.supplierName ||
-      effectiveVendor;
+    const effectiveSubVendor = (project as any).subSupplierName ||
+      rfiExtracted.subVendor ||
+      'NA';
 
-    const orderDate = rfiExtracted.orderDate || dateStr;
+    const orderDate = rfiExtracted.orderDate || '';
 
     const addressForOrder = project.supplierAddress ||
       rfiExtracted.supplierAddress ||
-      '12A, Peenya Industrial Area, Bangalore - 560 058';
+      inspection.location ||
+      '';
 
     const subOrderNo = rfiExtracted.subOrderNo || 'NA';
 
     const inspectionLocation = inspection.location ||
+      rfiExtracted.inspectionLocation ||
       project.supplierAddress ||
-      'Meladoor, Annamanada, Kerala, India';
+      '';
 
     const inspectorName = inspection.inspector?.fullName ||
       (inspection as any).inspectorName ||
       rfiExtracted.inspectorName ||
-      'Adarsh MS';
+      '';
 
     const inspectionAgency = inspection.inspector?.organization ||
       (inspection as any).inspectionAgency ||
       rfiExtracted.inspectionAgency ||
-      'Intertek';
+      '';
 
-    const stageInspection = (inspection.activities && inspection.activities.length > 0)
-      ? inspection.activities.map((a: any) => a.activityName).slice(0, 2).join(' / ')
-      : (rfiExtracted.stageInspection || 'Witness / PMI');
+    const stageActs = (attendedActivities && attendedActivities.length > 0)
+      ? attendedActivities
+      : (inspection.activities || []);
+    const stageInspection = stageActs.length > 0
+      ? stageActs.map((a: any) => a.activityName).filter(Boolean).slice(0, 2).join(' / ')
+      : (inspection.inspectionType || rfiExtracted.stageInspection || '');
 
     const nextVisitDate = inspection.nextVisitDate
       ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB')
@@ -3090,9 +3259,9 @@ export class ReportService {
         item.valveSeries,
         item.rating,
         item.bodyMaterial,
-        item.itemName || 'Control Valve'
+        item.itemName || ''
       ].filter(Boolean);
-      const desc = escapeXml(descParts.join(' ') || item.itemDescription || 'Control Valve');
+      const desc = escapeXml(descParts.join(' ') || item.itemDescription || '');
 
       return `<w:tr w:rsidR="00BA3CA3" w:rsidRPr="007863FA" w14:paraId="60D020C6" w14:textId="77777777" w:rsidTr="003A37F9">
   <w:trPr><w:cantSplit/><w:trHeight w:val="429"/></w:trPr>
@@ -3136,7 +3305,7 @@ export class ReportService {
     const rows = listToRender.map((item, idx) => {
       const poItem = escapeXml(item.poItemNo || `'${idx + 1}`);
       const tag = escapeXml(item.tagNumber || `Item-${idx + 1}`);
-      const name = escapeXml(item.itemName || item.itemDescription || 'Control Valve');
+      const name = escapeXml(item.itemName || item.itemDescription || '');
       const ordQty = item.orderedQty ? String(item.orderedQty) : '';
       const presQty = item.presentedQty ? String(item.presentedQty) : '1';
       const accThis = item.acceptedThisVisit ? String(item.acceptedThisVisit) : presQty;
@@ -3194,7 +3363,7 @@ export class ReportService {
   private buildScopeRowsXml(inspection: any, activities: any[]): string {
     // Only offered items
     const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
-    const itemsStr = escapeXml((offeredItems.length ? offeredItems : inspection.items)?.map((i: any) => i.tagNumber).join(', ') || 'Control Valve');
+    const itemsStr = escapeXml((offeredItems.length ? offeredItems : inspection.items)?.map((i: any) => i.tagNumber || i.itemName).filter(Boolean).join(', ') || inspection.materialDescription || '');
 
     const blankRow = `<w:tr w:rsidR="00737F9A">
   <w:trPr><w:cantSplit/><w:trHeight w:val="333"/></w:trPr>
@@ -3324,18 +3493,45 @@ export class ReportService {
   }
 
   /**
-   * Build clean Documents Used table in OpenXML format
+   * Build clean Documents Used table in OpenXML format from actual inspection documents, RFI, ITP, and PO
    */
   private buildDocumentsTableXml(inspection: any, project: any, itpNo?: string, itpRev?: string): string {
-    const itpDoc = itpNo || inspection.itpNumber || (project as any).itpNumber || 'P30339B-30-99-52-4607';
-    const effectiveRev = itpRev || inspection.itpRevision || (project as any).itpRevision || 'C';
+    const itpDoc = itpNo || inspection.itpNumber || (project as any).itpNumber || '';
+    const effectiveRev = itpRev || inspection.itpRevision || (project as any).itpRevision || '';
 
-    const docs = [
-      { no: inspection.reportNumber || 'RFI', rev: '0', title: 'Request For Inspection (RFI)' },
-      { no: itpDoc, rev: effectiveRev, title: 'INSPECTION AND TEST PLAN FOR CONTROL VALVES' },
-      { no: project.poNumber || 'P-AiP5-12-IC15-003', rev: '0', title: 'Contractor Purchase Order' },
-      { no: 'P30350-12-99-90-4863', rev: '1', title: 'Control Valve Hydrostatic & Leakage Test Procedure' },
-    ];
+    const docs: { no: string; rev: string; title: string }[] = [];
+    if (inspection.rfiDocument || inspection.notificationNo || inspection.reportNumber) {
+      docs.push({
+        no: inspection.notificationNo || inspection.rfiDocument?.originalFilename || inspection.reportNumber || 'RFI',
+        rev: (inspection as any).rfiRevision || '0',
+        title: inspection.rfiDocument?.title || 'Request For Inspection (RFI)',
+      });
+    }
+    if (itpDoc || inspection.itpDocument) {
+      docs.push({
+        no: itpDoc || inspection.itpDocument?.originalFilename || '',
+        rev: effectiveRev || '0',
+        title: inspection.itpDocument?.title || 'Inspection and Test Plan (ITP)',
+      });
+    }
+    if (project.poNumber) {
+      docs.push({
+        no: project.poNumber,
+        rev: (project as any).poRevision || '0',
+        title: 'Purchase Order',
+      });
+    }
+    for (const d of (inspection.documents || [])) {
+      if (d.id === inspection.rfiDocumentId || d.id === inspection.itpDocumentId) continue;
+      docs.push({
+        no: d.originalFilename || d.title || '',
+        rev: '0',
+        title: d.documentType || d.title || 'Reference Document',
+      });
+    }
+    if (docs.length === 0) {
+      docs.push({ no: '', rev: '', title: '' });
+    }
 
     const rowsXml = docs.map(d => `<w:tr w:rsidR="00BA788A">
   <w:trPr><w:cantSplit/><w:trHeight w:val="333"/></w:trPr>
@@ -3715,11 +3911,7 @@ ${rowsXml}
    */
   private buildEquipmentTableXml(instruments: any[]): string {
     const listToRender = (instruments && instruments.length > 0) ? instruments : [
-      { instrumentName: 'Stop Watch', serialNumber: 'MQC599', certificateNo: 'SLT/26/02/415/008', expiryDate: '2027-02-27' },
-      { instrumentName: 'FE Testing machine', serialNumber: 'FC25004354', certificateNo: 'SLT/26/02/415/009', expiryDate: '2027-02-27' },
-      { instrumentName: 'Measuring Tape', serialNumber: 'M509', certificateNo: 'SLT/26/02/415/010', expiryDate: '2027-02-27' },
-      { instrumentName: 'Vernier Caliper', serialNumber: 'VC102', certificateNo: 'SLT/26/02/415/011', expiryDate: '2027-02-27' },
-      { instrumentName: 'Pressure Gauge', serialNumber: 'PG7701', certificateNo: 'SLT/26/02/415/012', expiryDate: '2027-02-27' },
+      { instrumentName: 'NA', serialNumber: 'NA', certificateNo: 'NA', expiryDate: null },
     ];
 
     const rowsXml = listToRender.map(inst => {
@@ -3798,16 +3990,16 @@ ${rowsXml}
 
         if (file.includes('header')) {
           content = this.updateHeaderXml(content, {
-            reportNumber: inspection.reportNumber || '2745-2024-73004-AC-IR-001',
+            reportNumber: inspection.reportNumber || '',
             reportDate: dateStr,
-            customerName: project.customerName || 'ADNOC OFFSHORE',
-            jobNo: project.projectNumber || project.jobNo || '2745',
+            customerName: project.customerName || '',
+            jobNo: project.projectNumber || project.jobNo || '',
             rev: inspection.revisionNumber || '0',
             poNumber: project.poNumber || '',
             vendorName: project.supplierName || '',
           });
         } else if (file.includes('footer')) {
-          content = this.updateFooterXml(content, dateStr, inspection.inspector?.fullName || 'Jithin KB');
+          content = this.updateFooterXml(content, dateStr, inspection.inspector?.fullName || '');
         }
 
         zip.file(file, content);
@@ -3904,7 +4096,7 @@ ${rowsXml}
     return result;
   }
 
-  private updateFooterXml(xml: string, footerDate: string, inspectorName: string = 'Jithin KB'): string {
+  private updateFooterXml(xml: string, footerDate: string, inspectorName: string = ''): string {
     let result = xml;
 
     // 1. Inspector Name replacement

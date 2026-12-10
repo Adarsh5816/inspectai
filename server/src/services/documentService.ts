@@ -523,7 +523,7 @@ export class DocumentService {
       }
       result.materialDescription = chosen;
     } else {
-      result.materialDescription = 'CONTROL VALVES AND ITS COMPONENTS';
+      result.materialDescription = '';
     }
 
     // 12. Activities - Extract strictly as per RFI / Notification of Inspection
@@ -637,10 +637,10 @@ export class DocumentService {
             tagNumber: rawTag,
             serialNumber: valveSlMatch ? valveSlMatch[1].trim() : '',
             jobNo: ksbRefMatch ? ksbRefMatch[1].trim() : '',
-            itemName: 'Control Valve',
-            sizeInch: "24''",
-            rating: 'ASME #600 RF',
-            bodyMaterial: 'Gr WCC',
+            itemName: result.materialDescription || '',
+            sizeInch: '',
+            rating: '',
+            bodyMaterial: '',
             orderedQty: 1,
             presentedQty: 1,
             acceptedThisVisit: 1,
@@ -668,11 +668,11 @@ export class DocumentService {
             tagNumber: rawTag,
             serialNumber: match[3],
             jobNo: match[4],
-            itemName: 'Control Valve',
-            sizeInch: sizeMatch ? sizeMatch[1] : "24''",
-            rating: ratingMatch ? ratingMatch[1] : 'ASME #600 RF',
-            bodyMaterial: matMatch ? matMatch[1] : 'Gr WCC',
-            valveSeries: seriesMatch ? seriesMatch[1] : '41611',
+            itemName: result.materialDescription || '',
+            sizeInch: sizeMatch ? sizeMatch[1] : '',
+            rating: ratingMatch ? ratingMatch[1] : '',
+            bodyMaterial: matMatch ? matMatch[1] : '',
+            valveSeries: seriesMatch ? seriesMatch[1] : '',
             orderedQty: 1,
             presentedQty: 1,
             acceptedThisVisit: 1,

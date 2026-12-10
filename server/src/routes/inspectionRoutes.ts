@@ -9,6 +9,32 @@ import { ReportService } from '../services/reportService';
 
 const router = Router();
 const storageDir = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
+
+/**
+ * Re-synthesize summaryNarrative when it is empty or was auto-generated,
+ * so Overview & Report always reflect the current selected activities.
+ */
+async function refreshAutoSummaryNarrative(inspectionId: string) {
+  const insp = await prisma.inspection.findUnique({
+    where: { id: inspectionId },
+    include: {
+      project: true,
+      items: true,
+      activities: true,
+      results: true,
+    },
+  });
+  if (!insp) return;
+
+  const reportService = new ReportService();
+  if (!insp.summaryNarrative || reportService.isAutoSynthesizedSummary(insp.summaryNarrative)) {
+    const freshSummary = reportService.synthesizeInspectionSummary(insp, insp.project);
+    await prisma.inspection.update({
+      where: { id: inspectionId },
+      data: { summaryNarrative: freshSummary },
+    });
+  }
+}
 const docsDir = path.join(storageDir, 'documents');
 if (!fs.existsSync(docsDir)) fs.mkdirSync(docsDir, { recursive: true });
 
@@ -170,6 +196,7 @@ router.post('/:id/autofill-summary', async (req, res) => {
         project: true,
         items: true,
         activities: true,
+        results: true,
         inspector: true,
       },
     });
@@ -260,6 +287,7 @@ router.post('/items/delete-batch', async (req, res) => {
 router.post('/activities', async (req, res) => {
   try {
     const activity = await prisma.inspectionActivity.create({ data: req.body });
+    if (activity.inspectionId) await refreshAutoSummaryNarrative(activity.inspectionId).catch(() => {});
     res.json(activity);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -269,6 +297,7 @@ router.post('/activities', async (req, res) => {
 router.put('/activities/:id', async (req, res) => {
   try {
     const activity = await prisma.inspectionActivity.update({ where: { id: req.params.id }, data: req.body });
+    if (activity.inspectionId) await refreshAutoSummaryNarrative(activity.inspectionId).catch(() => {});
     res.json(activity);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -278,6 +307,7 @@ router.put('/activities/:id', async (req, res) => {
 router.delete('/activities/:id', async (req, res) => {
   try {
     const id = req.params.id;
+    const existing = await prisma.inspectionActivity.findUnique({ where: { id }, select: { inspectionId: true } });
     await prisma.photo.updateMany({
       where: { activityId: id },
       data: { activityId: null },
@@ -286,6 +316,7 @@ router.delete('/activities/:id', async (req, res) => {
       where: { activityId: id },
     });
     await prisma.inspectionActivity.delete({ where: { id } });
+    if (existing?.inspectionId) await refreshAutoSummaryNarrative(existing.inspectionId).catch(() => {});
     res.json({ success: true, message: 'Activity deleted successfully' });
   } catch (err: any) {
     console.error('Delete activity error:', err);
@@ -453,10 +484,10 @@ router.post('/:id/import-rfi', async (req, res) => {
               tagNumber: item.tagNumber,
               serialNumber: item.serialNumber || '',
               jobNo: item.jobNo || '',
-              itemName: item.itemName || 'Control Valve',
-              sizeInch: item.sizeInch || "24''",
-              rating: item.rating || 'ASME #600 RF',
-              bodyMaterial: item.bodyMaterial || 'Gr WCC',
+              itemName: item.itemName || item.description || item.tagNumber || '',
+              sizeInch: item.sizeInch || '',
+              rating: item.rating || '',
+              bodyMaterial: item.bodyMaterial || '',
               valveSeries: item.valveSeries || '',
               orderedQty: item.orderedQty || qty,
               presentedQty: qty,
@@ -640,6 +671,8 @@ router.post('/:id/import-rfi', async (req, res) => {
         console.warn('Could not update project details:', e);
       }
     }
+
+    await refreshAutoSummaryNarrative(inspectionId).catch(() => {});
 
     const updated = await prisma.inspection.findUnique({
       where: { id: inspectionId },
@@ -894,6 +927,8 @@ router.post('/:id/import-itp', async (req, res) => {
       }).catch(() => {});
     }
 
+    await refreshAutoSummaryNarrative(inspectionId).catch(() => {});
+
     const updated = await prisma.inspection.findUnique({
       where: { id: inspectionId },
       include: {
@@ -980,10 +1015,10 @@ router.post('/:id/upload-doc', upload.single('file'), async (req, res) => {
                 tagNumber: item.tagNumber,
                 serialNumber: item.serialNumber || '',
                 jobNo: item.jobNo || '',
-                itemName: item.itemName || 'Control Valve',
-                sizeInch: item.sizeInch || "24''",
-                rating: item.rating || 'ASME #600 RF',
-                bodyMaterial: item.bodyMaterial || 'Gr WCC',
+                itemName: item.itemName || item.description || item.tagNumber || '',
+                sizeInch: item.sizeInch || '',
+                rating: item.rating || '',
+                bodyMaterial: item.bodyMaterial || '',
                 valveSeries: item.valveSeries || '',
                 orderedQty: item.orderedQty || qty,
                 presentedQty: qty,
@@ -1221,10 +1256,10 @@ router.post('/:id/recall-rfi', async (req, res) => {
             tagNumber: item.tagNumber,
             serialNumber: item.serialNumber || '',
             jobNo: item.jobNo || '',
-            itemName: item.itemName || 'Control Valve',
-            sizeInch: item.sizeInch || "24''",
-            rating: item.rating || 'ASME #600 RF',
-            bodyMaterial: item.bodyMaterial || 'Gr WCC',
+            itemName: item.itemName || item.description || item.tagNumber || '',
+            sizeInch: item.sizeInch || '',
+            rating: item.rating || '',
+            bodyMaterial: item.bodyMaterial || '',
             valveSeries: item.valveSeries || '',
             orderedQty: item.orderedQty || qty,
             presentedQty: qty,
@@ -1401,6 +1436,8 @@ router.post('/:id/daily-checklist', async (req, res) => {
         }
       }
     }
+
+    await refreshAutoSummaryNarrative(inspectionId).catch(() => {});
 
     const updated = await prisma.inspection.findUnique({
       where: { id: inspectionId },
@@ -1613,14 +1650,14 @@ router.post('/:id/apply-offer-list', async (req, res) => {
             data: {
               inspectionId,
               tagNumber: ni.tagNumber,
-              itemName: ni.itemName || 'Valve Component',
+              itemName: ni.itemName || ni.description || ni.tagNumber || '',
               poItemNo: ni.poItemNo || "'1",
               serialNumber: ni.serialNumber || '',
               jobNo: ni.jobNo || '',
-              sizeInch: ni.sizeInch || "2''",
-              rating: ni.rating || 'ASME #600 RF',
-              bodyMaterial: ni.bodyMaterial || 'B564 N08825',
-              valveSeries: ni.valveSeries || 'FBV',
+              sizeInch: ni.sizeInch || '',
+              rating: ni.rating || '',
+              bodyMaterial: ni.bodyMaterial || '',
+              valveSeries: ni.valveSeries || '',
               orderedQty: ni.orderedQty || qty,
               presentedQty: qty,
               acceptedThisVisit: ni.acceptedThisVisit || qty,
@@ -1659,13 +1696,13 @@ router.post('/:id/apply-offer-list', async (req, res) => {
               data: {
                 inspectionId,
                 tagNumber: ni.tagNumber,
-                itemName: ni.itemName || 'Control Valve',
+                itemName: ni.itemName || ni.description || ni.tagNumber || '',
                 poItemNo: ni.poItemNo || "'1",
                 serialNumber: ni.serialNumber || '',
                 jobNo: ni.jobNo || '',
-                sizeInch: ni.sizeInch || "24''",
-                rating: ni.rating || 'ASME #600 RF',
-                bodyMaterial: ni.bodyMaterial || 'Gr WCC',
+                sizeInch: ni.sizeInch || '',
+                rating: ni.rating || '',
+                bodyMaterial: ni.bodyMaterial || '',
                 valveSeries: ni.valveSeries || '',
                 orderedQty: ni.orderedQty || qty,
                 presentedQty: qty,
@@ -1745,6 +1782,8 @@ router.post('/:id/apply-offer-list', async (req, res) => {
         ...(offerReference && { offerReference }),
       },
     });
+
+    await refreshAutoSummaryNarrative(inspectionId).catch(() => {});
 
     const updated = await prisma.inspection.findUnique({
       where: { id: inspectionId },

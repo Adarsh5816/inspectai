@@ -82,13 +82,13 @@ router.post('/', async (req, res) => {
       data: {
         projectNumber,
         projectName,
-        customerName: customerName || 'ADNOC Onshore',
+        customerName: customerName || '',
         customerAddress,
         epcContractor,
-        supplierName: supplierName || 'KSB MIL Controls Limited',
+        supplierName: supplierName || '',
         supplierAddress,
         subSupplierName,
-        poNumber: poNumber || 'PO-DEFAULT',
+        poNumber: poNumber || '',
         createdById,
       },
     });

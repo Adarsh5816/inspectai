@@ -1231,7 +1231,33 @@ function InspectionWorkspacePage() {
   const [savingTempWork, setSavingTempWork] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
 
-  const handleTabChange = (newTab: string) => {
+  const handleTabChange = async (newTab: string) => {
+    if (newTab === 'report' && id && inspection) {
+      const pendingChecklist = loadDraft<any>(`checklist_${id}`);
+      if (pendingChecklist?.data && Object.keys(pendingChecklist.data).length > 0) {
+        try {
+          const payload = Object.entries(pendingChecklist.data).map(([actId, entry]: [string, any]) => ({
+            activityId: actId,
+            isDone: !!entry.isDone,
+            testDate: new Date().toISOString().split('T')[0],
+            status: entry.isDone ? (entry.status === 'PENDING' ? 'ACCEPTABLE' : (entry.status || 'ACCEPTABLE')) : 'PENDING',
+            remarks: entry.remarks || '',
+            testMedium: entry.testMedium || '',
+            testPressure: entry.testPressure ? parseFloat(entry.testPressure) : null,
+            holdingTimeMin: entry.holdingTimeMin ? parseFloat(entry.holdingTimeMin) : null,
+          }));
+          const res = await API.saveDailyChecklist(id, payload);
+          clearDraft(`checklist_${id}`);
+          if (res.data?.inspection) {
+            setInspection(res.data.inspection);
+          } else {
+            load();
+          }
+        } catch {
+          // If auto-sync fails, still allow switching to report tab
+        }
+      }
+    }
     setActiveTab(newTab);
     if (id) saveDraft(`workspace_tab_${id}`, newTab);
   };
@@ -1319,7 +1345,7 @@ function InspectionWorkspacePage() {
           poNumber: inspection.project?.poNumber || '',
           projectName: inspection.project?.projectName || '',
           location: inspection.location || '',
-          materialDescription: inspection.materialDescription || 'CONTROL VALVES AND ITS COMPONENTS',
+          materialDescription: inspection.materialDescription || '',
           itpNumber: inspection.itpNumber || '',
           itpRevision: inspection.itpRevision || '',
           reportNumber: inspection.reportNumber || '',
@@ -1344,7 +1370,7 @@ function InspectionWorkspacePage() {
         poNumber: inspection.project?.poNumber || '',
         projectName: inspection.project?.projectName || '',
         location: inspection.location || '',
-        materialDescription: inspection.materialDescription || 'CONTROL VALVES AND ITS COMPONENTS',
+        materialDescription: inspection.materialDescription || '',
         itpNumber: inspection.itpNumber || '',
         itpRevision: inspection.itpRevision || '',
         reportNumber: inspection.reportNumber || '',
@@ -3459,8 +3485,8 @@ function OverviewTab({ inspection, onValidate, validation, onOpenRfiModal, onOpe
                 <button type="button" onClick={onOpenEditDetailsModal} className="text-blue-600 hover:underline text-[11px] font-semibold">Edit</button>
               )}
             </div>
-            <span className="font-semibold text-slate-800 block truncate" title={inspection.materialDescription || 'CONTROL VALVES'}>
-              {inspection.materialDescription || 'CONTROL VALVES'}
+            <span className="font-semibold text-slate-800 block truncate" title={inspection.materialDescription || ''}>
+              {inspection.materialDescription || '—'}
             </span>
           </div>
           <div className="bg-white p-3 rounded-lg border border-slate-200">
@@ -3564,7 +3590,7 @@ function ItemsTab({ inspection, onReload, onOpenRfiModal, onOpenOfferModal, onRe
   });
   const [form, setForm] = useState(() => {
     const d = loadDraft<any>(`item_form_${inspection.id}`);
-    return d?.data || { inspectionId: inspection.id, poItemNo: '', tagNumber: '', serialNumber: '', jobNo: '', itemName: 'Control Valve', sizeInch: '', rating: '', bodyMaterial: '' };
+    return d?.data || { inspectionId: inspection.id, poItemNo: '', tagNumber: '', serialNumber: '', jobNo: '', itemName: '', sizeInch: '', rating: '', bodyMaterial: '' };
   });
 
   useEffect(() => {
@@ -4006,25 +4032,31 @@ function ActivitiesTab({ inspection, onReload, onOpenRfiModal, onOpenItpModal, o
 
   // Sync entries from inspection activities and results or restored draft
   useEffect(() => {
-    const draft = loadDraft<any>(`checklist_${inspection.id}`);
-    if (draft?.data && Object.keys(draft.data).length > 0) {
-      setEntries(draft.data);
-      setHasDraftRestored(true);
-      return;
-    }
     const map: Record<string, any> = {};
     if (inspection.activities) {
       for (const act of inspection.activities) {
         const result = inspection.results?.find((r: any) => r.activityId === act.id);
+        const effectiveStatus = result?.status || act.status || 'PENDING';
         map[act.id] = {
-          isDone: act.status === 'ACCEPTABLE' || act.status === 'NOT_ACCEPTABLE' || !!result,
-          status: result?.status || act.status || 'ACCEPTABLE',
+          isDone: effectiveStatus !== 'PENDING',
+          status: effectiveStatus,
           remarks: result?.remarks || '',
           testMedium: result?.testMedium || '',
           testPressure: result?.testPressure != null ? String(result.testPressure) : '',
           holdingTimeMin: result?.holdingTimeMin != null ? String(result.holdingTimeMin) : '',
         };
       }
+    }
+    const draft = loadDraft<any>(`checklist_${inspection.id}`);
+    if (draft?.data && Object.keys(draft.data).length > 0) {
+      for (const actId of Object.keys(map)) {
+        if (draft.data[actId]) {
+          map[actId] = { ...map[actId], ...draft.data[actId] };
+        }
+      }
+      setEntries(map);
+      setHasDraftRestored(true);
+      return;
     }
     setEntries(map);
   }, [inspection]);
@@ -4272,6 +4304,7 @@ function ActivitiesTab({ inspection, onReload, onOpenRfiModal, onOpenItpModal, o
                         type="checkbox"
                         checked={entry.isDone}
                         onChange={e => {
+                          hasUserModifiedRef.current = true;
                           const done = e.target.checked;
                           setEntries({
                             ...entries,
@@ -4303,6 +4336,7 @@ function ActivitiesTab({ inspection, onReload, onOpenRfiModal, onOpenItpModal, o
                       <select
                         value={entry.status}
                         onChange={e => {
+                          hasUserModifiedRef.current = true;
                           setEntries({
                             ...entries,
                             [act.id]: {
@@ -4353,9 +4387,10 @@ function ActivitiesTab({ inspection, onReload, onOpenRfiModal, onOpenItpModal, o
                         type="text"
                         value={entry.remarks}
                         onChange={e => {
+                          hasUserModifiedRef.current = true;
                           setEntries({
                             ...entries,
-                            [act.id]: { ...entry, remarks: e.target.value, isDone: true },
+                            [act.id]: { ...entry, remarks: e.target.value, isDone: true, status: entry.status === 'PENDING' ? 'ACCEPTABLE' : entry.status },
                           });
                         }}
                         placeholder="Notes / Test Observations (e.g. No leakage observed during test)"
@@ -4367,9 +4402,10 @@ function ActivitiesTab({ inspection, onReload, onOpenRfiModal, onOpenItpModal, o
                         type="text"
                         value={entry.testMedium}
                         onChange={e => {
+                          hasUserModifiedRef.current = true;
                           setEntries({
                             ...entries,
-                            [act.id]: { ...entry, testMedium: e.target.value, isDone: true },
+                            [act.id]: { ...entry, testMedium: e.target.value, isDone: true, status: entry.status === 'PENDING' ? 'ACCEPTABLE' : entry.status },
                           });
                         }}
                         placeholder="Medium (e.g. Water / Air)"
@@ -4381,9 +4417,10 @@ function ActivitiesTab({ inspection, onReload, onOpenRfiModal, onOpenItpModal, o
                         type="text"
                         value={entry.testPressure}
                         onChange={e => {
+                          hasUserModifiedRef.current = true;
                           setEntries({
                             ...entries,
-                            [act.id]: { ...entry, testPressure: e.target.value, isDone: true },
+                            [act.id]: { ...entry, testPressure: e.target.value, isDone: true, status: entry.status === 'PENDING' ? 'ACCEPTABLE' : entry.status },
                           });
                         }}
                         placeholder="Pressure (e.g. 59 kg/cm²)"
