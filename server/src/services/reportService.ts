@@ -7,8 +7,59 @@ import prisma from '../db/prisma';
 const TEMPLATES_DIR = process.env.TEMPLATES_DIR || path.resolve(__dirname, '../../../templates');
 const STORAGE_DIR = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
 const REPORTS_DIR = path.join(STORAGE_DIR, 'reports');
+const TIMESHEETS_DIR = path.join(STORAGE_DIR, 'timesheets');
 
 if (!fs.existsSync(REPORTS_DIR)) fs.mkdirSync(REPORTS_DIR, { recursive: true });
+if (!fs.existsSync(TIMESHEETS_DIR)) fs.mkdirSync(TIMESHEETS_DIR, { recursive: true });
+
+export interface TimesheetDayRow {
+  srNo?: string;
+  inspectionDate: string;
+  travelFrom: string;
+  travelTo: string;
+  inspectionHrs: string;
+  reportingHrs: string;
+  travelHrs: string;
+  extraHrs: string;
+  kmRoundTrip: string;
+  remarks: string;
+}
+
+export interface TimesheetData {
+  providedByKti: boolean;
+  tsNumber: string;
+  tsIssueDate: string;
+  dayShift: boolean;
+  nightShift: boolean;
+  clientName: string;
+  clientRfiNo: string;
+  projectName: string;
+  projectNumber: string;
+  inspectionLocation: string;
+  vendorName: string;
+  vendorContactPerson: string;
+  subVendorName: string;
+  itemsInspected: string;
+  country: string;
+  repeatVisitRequired: boolean;
+  inspectorName: string;
+  irReferenceNo: string;
+  ktiJobNo: string;
+  clientToKtiPoNo: string;
+  poDateToKti: string;
+  ktiInvoiceNo: string;
+  leaveDetailsBlank: boolean;
+  detailsRows: TimesheetDayRow[];
+  totalNormalManDays?: string;
+  totalNormalHrs?: string;
+  totalOffDaysWorked?: string;
+  totalExtraHrs?: string;
+  totalOffDaysHrs?: string;
+  divisionManagerName?: string;
+  clientApproverName?: string;
+  supportedAttachments?: string;
+  includePhotos?: boolean;
+}
 
 function escapeXml(unsafe: string): string {
   if (!unsafe) return '';
@@ -355,7 +406,7 @@ export class ReportService {
     };
   }
 
-  async getTemplates(): Promise<{ name: string; path: string; size: number; type: 'IR' | 'FR'; displayName: string; description?: string }[]> {
+  async getTemplates(): Promise<{ name: string; path: string; size: number; type: 'IR' | 'FR' | 'TS'; displayName: string; description?: string }[]> {
     if (!fs.existsSync(TEMPLATES_DIR)) return [];
     const files = fs.readdirSync(TEMPLATES_DIR).filter(f => f.endsWith('.docx') || f.endsWith('.doc'));
     const metaPath = path.join(TEMPLATES_DIR, 'templates.json');
@@ -400,7 +451,7 @@ export class ReportService {
     });
   }
 
-  async updateTemplateCategory(name: string, type: 'IR' | 'FR'): Promise<void> {
+  async updateTemplateCategory(name: string, type: 'IR' | 'FR' | 'TS'): Promise<void> {
     const metaPath = path.join(TEMPLATES_DIR, 'templates.json');
     let meta: any[] = [];
     if (fs.existsSync(metaPath)) {
@@ -415,14 +466,14 @@ export class ReportService {
       meta.push({
         name,
         type,
-        displayName: name.replace('.docx', '') + (type === 'FR' ? ' (FR)' : ' (IR)'),
-        description: `${type === 'FR' ? 'Final' : 'Inspection'} report format`,
+        displayName: name.replace('.docx', '') + ` (${type})`,
+        description: `${type === 'FR' ? 'Final' : type === 'TS' ? 'Timesheet' : 'Inspection'} report format`,
       });
     }
     fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
   }
 
-  async uploadTemplate(filePath: string, name: string, type: 'IR' | 'FR' = 'IR'): Promise<string> {
+  async uploadTemplate(filePath: string, name: string, type: 'IR' | 'FR' | 'TS' = 'IR'): Promise<string> {
     const dest = path.join(TEMPLATES_DIR, name);
     fs.copyFileSync(filePath, dest);
     await this.updateTemplateCategory(name, type);
@@ -4237,6 +4288,438 @@ ${rowsXml}
     } catch {}
 
     throw new Error('PDF conversion failed: Neither Microsoft Word COM nor LibreOffice is available on the server.');
+  }
+
+  /**
+   * Read saved KTI Timesheet data for an inspection (if any)
+   */
+  getSavedTimesheetData(inspectionId: string): Partial<TimesheetData> | null {
+    const safeId = path.basename(inspectionId);
+    const filePath = path.join(TIMESHEETS_DIR, `${safeId}.json`);
+    if (!fs.existsSync(filePath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Save KTI Timesheet data for an inspection to disk storage
+   */
+  saveTimesheetData(inspectionId: string, data: Partial<TimesheetData>): Partial<TimesheetData> {
+    const safeId = path.basename(inspectionId);
+    if (!fs.existsSync(TIMESHEETS_DIR)) fs.mkdirSync(TIMESHEETS_DIR, { recursive: true });
+    const filePath = path.join(TIMESHEETS_DIR, `${safeId}.json`);
+    const existing = this.getSavedTimesheetData(inspectionId) || {};
+    const merged = { ...existing, ...data, updatedAt: new Date().toISOString() };
+    fs.writeFileSync(filePath, JSON.stringify(merged, null, 2), 'utf8');
+    return merged;
+  }
+
+  /**
+   * Build KTI Timesheet data automatically from inspection, project, RFI, ITP, and inspector records.
+   * Leaves DETAILS OF INSPECTION TS blank by default unless user supplies rows or existing saved data has them.
+   */
+  async autofillTimesheetData(inspectionId: string, includeDefaultDayRow: boolean = false): Promise<TimesheetData> {
+    const inspection = await prisma.inspection.findUnique({
+      where: { id: inspectionId },
+      include: {
+        project: true,
+        inspector: true,
+        items: true,
+        activities: true,
+        rfiDocument: { include: { extractions: true } },
+        itpDocument: { include: { extractions: true } },
+      },
+    });
+    if (!inspection) throw new Error('Inspection not found');
+
+    let rfiExtracted: any = {};
+    if (inspection.rfiDocument?.extractions?.[0]?.extractedData) {
+      try { rfiExtracted = JSON.parse(inspection.rfiDocument.extractions[0].extractedData); } catch {}
+    }
+    let itpExtracted: any = {};
+    if (inspection.itpDocument?.extractions?.[0]?.extractedData) {
+      try { itpExtracted = JSON.parse(inspection.itpDocument.extractions[0].extractedData); } catch {}
+    }
+
+    const project = inspection.project || ({} as any);
+    const activeDate = new Date(inspection.startDate || Date.now());
+    const dateSlash = `${String(activeDate.getDate()).padStart(2, '0')}/${String(activeDate.getMonth() + 1).padStart(2, '0')}/${activeDate.getFullYear()}`;
+    const dateDot = `${String(activeDate.getDate()).padStart(2, '0')}.${String(activeDate.getMonth() + 1).padStart(2, '0')}.${activeDate.getFullYear()}`;
+
+    const clientRfi = inspection.notificationNo || rfiExtracted.notificationNo || rfiExtracted.rfiNumber || '';
+    const rawReportNo = (inspection.reportNumber && inspection.reportNumber !== '001') ? inspection.reportNumber : clientRfi;
+    const irRef = rawReportNo ? (rawReportNo.toUpperCase().startsWith('IR-') ? rawReportNo : `IR-${rawReportNo}`) : '';
+    const tsBase = (clientRfi || rawReportNo || '').replace(/^IR-/i, '').replace(/^KTI-TS-/i, '');
+    const tsNumber = tsBase ? `KTI-TS-${tsBase}` : '';
+
+    const itemsSummary = inspection.materialDescription ||
+      rfiExtracted.materialDescription ||
+      itpExtracted.materialDescription ||
+      (inspection.items || []).map((i: any) => i.itemName || i.tagNumber).filter(Boolean).slice(0, 3).join(', ') ||
+      '';
+
+    const vendorName = project.supplierName || rfiExtracted.supplierName || rfiExtracted.vendorName || itpExtracted.supplier || '';
+    const location = inspection.location || project.supplierAddress || rfiExtracted.inspectionLocation || '';
+    const isKtiOrg = /kti/i.test(inspection.inspector?.organization || '') || /kti/i.test(inspection.selectedTemplate || '');
+
+    const detailsRows: TimesheetDayRow[] = includeDefaultDayRow ? [{
+      srNo: '1',
+      inspectionDate: dateDot,
+      travelFrom: '',
+      travelTo: [vendorName, location].filter(Boolean).join(', '),
+      inspectionHrs: inspection.workingHours ? String(inspection.workingHours).padStart(2, '0') : '',
+      reportingHrs: '',
+      travelHrs: inspection.travelHours ? String(inspection.travelHours).padStart(2, '0') : '',
+      extraHrs: '00',
+      kmRoundTrip: inspection.travelDistanceKm ? `${inspection.travelDistanceKm} KM` : '',
+      remarks: 'NIL',
+    }] : [];
+
+    return {
+      providedByKti: isKtiOrg,
+      tsNumber,
+      tsIssueDate: dateSlash,
+      dayShift: true,
+      nightShift: false,
+      clientName: project.epcContractor || rfiExtracted.contractorName || project.customerName || rfiExtracted.clientName || '',
+      clientRfiNo: clientRfi,
+      projectName: project.projectName || rfiExtracted.projectName || itpExtracted.projectName || '',
+      projectNumber: (project.projectNumber && project.projectNumber !== 'Not specified' ? project.projectNumber : '') || rfiExtracted.projectNumber || itpExtracted.projectNumber || '',
+      inspectionLocation: location,
+      vendorName,
+      vendorContactPerson: (project as any).contactPerson || rfiExtracted.contactPerson || '',
+      subVendorName: (project as any).subSupplierName || rfiExtracted.subVendor || '',
+      itemsInspected: itemsSummary,
+      country: (inspection as any).country || rfiExtracted.country || '',
+      repeatVisitRequired: false,
+      inspectorName: inspection.inspector?.fullName || rfiExtracted.inspectorName || '',
+      irReferenceNo: irRef,
+      ktiJobNo: '',
+      clientToKtiPoNo: '',
+      poDateToKti: '',
+      ktiInvoiceNo: '',
+      leaveDetailsBlank: !includeDefaultDayRow,
+      detailsRows,
+      totalNormalManDays: includeDefaultDayRow ? '01' : '',
+      totalNormalHrs: '',
+      totalOffDaysWorked: '00',
+      totalExtraHrs: '00',
+      totalOffDaysHrs: '00',
+      divisionManagerName: '',
+      clientApproverName: '',
+      supportedAttachments: 'Client RFI signed off copy by all inspection event attendees.',
+      includePhotos: false,
+    };
+  }
+
+  /**
+   * Build DETAILS OF INSPECTION TS table rows (each inspection day uses a 2-row From / To pair)
+   */
+  private buildTimesheetDetailsRowsXml(rows: TimesheetDayRow[], leaveBlank: boolean): string {
+    const targetRows: TimesheetDayRow[] = (!leaveBlank && Array.isArray(rows) && rows.length > 0)
+      ? rows
+      : [
+          { srNo: '', inspectionDate: '', travelFrom: '', travelTo: '', inspectionHrs: '', reportingHrs: '', travelHrs: '', extraHrs: '', kmRoundTrip: '', remarks: '' },
+          { srNo: '', inspectionDate: '', travelFrom: '', travelTo: '', inspectionHrs: '', reportingHrs: '', travelHrs: '', extraHrs: '', kmRoundTrip: '', remarks: '' },
+        ];
+
+    const cellP = (val: string, align: string = 'center', bold: boolean = false) =>
+      `<w:p><w:pPr><w:spacing w:before="20" w:after="20" w:line="220" w:lineRule="auto"/><w:jc w:val="${align}"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${bold ? '<w:b/><w:bCs/>' : ''}<w:sz w:val="15"/><w:szCs w:val="15"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${bold ? '<w:b/><w:bCs/>' : ''}<w:sz w:val="15"/><w:szCs w:val="15"/></w:rPr><w:t xml:space="preserve">${escapeXml(val || '')}</w:t></w:r></w:p>`;
+
+    return targetRows.map((row, idx) => {
+      const sr = leaveBlank ? '' : (row.srNo || String(idx + 1));
+      const dt = leaveBlank ? '' : (row.inspectionDate || '');
+      const from = leaveBlank ? '' : (row.travelFrom || '');
+      const to = leaveBlank ? '' : (row.travelTo || '');
+      const inspH = leaveBlank ? '' : (row.inspectionHrs || '');
+      const repH = leaveBlank ? '' : (row.reportingHrs || '');
+      const travH = leaveBlank ? '' : (row.travelHrs || '');
+      const extH = leaveBlank ? '' : (row.extraHrs || '');
+      const km = leaveBlank ? '' : (row.kmRoundTrip || '');
+      const rem = leaveBlank ? '' : (row.remarks || '');
+
+      return `<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="260"/></w:trPr>
+  <w:tc><w:tcPr><w:tcW w:w="500" w:type="dxa"/><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>${cellP(sr, 'center', true)}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="1250" w:type="dxa"/><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>${cellP(dt, 'center', true)}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="650" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>${cellP('From', 'center')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="2450" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>${cellP(from, 'left')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="900" w:type="dxa"/><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>${cellP(inspH, 'center')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="900" w:type="dxa"/><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>${cellP(repH, 'center')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="800" w:type="dxa"/><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>${cellP(travH, 'center')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="800" w:type="dxa"/><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>${cellP(extH, 'center')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="950" w:type="dxa"/><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>${cellP(km, 'center')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="1282" w:type="dxa"/><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>${cellP(rem, 'center')}</w:tc>
+</w:tr>
+<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="260"/></w:trPr>
+  <w:tc><w:tcPr><w:tcW w:w="500" w:type="dxa"/><w:vMerge/></w:tcPr>${cellP('')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="1250" w:type="dxa"/><w:vMerge/></w:tcPr>${cellP('')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="650" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>${cellP('To', 'center')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="2450" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>${cellP(to, 'left')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="900" w:type="dxa"/><w:vMerge/></w:tcPr>${cellP('')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="900" w:type="dxa"/><w:vMerge/></w:tcPr>${cellP('')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="800" w:type="dxa"/><w:vMerge/></w:tcPr>${cellP('')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="800" w:type="dxa"/><w:vMerge/></w:tcPr>${cellP('')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="950" w:type="dxa"/><w:vMerge/></w:tcPr>${cellP('')}</w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="1282" w:type="dxa"/><w:vMerge/></w:tcPr>${cellP('')}</w:tc>
+</w:tr>`;
+    }).join('\n');
+  }
+
+  /**
+   * Generate KTI Timesheet (TS) Word document (.docx) from inspection data and optional user overrides.
+   */
+  async generateTimesheet(
+    inspectionId: string,
+    options?: { templateName?: string; timesheetData?: Partial<TimesheetData> }
+  ): Promise<string> {
+    const generationStartTime = Date.now();
+    const inspection = await prisma.inspection.findUnique({
+      where: { id: inspectionId },
+      include: {
+        project: true,
+        inspector: true,
+        items: true,
+        photos: true,
+        documents: true,
+      },
+    });
+    if (!inspection) throw new Error('Inspection not found');
+
+    const autoData = await this.autofillTimesheetData(inspectionId, false);
+    const savedData = this.getSavedTimesheetData(inspectionId) || {};
+    const overrideData = options?.timesheetData || {};
+
+    const ts: TimesheetData = {
+      ...autoData,
+      ...savedData,
+      ...overrideData,
+      detailsRows: Array.isArray(overrideData.detailsRows)
+        ? overrideData.detailsRows
+        : Array.isArray(savedData.detailsRows)
+          ? savedData.detailsRows
+          : autoData.detailsRows,
+    };
+
+    // Compute totals automatically when detail rows are present (unless blank)
+    const parseNum = (v: any) => {
+      const n = parseFloat(String(v ?? '').replace(/[^0-9.\-]/g, ''));
+      return isNaN(n) ? 0 : n;
+    };
+    const activeRows = (!ts.leaveDetailsBlank && Array.isArray(ts.detailsRows)) ? ts.detailsRows : [];
+    const computedManDays = activeRows.length > 0 ? String(activeRows.length).padStart(2, '0') : '';
+    const computedNormalHrs = activeRows.length > 0
+      ? String(activeRows.reduce((sum, r) => sum + parseNum(r.inspectionHrs) + parseNum(r.reportingHrs) + parseNum(r.travelHrs), 0)).padStart(2, '0')
+      : '';
+    const computedExtraHrs = activeRows.length > 0
+      ? String(activeRows.reduce((sum, r) => sum + parseNum(r.extraHrs), 0)).padStart(2, '0')
+      : (ts.totalExtraHrs || '00');
+
+    const totalManDays = (ts.totalNormalManDays && ts.totalNormalManDays.trim()) ? ts.totalNormalManDays : computedManDays;
+    const totalNormalHrs = (ts.totalNormalHrs && ts.totalNormalHrs.trim()) ? ts.totalNormalHrs : computedNormalHrs;
+    const totalExtraHrs = (ts.totalExtraHrs && ts.totalExtraHrs.trim() && activeRows.length === 0) ? ts.totalExtraHrs : computedExtraHrs;
+    const totalOffDays = ts.totalOffDaysWorked ?? '00';
+    const totalOffDaysHrs = ts.totalOffDaysHrs ?? '00';
+
+    const requestedTpl = options?.templateName || 'KTI-TS-01REV05-Timesheet.docx';
+    const tplPath = fs.existsSync(path.join(TEMPLATES_DIR, requestedTpl))
+      ? path.join(TEMPLATES_DIR, requestedTpl)
+      : path.join(TEMPLATES_DIR, 'KTI-TS-01REV05-Timesheet.docx');
+
+    if (!fs.existsSync(tplPath)) {
+      throw new Error(`Timesheet template not found at "${tplPath}"`);
+    }
+
+    const zip = await JSZip.loadAsync(fs.readFileSync(tplPath));
+    const docXmlEntry = zip.file('word/document.xml');
+    if (!docXmlEntry) throw new Error('Invalid Timesheet DOCX template: missing word/document.xml');
+    let docXml = await docXmlEntry.async('string');
+
+    // 1. Replace {{TS_*}} token placeholders (used by KTI-TS-01REV05-Timesheet.docx)
+    const tokenMap: Record<string, string> = {
+      TS_NO: ts.tsNumber || '',
+      TS_ISSUE_DATE: ts.tsIssueDate || '',
+      TS_CLIENT_NAME: ts.clientName || '',
+      TS_VENDOR_NAME: ts.vendorName || '',
+      TS_CLIENT_RFI: ts.clientRfiNo || '',
+      TS_VENDOR_CONTACT: ts.vendorContactPerson || '',
+      TS_PROJECT_NAME: ts.projectName || '',
+      TS_SUB_VENDOR: ts.subVendorName || '-',
+      TS_PROJECT_NO: ts.projectNumber || '',
+      TS_ITEMS_INSPECTED: ts.itemsInspected || '',
+      TS_LOCATION: ts.inspectionLocation || '',
+      TS_COUNTRY: ts.country || '',
+      TS_INSPECTOR_NAME: ts.inspectorName || '',
+      TS_CLIENT_PO_NO: ts.clientToKtiPoNo || '-',
+      TS_IR_REF: ts.irReferenceNo || '',
+      TS_PO_DATE: ts.poDateToKti || '-',
+      TS_KTI_JOB_NO: ts.ktiJobNo || 'NA',
+      TS_INVOICE_NO: ts.ktiInvoiceNo || '-',
+      TS_TOTAL_MAN_DAYS: totalManDays,
+      TS_TOTAL_NORMAL_HRS: totalNormalHrs,
+      TS_TOTAL_EXTRA_HRS: totalExtraHrs,
+      TS_TOTAL_OFF_DAYS: totalOffDays,
+      TS_TOTAL_OFF_DAYS_HRS: totalOffDaysHrs,
+      TS_INSPECTOR_SIGN_NAME: (ts.inspectorName || '').toUpperCase(),
+      TS_MANAGER_NAME: ts.divisionManagerName || '',
+      TS_CLIENT_APPROVER_NAME: ts.clientApproverName || '',
+      TS_SIGN_DATE: ts.tsIssueDate || '',
+      TS_SUPPORTED_ATTACHMENTS: ts.supportedAttachments || 'Client RFI signed off copy by all inspection event attendees.',
+    };
+
+    const hasTokenPlaceholders = /\{\{\s*TS_/i.test(docXml);
+    for (const [key, val] of Object.entries(tokenMap)) {
+      docXml = docXml.replace(new RegExp(`\\{\\{\\s*${key}\\s*\\}\\}`, 'g'), escapeXml(val));
+    }
+
+    // 2. Also support label-based matching for custom uploaded KTI TS .docx templates
+    if (!hasTokenPlaceholders) {
+      docXml = this.setCellValueInNextCell(docXml, ['TS №', 'TS No'], ts.tsNumber || '');
+      docXml = this.setCellValueInNextCell(docXml, ['TS ISSUE DATE'], ts.tsIssueDate || '');
+      docXml = this.setCellValueInNextCell(docXml, ['CLIENT NAME'], ts.clientName || '');
+      docXml = this.setCellValueInNextCell(docXml, ['VENDOR NAME'], ts.vendorName || '');
+      docXml = this.setCellValueInNextCell(docXml, ['CLIENT RFI(s) №', 'CLIENT RFI(s) No'], ts.clientRfiNo || '');
+      docXml = this.setCellValueInNextCell(docXml, ['VENDOR CONTACT PERSON'], ts.vendorContactPerson || '');
+      docXml = this.setCellValueInNextCell(docXml, ['PROJECT NAME'], ts.projectName || '');
+      docXml = this.setCellValueInNextCell(docXml, ['SUB VENDOR NAME'], ts.subVendorName || '-');
+      docXml = this.setCellValueInNextCell(docXml, ['PROJECT №', 'PROJECT No'], ts.projectNumber || '');
+      docXml = this.setCellValueInNextCell(docXml, ['Item(s) Inspected'], ts.itemsInspected || '');
+      docXml = this.setCellValueInNextCell(docXml, ['INSPECTION LOCATION/ADDRESS'], ts.inspectionLocation || '');
+      docXml = this.setCellValueInNextCell(docXml, ['COUNTRY'], ts.country || '');
+      docXml = this.setCellValueInNextCell(docXml, ['KTI INSPECTOR NAME'], ts.inspectorName || '');
+      docXml = this.setCellValueInNextCell(docXml, ['IR Reference №', 'IR Reference No'], ts.irReferenceNo || '');
+      docXml = this.setCellValueInNextCell(docXml, ['KTI Job №', 'KTI Job No'], ts.ktiJobNo || 'NA');
+      docXml = this.setCellValueInNextCell(docXml, ['CLIENT TO KTI PO/WO №'], ts.clientToKtiPoNo || '-');
+      docXml = this.setCellValueInNextCell(docXml, ['PO/WO № DATE (TO KTI)'], ts.poDateToKti || '-');
+      docXml = this.setCellValueInNextCell(docXml, ['KTI Invoice №'], ts.ktiInvoiceNo || '-');
+      docXml = this.setCellValueInNextCell(docXml, ['TOTAL № of W. NORMAL MAN-DAYS'], totalManDays || '00');
+      docXml = this.setCellValueInNextCell(docXml, ['TOTAL № of NORMAL W. HRS'], totalNormalHrs || '00');
+      docXml = this.setCellValueInNextCell(docXml, ['TOTAL № of OFF DAYS WORKED'], totalOffDays || '00');
+      docXml = this.setCellValueInNextCell(docXml, ['TOTAL № of EXTRA HRS'], totalExtraHrs || '00');
+      docXml = this.setCellValueInNextCell(docXml, ['TOTAL № of OFF DAYS W. HRS'], totalOffDaysHrs || '00');
+    }
+
+    // 3. Set Day Shift / Night Shift and Repeat Visit checkboxes
+    const setCheckBoxAfterLabel = (label: string, checked: boolean, searchAfter: number = 0) => {
+      const idx = docXml.indexOf(label, searchAfter);
+      if (idx === -1) return;
+      const trEnd = docXml.indexOf('</w:tr>', idx);
+      const nextTcStart = docXml.indexOf('<w:tc', docXml.indexOf('</w:tc>', idx));
+      if (nextTcStart === -1 || (trEnd !== -1 && nextTcStart > trEnd)) return;
+      const chkStart = docXml.indexOf('<w:checkBox>', nextTcStart);
+      const chkEnd = docXml.indexOf('</w:checkBox>', chkStart);
+      if (chkStart !== -1 && chkEnd !== -1 && (trEnd === -1 || chkEnd < trEnd)) {
+        const replacement = checked
+          ? '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>'
+          : '<w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox>';
+        docXml = docXml.substring(0, chkStart) + replacement + docXml.substring(chkEnd + 13);
+      }
+    };
+
+    setCheckBoxAfterLabel('Day Shift', !!ts.dayShift);
+    setCheckBoxAfterLabel('Night Shift', !!ts.nightShift);
+
+    const repeatIdx = docXml.indexOf('repeated for any reason');
+    if (repeatIdx !== -1) {
+      const repeatTrEnd = docXml.indexOf('</w:tr>', repeatIdx);
+      const trStart = docXml.lastIndexOf('<w:tr', repeatIdx);
+      let rowXml = docXml.substring(trStart, repeatTrEnd + 7);
+      let cbCount = 0;
+      rowXml = rowXml.replace(/<w:checkBox>[\s\S]*?<\/w:checkBox>/g, () => {
+        cbCount++;
+        const isChecked = (cbCount === 1 && !!ts.repeatVisitRequired) || (cbCount === 2 && !ts.repeatVisitRequired);
+        return isChecked
+          ? '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>'
+          : '<w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox>';
+      });
+      docXml = docXml.substring(0, trStart) + rowXml + docXml.substring(repeatTrEnd + 7);
+    }
+
+    // 4. Populate DETAILS OF INSPECTION TS table
+    const detailsIdx = this.findHeaderIndex(docXml, ['DETAILS OF INSPECTION TS']);
+    if (detailsIdx !== -1) {
+      const tblStart = this.findPrecedingTableStart(docXml, detailsIdx);
+      const tblEnd = tblStart !== -1 ? this.findMatchingTableEnd(docXml, tblStart) : -1;
+      if (tblStart !== -1 && tblEnd !== -1) {
+        const extraHdrIdx = docXml.indexOf('Extra Hrs', detailsIdx);
+        const headerEnd = extraHdrIdx !== -1 && extraHdrIdx < tblEnd
+          ? docXml.indexOf('</w:tr>', extraHdrIdx) + 7
+          : -1;
+        if (headerEnd !== -1 && headerEnd < tblEnd) {
+          const detailRowsXml = this.buildTimesheetDetailsRowsXml(ts.detailsRows || [], !!ts.leaveDetailsBlank);
+          docXml = docXml.substring(0, headerEnd) + detailRowsXml + '</w:tbl>' + docXml.substring(tblEnd);
+        }
+      }
+    }
+
+    // Handle optional photos placeholder on Page 2
+    const photoPlaceholderIdx = docXml.indexOf('{{TS_PHOTOS_PLACEHOLDER}}');
+    if (photoPlaceholderIdx !== -1) {
+      let pStart = photoPlaceholderIdx;
+      while (pStart >= 0) {
+        pStart = docXml.lastIndexOf('<w:p', pStart);
+        if (pStart === -1) break;
+        const c = docXml.charAt(pStart + 4);
+        if (c === ' ' || c === '>') break;
+        pStart--;
+      }
+      const pEnd = docXml.indexOf('</w:p>', photoPlaceholderIdx) + 6;
+      if (pStart !== -1 && pEnd > pStart) {
+        if (ts.includePhotos && (inspection.photos || []).length > 0) {
+          const photoRes = await this.embedUploadedPhotos(zip, inspection.photos || []);
+          docXml = docXml.substring(0, pStart) + photoRes.tableXml + docXml.substring(pEnd);
+        } else {
+          docXml = docXml.substring(0, pStart) + docXml.substring(pEnd);
+        }
+      }
+    }
+
+    const xmlValidation = XMLValidator.validate(docXml);
+    if (xmlValidation !== true) {
+      throw new Error(`Generated timesheet XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
+    }
+
+    zip.file('word/document.xml', docXml);
+    await this.cleanOrphanedMedia(zip, docXml);
+
+    const safeRepNo = (ts.tsNumber || inspection.reportNumber || 'TS').replace(/[^A-Za-z0-9._-]/g, '_');
+    const outputFilename = `${safeRepNo}-${Date.now()}.docx`;
+    const outputPath = path.join(REPORTS_DIR, outputFilename);
+    const outputBuffer = await zip.generateAsync({
+      type: 'nodebuffer',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
+    fs.writeFileSync(outputPath, outputBuffer);
+
+    try {
+      await this.recordGenerationLog({
+        id: `ts-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toISOString(),
+        inspectionId,
+        reportNumber: ts.tsNumber || inspection.reportNumber || 'TS',
+        projectName: ts.projectName,
+        customerName: ts.clientName,
+        requestedTemplate: requestedTpl,
+        resolvedTemplate: path.basename(tplPath),
+        resolvedPath: tplPath,
+        resolutionMethod: 'EXACT_DOCX',
+        fallbackUsed: false,
+        outputFormat: 'docx',
+        outputPath,
+        outputFilename,
+        outputSizeBytes: outputBuffer.length,
+        durationMs: Date.now() - generationStartTime,
+        itemsCount: inspection.items?.length || 0,
+        activitiesCount: activeRows.length,
+        photosCount: ts.includePhotos ? (inspection.photos?.length || 0) : 0,
+        isSuccess: true,
+      });
+    } catch {}
+
+    return outputPath;
   }
 }
 

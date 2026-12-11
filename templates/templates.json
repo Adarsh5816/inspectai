@@ -88,5 +88,11 @@
     "type": "IR",
     "displayName": "ERAM NMDC Appendix 03 Inspection Report (.doc)",
     "description": "Standard ERAM NMDC Appendix 03 Inspection Report Format (.doc)"
+  },
+  {
+    "name": "KTI-TS-01REV05-Timesheet.docx",
+    "type": "TS",
+    "displayName": "KTI Timesheet & Expenses (KTI-TS-01REV05)",
+    "description": "KTI 3rd Party Inspection Services Timesheet & Expenses Form (TS)"
   }
 ]

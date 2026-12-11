@@ -1658,6 +1658,7 @@ function InspectionWorkspacePage() {
     { key: 'photos', label: `📸 Photos (${inspection.photos?.length || 0})` },
     { key: 'observations', label: `📌 Observations` },
     { key: 'report', label: '📄 Report' },
+    { key: 'timesheet', label: '⏱️ KTI Timesheet (TS)' },
   ];
 
   return (
@@ -1883,7 +1884,8 @@ function InspectionWorkspacePage() {
         {activeTab === 'attendees' && <AttendeesTab inspection={inspection} onReload={load} />}
         {activeTab === 'photos' && <PhotosTab inspection={inspection} onReload={load} />}
         {activeTab === 'observations' && <ObservationsTab inspection={inspection} onReload={load} />}
-        {activeTab === 'report' && <ReportTab inspection={inspection} onReload={load} />}
+        {activeTab === 'report' && <ReportTab inspection={inspection} onReload={load} onOpenTimesheet={() => handleTabChange('timesheet')} />}
+        {activeTab === 'timesheet' && <TimesheetTab inspection={inspection} onReload={load} />}
       </div>
 
       {/* RFI Import Modal (Accessible from all tabs) */}
@@ -5768,7 +5770,7 @@ function ObservationsTab({ inspection, onReload }: any) {
 }
 
 // Tab: Report Generation & Live In-Browser Word Document Preview
-function ReportTab({ inspection, onReload }: any) {
+function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
   const [generating, setGenerating] = useState(false);
   const [templates, setTemplates] = useState<any[]>([]);
   const [reportType, setReportType] = useState<'IR' | 'FR'>(inspection.reportFormatType === 'FR' ? 'FR' : 'IR');
@@ -6058,6 +6060,20 @@ function ReportTab({ inspection, onReload }: any) {
             Select format, inspect the exact populated Word layout on-page in real time, and download verified reports in modern Word (.docx) or PDF format.
           </p>
         </div>
+        {onOpenTimesheet && (
+          <button
+            type="button"
+            onClick={onOpenTimesheet}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-xs transition shrink-0 ${
+              /kti/i.test(inspection.inspector?.organization || '') || /kti/i.test(selectedTemplate || '')
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
+            }`}
+          >
+            <span>⏱️</span>
+            <span>{/kti/i.test(inspection.inspector?.organization || '') || /kti/i.test(selectedTemplate || '') ? 'KTI Inspection: Fill / Download Timesheet (TS)' : 'KTI Timesheet (TS)'}</span>
+          </button>
+        )}
       </div>
       
       {/* 1. Template Format Selector & Uploader */}
@@ -6454,6 +6470,529 @@ function ReportTab({ inspection, onReload }: any) {
 
 function CheckItem({ label, ok }: { label: string; ok: boolean }) {
   return <div className={`p-3 rounded-lg border text-sm ${ok ? 'bg-green-50 border-green-200 text-green-700' : 'bg-red-50 border-red-200 text-red-700'}`}>{ok ? '✅' : '❌'} {label}</div>;
+}
+
+// ============================================================
+// Tab: KTI Timesheet (TS) Auto-Fill & Export
+// ============================================================
+function TimesheetTab({ inspection }: { inspection: any; onReload?: () => void }) {
+  const draftKey = `kti_timesheet_${inspection.id}`;
+  const [ts, setTs] = useState<any>(() => {
+    const savedDraft = loadDraft<any>(draftKey);
+    return savedDraft?.data || null;
+  });
+  const [loading, setLoading] = useState(!ts);
+  const [autofilling, setAutofilling] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [generatingWord, setGeneratingWord] = useState(false);
+  const [generatingPdf, setGeneratingPdf] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
+  const [previewError, setPreviewError] = useState('');
+  const [tsTemplates, setTsTemplates] = useState<any[]>([]);
+  const [selectedTsTemplate, setSelectedTsTemplate] = useState('KTI-TS-01REV05-Timesheet.docx');
+  const [uploadingTsTemplate, setUploadingTsTemplate] = useState(false);
+  const [saveBanner, setSaveBanner] = useState('');
+  const tsPreviewRef = useRef<HTMLDivElement>(null);
+  const hasModifiedRef = useRef(false);
+
+  useEffect(() => {
+    API.getTemplates('TS').then(r => {
+      const list = r.data || [];
+      setTsTemplates(list);
+      if (list.length > 0 && !list.some((t: any) => t.name === selectedTsTemplate)) {
+        setSelectedTsTemplate(list[0].name);
+      }
+    }).catch(() => {});
+  }, [selectedTsTemplate]);
+
+  useEffect(() => {
+    const existingDraft = loadDraft<any>(draftKey);
+    if (existingDraft?.data) {
+      setTs(existingDraft.data);
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    API.getTimesheet(inspection.id)
+      .then(res => {
+        if (res.data?.timesheet) {
+          setTs(res.data.timesheet);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [inspection.id, draftKey]);
+
+  const updateTs = (patch: Record<string, any>) => {
+    hasModifiedRef.current = true;
+    setTs((prev: any) => {
+      const next = { ...(prev || {}), ...patch };
+      saveDraft(draftKey, next);
+      return next;
+    });
+  };
+
+  const handleAutofill = async (includeDefaultDayRow = false) => {
+    setAutofilling(true);
+    try {
+      const res = await API.autofillTimesheet(inspection.id, includeDefaultDayRow);
+      if (res.data?.timesheet) {
+        const next = {
+          ...res.data.timesheet,
+          providedByKti: true,
+        };
+        setTs(next);
+        saveDraft(draftKey, next);
+        setSaveBanner('Timesheet fields auto-filled from RFI, ITP, Project & Inspection details!');
+        setTimeout(() => setSaveBanner(''), 4000);
+      }
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to auto-fill timesheet');
+    } finally {
+      setAutofilling(false);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!ts) return;
+    setSaving(true);
+    try {
+      await API.saveTimesheet(inspection.id, ts);
+      clearDraft(draftKey);
+      hasModifiedRef.current = false;
+      setSaveBanner('KTI Timesheet saved successfully!');
+      setTimeout(() => setSaveBanner(''), 3500);
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to save timesheet');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addDayRow = () => {
+    const activeDate = new Date(inspection.startDate || Date.now());
+    const dateDot = `${String(activeDate.getDate()).padStart(2, '0')}.${String(activeDate.getMonth() + 1).padStart(2, '0')}.${activeDate.getFullYear()}`;
+    const existingRows = ts?.detailsRows || [];
+    const nextRow = {
+      srNo: String(existingRows.length + 1),
+      inspectionDate: dateDot,
+      travelFrom: '',
+      travelTo: [ts?.vendorName, ts?.inspectionLocation].filter(Boolean).join(', '),
+      inspectionHrs: inspection.workingHours ? String(inspection.workingHours).padStart(2, '0') : '08',
+      reportingHrs: '02',
+      travelHrs: inspection.travelHours ? String(inspection.travelHours).padStart(2, '0') : '02',
+      extraHrs: '00',
+      kmRoundTrip: inspection.travelDistanceKm ? `${inspection.travelDistanceKm} KM` : '',
+      remarks: 'NIL',
+    };
+    updateTs({
+      leaveDetailsBlank: false,
+      detailsRows: [...existingRows, nextRow],
+    });
+  };
+
+  const updateDayRow = (idx: number, field: string, value: string) => {
+    const updated = [...(ts?.detailsRows || [])];
+    updated[idx] = { ...updated[idx], [field]: value };
+    updateTs({ leaveDetailsBlank: false, detailsRows: updated });
+  };
+
+  const removeDayRow = (idx: number) => {
+    const updated = (ts?.detailsRows || []).filter((_: any, i: number) => i !== idx).map((r: any, i: number) => ({
+      ...r,
+      srNo: String(i + 1),
+    }));
+    updateTs({ detailsRows: updated });
+  };
+
+  const parseNum = (v: any) => {
+    const n = parseFloat(String(v ?? '').replace(/[^0-9.\-]/g, ''));
+    return isNaN(n) ? 0 : n;
+  };
+  const activeRows = (!ts?.leaveDetailsBlank && Array.isArray(ts?.detailsRows)) ? ts.detailsRows : [];
+  const autoManDays = activeRows.length > 0 ? String(activeRows.length).padStart(2, '0') : '—';
+  const autoNormalHrs = activeRows.length > 0
+    ? String(activeRows.reduce((s: number, r: any) => s + parseNum(r.inspectionHrs) + parseNum(r.reportingHrs) + parseNum(r.travelHrs), 0)).padStart(2, '0')
+    : '—';
+  const autoExtraHrs = activeRows.length > 0
+    ? String(activeRows.reduce((s: number, r: any) => s + parseNum(r.extraHrs), 0)).padStart(2, '0')
+    : (ts?.totalExtraHrs || '00');
+
+  const handlePreviewTs = async () => {
+    if (!ts) return;
+    setPreviewLoading(true);
+    setPreviewError('');
+    try {
+      const res = await API.generateTimesheet(inspection.id, ts, selectedTsTemplate, 'docx');
+      const blob = res.data;
+      setPreviewBlob(blob);
+      if (tsPreviewRef.current) {
+        tsPreviewRef.current.innerHTML = '';
+        await renderAsync(blob, tsPreviewRef.current, undefined, {
+          inWrapper: true,
+          breakPages: true,
+          renderHeaders: true,
+          renderFooters: true,
+          renderAltChunks: true,
+        });
+      }
+    } catch (err: any) {
+      setPreviewError(err.response?.data?.error || err.message || 'Failed to preview KTI Timesheet');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleDownloadTsWord = async () => {
+    if (!ts) return;
+    setGeneratingWord(true);
+    try {
+      const res = await API.generateTimesheet(inspection.id, ts, selectedTsTemplate, 'docx');
+      const blob = res.data;
+      setPreviewBlob(blob);
+      const url = window.URL.createObjectURL(new Blob([blob], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(ts.tsNumber || inspection.reportNumber || 'KTI-TS').replace(/[^A-Za-z0-9._-]/g, '_')}.docx`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to generate Word timesheet');
+    } finally {
+      setGeneratingWord(false);
+    }
+  };
+
+  const handleDownloadTsPdf = async () => {
+    if (!ts) return;
+    setGeneratingPdf(true);
+    try {
+      const res = await API.generateTimesheet(inspection.id, ts, selectedTsTemplate, 'pdf');
+      const url = window.URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(ts.tsNumber || inspection.reportNumber || 'KTI-TS').replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+    } catch (err: any) {
+      let msg = 'Failed to generate PDF. Ensure Microsoft Word or LibreOffice is available on the server.';
+      if (err.response?.data instanceof Blob) {
+        try {
+          const parsed = JSON.parse(await err.response.data.text());
+          if (parsed.error) msg = parsed.error;
+        } catch {}
+      }
+      alert(msg);
+    } finally {
+      setGeneratingPdf(false);
+    }
+  };
+
+  const handleUploadTsTemplate = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!e.target.files?.[0]) return;
+    const file = e.target.files[0];
+    setUploadingTsTemplate(true);
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('formatType', 'TS');
+    try {
+      const up = await API.uploadTemplate(fd);
+      const listRes = await API.getTemplates('TS');
+      setTsTemplates(listRes.data || []);
+      if (up.data?.name) setSelectedTsTemplate(up.data.name);
+      alert(`Timesheet template "${up.data?.name || file.name}" uploaded!`);
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to upload timesheet template');
+    } finally {
+      setUploadingTsTemplate(false);
+      e.target.value = '';
+    }
+  };
+
+  if (loading || !ts) {
+    return <div className="py-10 text-center text-slate-500 text-sm">Loading KTI Timesheet...</div>;
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Actions */}
+      <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <h3 className="font-bold text-emerald-950 text-lg flex items-center gap-2">
+              <span>⏱️</span> KTI Timesheet &amp; Expenses (TS) — Form KTI-TS-01REV05
+            </h3>
+            <p className="text-xs text-emerald-800 mt-0.5">
+              For inspections provided by KTI. Auto-fill metadata from RFI/ITP/Inspection, and either leave <strong>DETAILS OF INSPECTION TS</strong> blank or enter inspection dates, travel route, and hours.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleAutofill(false)}
+              disabled={autofilling}
+              className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-50"
+            >
+              <span>⚡</span> {autofilling ? 'Auto-Filling...' : 'Auto-Fill from Inspection & RFI'}
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-50"
+            >
+              <span>💾</span> {saving ? 'Saving...' : 'Save Timesheet'}
+            </button>
+            <button
+              type="button"
+              onClick={handlePreviewTs}
+              disabled={previewLoading}
+              className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-50"
+            >
+              <span>👁️</span> {previewLoading ? 'Rendering...' : 'Preview TS'}
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadTsWord}
+              disabled={generatingWord}
+              className="px-3.5 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-50"
+            >
+              <span>📥</span> {generatingWord ? 'Generating...' : 'Download Word (.docx)'}
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadTsPdf}
+              disabled={generatingPdf}
+              className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-50"
+            >
+              <span>📕</span> {generatingPdf ? 'Exporting...' : 'Download PDF'}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-emerald-200">
+          <label className="inline-flex items-center gap-2 text-sm font-semibold text-emerald-950 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={!!ts.providedByKti}
+              onChange={e => updateTs({ providedByKti: e.target.checked })}
+              className="w-4 h-4 rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500"
+            />
+            <span>Inspection Provided by KTI (Middle East Co. LLC)</span>
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={selectedTsTemplate}
+              onChange={e => setSelectedTsTemplate(e.target.value)}
+              className="px-2.5 py-1.5 bg-white border border-emerald-300 rounded-lg text-xs font-medium text-slate-700"
+            >
+              {tsTemplates.map(t => (
+                <option key={t.name} value={t.name}>{t.displayName || t.name}</option>
+              ))}
+              {tsTemplates.length === 0 && (
+                <option value="KTI-TS-01REV05-Timesheet.docx">KTI Timesheet &amp; Expenses (KTI-TS-01REV05)</option>
+              )}
+            </select>
+            <label className="px-2.5 py-1.5 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-lg text-xs font-semibold text-emerald-800 cursor-pointer">
+              {uploadingTsTemplate ? 'Uploading...' : '📤 Upload Custom TS Format'}
+              <input type="file" accept=".docx,.doc" onChange={handleUploadTsTemplate} className="hidden" />
+            </label>
+          </div>
+        </div>
+
+        {saveBanner && (
+          <div className="bg-white border border-emerald-300 text-emerald-800 text-xs font-semibold px-3 py-2 rounded-lg">
+            ✅ {saveBanner}
+          </div>
+        )}
+      </div>
+
+      {/* Section 1: Timesheet Header & Project/Client/Vendor Info (Auto-filled) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <h4 className="font-bold text-slate-800 text-sm border-b border-slate-100 pb-2">
+          1. Timesheet Header, Client &amp; Vendor Information
+        </h4>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <Input label="TS №" value={ts.tsNumber || ''} onChange={v => updateTs({ tsNumber: v })} placeholder="KTI-TS-..." />
+          <Input label="TS Issue Date" value={ts.tsIssueDate || ''} onChange={v => updateTs({ tsIssueDate: v })} placeholder="DD/MM/YYYY" />
+          <div className="flex items-end gap-4 pb-2">
+            <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+              <input type="checkbox" checked={!!ts.dayShift} onChange={e => updateTs({ dayShift: e.target.checked })} className="rounded text-blue-600" />
+              Day Shift
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+              <input type="checkbox" checked={!!ts.nightShift} onChange={e => updateTs({ nightShift: e.target.checked })} className="rounded text-blue-600" />
+              Night Shift
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+              <input type="checkbox" checked={!!ts.repeatVisitRequired} onChange={e => updateTs({ repeatVisitRequired: e.target.checked })} className="rounded text-amber-600" />
+              Repeat Visit?
+            </label>
+          </div>
+
+          <Input label="Client Name" value={ts.clientName || ''} onChange={v => updateTs({ clientName: v })} />
+          <Input label="Client RFI(s) №" value={ts.clientRfiNo || ''} onChange={v => updateTs({ clientRfiNo: v })} />
+          <Input label="Project №" value={ts.projectNumber || ''} onChange={v => updateTs({ projectNumber: v })} />
+          <Input label="Project Name" value={ts.projectName || ''} onChange={v => updateTs({ projectName: v })} />
+          <Input label="Vendor Name" value={ts.vendorName || ''} onChange={v => updateTs({ vendorName: v })} />
+          <Input label="Vendor Contact Person" value={ts.vendorContactPerson || ''} onChange={v => updateTs({ vendorContactPerson: v })} />
+          <Input label="Sub Vendor Name (if any)" value={ts.subVendorName || ''} onChange={v => updateTs({ subVendorName: v })} />
+          <Input label="Item(s) Inspected" value={ts.itemsInspected || ''} onChange={v => updateTs({ itemsInspected: v })} />
+          <Input label="Country" value={ts.country || ''} onChange={v => updateTs({ country: v })} />
+          <div className="md:col-span-3">
+            <Input label="Inspection Location / Address" value={ts.inspectionLocation || ''} onChange={v => updateTs({ inspectionLocation: v })} />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-100">
+          <Input label="KTI Inspector Name" value={ts.inspectorName || ''} onChange={v => updateTs({ inspectorName: v })} />
+          <Input label="IR Reference №" value={ts.irReferenceNo || ''} onChange={v => updateTs({ irReferenceNo: v })} />
+          <Input label="KTI Job №" value={ts.ktiJobNo || ''} onChange={v => updateTs({ ktiJobNo: v })} placeholder="NA" />
+          <Input label="Client to KTI PO/WO №" value={ts.clientToKtiPoNo || ''} onChange={v => updateTs({ clientToKtiPoNo: v })} />
+          <Input label="PO/WO № Date (TO KTI)" value={ts.poDateToKti || ''} onChange={v => updateTs({ poDateToKti: v })} />
+          <Input label="KTI Invoice №" value={ts.ktiInvoiceNo || ''} onChange={v => updateTs({ ktiInvoiceNo: v })} />
+        </div>
+      </div>
+
+      {/* Section 2: DETAILS OF INSPECTION TS (Leave Blank OR Fill User Inputs) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div>
+            <h4 className="font-bold text-slate-800 text-sm">2. DETAILS OF INSPECTION TS (Date, Travel Route &amp; Time Details)</h4>
+            <p className="text-xs text-slate-500">
+              Leave blank to generate clean empty rows for manual completion, or add day rows below.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-2 text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={!!ts.leaveDetailsBlank}
+                onChange={e => updateTs({ leaveDetailsBlank: e.target.checked })}
+                className="rounded text-slate-700"
+              />
+              <span>Leave Table Blank</span>
+            </label>
+            <button
+              type="button"
+              onClick={addDayRow}
+              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold transition"
+            >
+              + Add Inspection Day
+            </button>
+          </div>
+        </div>
+
+        {ts.leaveDetailsBlank ? (
+          <div className="p-4 bg-slate-50 border border-dashed border-slate-300 rounded-lg text-center text-xs text-slate-500">
+            <strong>DETAILS OF INSPECTION TS</strong> will be left blank in the generated Timesheet. Uncheck <em>Leave Table Blank</em> or click <strong>+ Add Inspection Day</strong> to enter date, travel route, and time details.
+          </div>
+        ) : activeRows.length === 0 ? (
+          <div className="p-4 bg-slate-50 border border-dashed border-slate-300 rounded-lg text-center text-xs text-slate-500">
+            No day rows added yet. Click <strong>+ Add Inspection Day</strong> to enter date, travel route, and hours (or check <em>Leave Table Blank</em>).
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {activeRows.map((row: any, idx: number) => (
+              <div key={idx} className="border border-slate-200 rounded-lg p-3 bg-slate-50/60 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-blue-800">Day #{idx + 1}</span>
+                  <button
+                    type="button"
+                    onClick={() => removeDayRow(idx)}
+                    className="text-xs text-red-600 hover:text-red-800 font-semibold"
+                  >
+                    🗑️ Remove
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+                  <Input label="Inspection Date" value={row.inspectionDate || ''} onChange={v => updateDayRow(idx, 'inspectionDate', v)} placeholder="DD.MM.YYYY" />
+                  <Input label="Travel From" value={row.travelFrom || ''} onChange={v => updateDayRow(idx, 'travelFrom', v)} placeholder="e.g. Home / Base" />
+                  <Input label="Travel To" value={row.travelTo || ''} onChange={v => updateDayRow(idx, 'travelTo', v)} placeholder="Vendor / Site" />
+                  <Input label="KM Round Trip" value={row.kmRoundTrip || ''} onChange={v => updateDayRow(idx, 'kmRoundTrip', v)} placeholder="e.g. 80 KM" />
+                  <Input label="Inspection Hrs (1)" value={row.inspectionHrs || ''} onChange={v => updateDayRow(idx, 'inspectionHrs', v)} placeholder="08" />
+                  <Input label="Reporting Hrs (2)" value={row.reportingHrs || ''} onChange={v => updateDayRow(idx, 'reportingHrs', v)} placeholder="02" />
+                  <Input label="Travel Hrs (3)" value={row.travelHrs || ''} onChange={v => updateDayRow(idx, 'travelHrs', v)} placeholder="02" />
+                  <Input label="Extra Hrs (4)" value={row.extraHrs || ''} onChange={v => updateDayRow(idx, 'extraHrs', v)} placeholder="00" />
+                  <div className="md:col-span-4">
+                    <Input label="Remarks" value={row.remarks || ''} onChange={v => updateDayRow(idx, 'remarks', v)} placeholder="NIL" />
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Totals Summary */}
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-3 pt-3 border-t border-slate-100 text-xs">
+          <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+            <span className="text-slate-500 block">Normal Man-Days</span>
+            <span className="font-bold text-slate-900 text-base">{ts.totalNormalManDays || autoManDays}</span>
+          </div>
+          <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+            <span className="text-slate-500 block">Normal W. Hrs</span>
+            <span className="font-bold text-slate-900 text-base">{ts.totalNormalHrs || autoNormalHrs}</span>
+          </div>
+          <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+            <span className="text-slate-500 block">Extra Hrs</span>
+            <span className="font-bold text-slate-900 text-base">{autoExtraHrs}</span>
+          </div>
+          <Input label="Off Days Worked" value={ts.totalOffDaysWorked ?? '00'} onChange={v => updateTs({ totalOffDaysWorked: v })} />
+          <Input label="Off Days W. Hrs" value={ts.totalOffDaysHrs ?? '00'} onChange={v => updateTs({ totalOffDaysHrs: v })} />
+        </div>
+      </div>
+
+      {/* Section 3: Sign-off & Page 2 Attachments */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+        <h4 className="font-bold text-slate-800 text-sm border-b border-slate-100 pb-2">
+          3. Sign-Off &amp; Page 2 Attachments
+        </h4>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <Input label="KTI Division Manager Name" value={ts.divisionManagerName || ''} onChange={v => updateTs({ divisionManagerName: v })} />
+          <Input label="Client Approver Name" value={ts.clientApproverName || ''} onChange={v => updateTs({ clientApproverName: v })} />
+          <div className="flex items-end pb-2">
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={!!ts.includePhotos}
+                onChange={e => updateTs({ includePhotos: e.target.checked })}
+                className="rounded text-blue-600"
+              />
+              <span>Include Inspection Photos on Page 2 ({inspection.photos?.length || 0} available)</span>
+            </label>
+          </div>
+          <div className="md:col-span-3">
+            <Input
+              label="Supported Attachments to this TS"
+              value={ts.supportedAttachments || ''}
+              onChange={v => updateTs({ supportedAttachments: v })}
+              placeholder="Client RFI signed off copy by all inspection event attendees."
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Live Preview Canvas */}
+      {(previewBlob || previewError || previewLoading) && (
+        <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+          <div className="bg-slate-800 text-white px-5 py-3 flex items-center justify-between text-xs">
+            <span className="font-bold">👁️ KTI Timesheet (TS) Document Preview</span>
+            {previewBlob && <span className="font-mono text-slate-300">{(previewBlob.size / 1024).toFixed(0)} KB</span>}
+          </div>
+          <div className="bg-slate-200/90 p-4 sm:p-6 min-h-[400px] max-h-[800px] overflow-auto flex flex-col items-center">
+            {previewError && (
+              <div className="w-full max-w-xl p-4 bg-red-50 border border-red-300 rounded-xl text-red-800 text-xs mb-4">
+                ⚠️ {previewError}
+              </div>
+            )}
+            <div ref={tsPreviewRef} className="w-full max-w-5xl" />
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ============================================================

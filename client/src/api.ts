@@ -128,7 +128,13 @@ export const validateInspection = (inspectionId: string) =>
 // Reports
 export const generateReport = (inspectionId: string, templateName?: string, format: 'docx' | 'pdf' = 'docx') =>
   api.post(`/reports/generate/${inspectionId}`, { templateName, format }, { responseType: 'blob' });
-export const getTemplates = (type?: 'IR' | 'FR') => api.get('/reports/templates', { params: type ? { type } : {} });
+export const getTemplates = (type?: 'IR' | 'FR' | 'TS') => api.get('/reports/templates', { params: type ? { type } : {} });
+export const getTimesheet = (inspectionId: string) => api.get(`/inspections/${inspectionId}/timesheet`);
+export const saveTimesheet = (inspectionId: string, data: any) => api.put(`/inspections/${inspectionId}/timesheet`, data);
+export const autofillTimesheet = (inspectionId: string, includeDefaultDayRow = false) =>
+  api.post(`/inspections/${inspectionId}/timesheet/autofill`, { includeDefaultDayRow });
+export const generateTimesheet = (inspectionId: string, timesheetData?: any, templateName?: string, format: 'docx' | 'pdf' = 'docx') =>
+  api.post(`/reports/generate-timesheet/${inspectionId}`, { timesheetData, templateName, format }, { responseType: 'blob' });
 export const uploadTemplate = (formData: FormData) =>
   api.post('/reports/templates/upload', formData, { headers: { 'Content-Type': 'multipart/form-data' } });
 export const updateTemplateCategory = (name: string, type: 'IR' | 'FR') =>

@@ -95,6 +95,43 @@ router.post('/generate/:inspectionId', async (req, res) => {
   }
 });
 
+// Generate KTI Timesheet (TS) for an inspection
+router.post('/generate-timesheet/:inspectionId', async (req, res) => {
+  try {
+    const user = (req as any).user;
+    if (user) {
+      const canAccess = await AccessControlService.canAccessInspection(user, req.params.inspectionId);
+      if (!canAccess) {
+        return res.status(403).json({ error: 'Access denied: You do not have permission to generate a timesheet for this inspection.' });
+      }
+    }
+
+    const { templateName, format, timesheetData } = req.body || {};
+    if (timesheetData && typeof timesheetData === 'object') {
+      reportService.saveTimesheetData(req.params.inspectionId, timesheetData);
+    }
+
+    const isPdf = format === 'pdf' || req.query.format === 'pdf';
+    const docPath = await reportService.generateTimesheet(req.params.inspectionId, { templateName, timesheetData });
+
+    if (isPdf) {
+      const pdfPath = await reportService.convertToPdf(docPath);
+      const filename = path.basename(pdfPath);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.download(pdfPath, filename);
+    }
+
+    const filename = path.basename(docPath);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.download(docPath, filename);
+  } catch (error: any) {
+    console.error('Timesheet generation error:', error);
+    res.status(500).json({ error: error.message || 'Failed to generate KTI Timesheet' });
+  }
+});
+
 // Get report generation & template resolution logs
 router.get('/logs', async (req, res) => {
   try {
@@ -150,12 +187,12 @@ router.post('/use-document-as-template/:inspectionId/:documentId', async (req, r
   }
 });
 
-// List available templates (optionally filtered by ?type=IR or ?type=FR)
+// List available templates (optionally filtered by ?type=IR, ?type=FR, or ?type=TS)
 router.get('/templates', async (req, res) => {
   try {
     const templates = await reportService.getTemplates();
     const typeFilter = req.query.type as string;
-    if (typeFilter && (typeFilter.toUpperCase() === 'IR' || typeFilter.toUpperCase() === 'FR')) {
+    if (typeFilter && ['IR', 'FR', 'TS'].includes(typeFilter.toUpperCase())) {
       return res.json(templates.filter(t => t.type === typeFilter.toUpperCase()));
     }
     res.json(templates);
@@ -164,13 +201,13 @@ router.get('/templates', async (req, res) => {
   }
 });
 
-// Update a template's category ('IR' or 'FR')
+// Update a template's category ('IR', 'FR', or 'TS')
 router.put('/templates/:name/category', async (req, res) => {
   try {
     const { name } = req.params;
     const { type } = req.body;
-    if (type !== 'IR' && type !== 'FR') {
-      return res.status(400).json({ error: 'Type must be either "IR" or "FR"' });
+    if (type !== 'IR' && type !== 'FR' && type !== 'TS') {
+      return res.status(400).json({ error: 'Type must be "IR", "FR", or "TS"' });
     }
     await reportService.updateTemplateCategory(name, type);
     res.json({ success: true, message: `Template ${name} updated to ${type}` });
@@ -179,11 +216,12 @@ router.put('/templates/:name/category', async (req, res) => {
   }
 });
 
-// Upload a new template with optional formatType ('IR' or 'FR')
+// Upload a new template with optional formatType ('IR', 'FR', or 'TS')
 router.post('/templates/upload', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No .docx or .doc file provided' });
-    const formatType = (req.body.formatType === 'FR' ? 'FR' : 'IR') as 'IR' | 'FR';
+    const rawType = String(req.body.formatType || 'IR').toUpperCase();
+    const formatType = (rawType === 'FR' ? 'FR' : rawType === 'TS' ? 'TS' : 'IR') as 'IR' | 'FR' | 'TS';
     let finalFileName = req.file.originalname;
 
     // If file is uploaded as .doc, check if it's already an OpenXML file (starts with PK) or binary .doc

@@ -1816,6 +1816,76 @@ router.post('/:id/apply-offer-list', async (req, res) => {
   }
 });
 
+// ---- KTI TIMESHEET (TS) ENDPOINTS ----
+router.get('/:id/timesheet', async (req, res) => {
+  try {
+    const inspectionId = req.params.id;
+    const user = (req as any).user;
+    if (user) {
+      const canAccess = await AccessControlService.canAccessInspection(user, inspectionId);
+      if (!canAccess) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+    }
+    const rs = new ReportService();
+    const autofilled = await rs.autofillTimesheetData(inspectionId, false);
+    const saved = rs.getSavedTimesheetData(inspectionId);
+    const timesheet = saved ? { ...autofilled, ...saved } : autofilled;
+    res.json({ success: true, saved: !!saved, autofilled, timesheet });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/:id/timesheet', async (req, res) => {
+  try {
+    const inspectionId = req.params.id;
+    const user = (req as any).user;
+    if (user) {
+      const canAccess = await AccessControlService.canAccessInspection(user, inspectionId);
+      if (!canAccess) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+    }
+    const rs = new ReportService();
+    const saved = rs.saveTimesheetData(inspectionId, req.body || {});
+    res.json({ success: true, timesheet: saved });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/:id/timesheet/autofill', async (req, res) => {
+  try {
+    const inspectionId = req.params.id;
+    const user = (req as any).user;
+    if (user) {
+      const canAccess = await AccessControlService.canAccessInspection(user, inspectionId);
+      if (!canAccess) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+    }
+    const includeDefaultDayRow = !!req.body?.includeDefaultDayRow;
+    const rs = new ReportService();
+    const autofilled = await rs.autofillTimesheetData(inspectionId, includeDefaultDayRow);
+    const existing = rs.getSavedTimesheetData(inspectionId);
+    const merged = {
+      ...autofilled,
+      providedByKti: true,
+      detailsRows: (existing?.detailsRows && existing.detailsRows.length > 0 && !includeDefaultDayRow)
+        ? existing.detailsRows
+        : autofilled.detailsRows,
+      leaveDetailsBlank: (existing?.detailsRows && existing.detailsRows.length > 0 && !includeDefaultDayRow)
+        ? !!existing.leaveDetailsBlank
+        : autofilled.leaveDetailsBlank,
+    };
+    const saved = rs.saveTimesheetData(inspectionId, merged);
+    res.json({ success: true, timesheet: saved });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // DELETE inspection
 router.delete('/:id', async (req, res) => {
   try {
