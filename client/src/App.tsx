@@ -53,7 +53,18 @@ function LoginPage({ onLogin }: { onLogin: (e: string, p: string) => Promise<voi
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true); setError('');
-    try { await onLogin(email, password); } catch { setError('Invalid credentials'); }
+    try {
+      await onLogin(email, password);
+    } catch (err: any) {
+      const serverMsg = err?.response?.data?.error;
+      if (serverMsg) {
+        setError(serverMsg);
+      } else if (!err?.response || err.response.status >= 502) {
+        setError('Unable to reach server. Please ensure the backend service is running.');
+      } else {
+        setError('Invalid credentials');
+      }
+    }
     setLoading(false);
   };
 

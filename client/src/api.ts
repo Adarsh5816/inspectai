@@ -15,7 +15,8 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (res) => res,
   (err) => {
-    if (err.response?.status === 401) {
+    const reqUrl = err.config?.url || '';
+    if (err.response?.status === 401 && !reqUrl.includes('/auth/login')) {
       localStorage.removeItem('token');
       window.location.href = '/login';
     }
