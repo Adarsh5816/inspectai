@@ -306,13 +306,16 @@ export class DocumentService {
       }
     }
 
-    // 2. Normalize items if present
+    // 2. Normalize items if present — never leave raw un-normalized aiExtracted.items on merged
+    merged.items = Array.isArray(extractedData.items) ? [...extractedData.items] : [];
     const rawItems = aiExtracted.items || [];
     if (Array.isArray(rawItems) && rawItems.length > 0) {
       const normItems = rawItems
         .map((i: any, idx: number) => ({
           poItemNo: (i.poItemNo || i.itemNo || i.item_no || i.itemNumber || `'${idx + 1}`).toString(),
-          tagNumber: (i.tagNumber || i.tagNo || i.tag_no || i.tag || '').toString().trim(),
+          tagNumber: (
+            i.tagNumber || i.tagNo || i.tag_no || i.tag || i.equipmentTag || i.tag_number || ''
+          ).toString().trim(),
           serialNumber: (i.serialNumber || i.serialNo || i.serial_no || '').toString().trim(),
           itemName: i.itemName || i.description || i.desc || i.item_name || 'Component',
           orderedQty: Number(i.orderedQty || i.quantity || i.qty) || 1,
@@ -323,8 +326,18 @@ export class DocumentService {
         }))
         .filter((i: any) => i.tagNumber && i.tagNumber !== '-' && i.tagNumber !== 'N/A');
 
-      if (normItems.length > 0 && (!extractedData.items || extractedData.items.length === 0)) {
-        merged.items = normItems;
+      if (normItems.length > 0) {
+        if (merged.items.length === 0) {
+          merged.items = normItems;
+        } else {
+          const existingTags = new Set(merged.items.map((i: any) => String(i.tagNumber || '').trim().toLowerCase()));
+          for (const ni of normItems) {
+            if (!existingTags.has(ni.tagNumber.toLowerCase())) {
+              merged.items.push(ni);
+              existingTags.add(ni.tagNumber.toLowerCase());
+            }
+          }
+        }
       }
     }
 

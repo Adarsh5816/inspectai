@@ -3645,11 +3645,29 @@ function ItemsTab({ inspection, onReload, onOpenRfiModal, onOpenOfferModal, onRe
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    await API.addItem({ ...form, presentedQty: 1, orderedQty: 1 });
-    clearDraft(`item_form_${inspection.id}`);
-    clearOpenWindow(`items_${inspection.id}`);
-    setShowForm(false);
-    onReload();
+    const trimmedTag = (form.tagNumber || '').trim();
+    if (!trimmedTag) {
+      alert('Tag Number is required.');
+      return;
+    }
+    try {
+      await API.addItem({
+        ...form,
+        inspectionId: inspection.id,
+        poItemNo: (form.poItemNo || '').trim() || "'1",
+        tagNumber: trimmedTag,
+        serialNumber: (form.serialNumber || '').trim(),
+        presentedQty: 1,
+        orderedQty: 1,
+      });
+      clearDraft(`item_form_${inspection.id}`);
+      clearOpenWindow(`items_${inspection.id}`);
+      setForm({ inspectionId: inspection.id, poItemNo: '', tagNumber: '', serialNumber: '', jobNo: '', itemName: '', sizeInch: '', rating: '', bodyMaterial: '' });
+      setShowForm(false);
+      onReload();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to add material');
+    }
   };
 
   const toggleOffered = async (item: any) => {

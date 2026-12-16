@@ -10,6 +10,54 @@ import { ReportService } from '../services/reportService';
 const router = Router();
 const storageDir = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
 
+function resolveInspectionItemTag(item: any): string {
+  const raw =
+    item?.tagNumber ??
+    item?.tagNo ??
+    item?.tag_no ??
+    item?.tag ??
+    item?.equipmentTag ??
+    item?.tag_number ??
+    item?.serialNumber ??
+    item?.serialNo ??
+    item?.itemName ??
+    item?.description ??
+    item?.desc ??
+    '';
+  const cleaned = String(raw).trim();
+  return cleaned === '-' || cleaned === 'N/A' ? '' : cleaned;
+}
+
+function parseItemQty(val: any, fallback: number): number {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function buildInspectionItemData(item: any, inspectionId: string, fallbackIndex = 1) {
+  const tagNumber = resolveInspectionItemTag(item);
+  if (!tagNumber) return null;
+  const qty = parseItemQty(item?.presentedQty ?? item?.orderedQty ?? item?.quantity ?? item?.qty, 1);
+  const orderedQty = parseItemQty(item?.orderedQty ?? item?.quantity ?? item?.qty, qty);
+  return {
+    inspectionId,
+    poItemNo: String(item?.poItemNo ?? item?.itemNo ?? item?.item_no ?? `'${fallbackIndex}`).trim() || `'${fallbackIndex}`,
+    tagNumber,
+    serialNumber: String(item?.serialNumber ?? item?.serialNo ?? item?.serial_no ?? '').trim(),
+    jobNo: String(item?.jobNo ?? '').trim(),
+    itemName: String(item?.itemName ?? item?.description ?? item?.desc ?? tagNumber).trim() || tagNumber,
+    valveSeries: item?.valveSeries !== undefined ? String(item.valveSeries || '').trim() : '',
+    sizeInch: item?.sizeInch !== undefined ? String(item.sizeInch || '').trim() : '',
+    rating: item?.rating !== undefined ? String(item.rating || '').trim() : '',
+    bodyMaterial: item?.bodyMaterial !== undefined ? String(item.bodyMaterial || '').trim() : '',
+    ...(item?.areaLocation !== undefined ? { areaLocation: String(item.areaLocation || '').trim() } : {}),
+    orderedQty,
+    presentedQty: qty,
+    acceptedThisVisit: parseItemQty(item?.acceptedThisVisit, qty),
+    acceptedToDate: parseItemQty(item?.acceptedToDate, qty),
+  };
+}
+
 /**
  * Re-synthesize summaryNarrative when it is empty or was auto-generated,
  * so Overview & Report always reflect the current selected activities.
@@ -219,7 +267,15 @@ router.post('/:id/autofill-summary', async (req, res) => {
 // ---- Inspection Items ----
 router.post('/items', async (req, res) => {
   try {
-    const item = await prisma.inspectionItem.create({ data: req.body });
+    const inspectionId = String(req.body?.inspectionId || '').trim();
+    if (!inspectionId) {
+      return res.status(400).json({ error: 'inspectionId is required' });
+    }
+    const data = buildInspectionItemData(req.body, inspectionId, 1);
+    if (!data) {
+      return res.status(400).json({ error: 'Tag Number is required' });
+    }
+    const item = await prisma.inspectionItem.create({ data });
     res.json(item);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -228,7 +284,25 @@ router.post('/items', async (req, res) => {
 
 router.put('/items/:id', async (req, res) => {
   try {
-    const item = await prisma.inspectionItem.update({ where: { id: req.params.id }, data: req.body });
+    const b = req.body || {};
+    const updateData: any = {};
+    if (b.poItemNo !== undefined) updateData.poItemNo = String(b.poItemNo || "'1");
+    const resolvedTag = b.tagNumber !== undefined || b.tagNo !== undefined ? resolveInspectionItemTag(b) : undefined;
+    if (resolvedTag) updateData.tagNumber = resolvedTag;
+    if (b.serialNumber !== undefined) updateData.serialNumber = String(b.serialNumber || '');
+    if (b.jobNo !== undefined) updateData.jobNo = String(b.jobNo || '');
+    if (b.itemName !== undefined) updateData.itemName = String(b.itemName || '');
+    if (b.valveSeries !== undefined) updateData.valveSeries = String(b.valveSeries || '');
+    if (b.sizeInch !== undefined) updateData.sizeInch = String(b.sizeInch || '');
+    if (b.rating !== undefined) updateData.rating = String(b.rating || '');
+    if (b.bodyMaterial !== undefined) updateData.bodyMaterial = String(b.bodyMaterial || '');
+    if (b.areaLocation !== undefined) updateData.areaLocation = String(b.areaLocation || '');
+    if (b.orderedQty !== undefined) updateData.orderedQty = parseItemQty(b.orderedQty, 1);
+    if (b.presentedQty !== undefined) updateData.presentedQty = parseItemQty(b.presentedQty, 1);
+    if (b.acceptedThisVisit !== undefined) updateData.acceptedThisVisit = parseItemQty(b.acceptedThisVisit, 1);
+    if (b.acceptedToDate !== undefined) updateData.acceptedToDate = parseItemQty(b.acceptedToDate, 1);
+
+    const item = await prisma.inspectionItem.update({ where: { id: req.params.id }, data: updateData });
     res.json(item);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -473,28 +547,15 @@ router.post('/:id/import-rfi', async (req, res) => {
     }
 
     if (itemsToProcess && Array.isArray(itemsToProcess) && itemsToProcess.length > 0) {
+      let itemIdx = 0;
       for (const item of itemsToProcess) {
-        const existing = inspection.items.find(i => i.tagNumber === item.tagNumber || (item.serialNumber && i.serialNumber === item.serialNumber));
+        itemIdx++;
+        const itemData = buildInspectionItemData(item, inspectionId, itemIdx);
+        if (!itemData) continue;
+        const existing = inspection.items.find(i => i.tagNumber === itemData.tagNumber || (itemData.serialNumber && i.serialNumber === itemData.serialNumber));
         if (!existing) {
-          const qty = item.presentedQty || item.orderedQty || 1;
-          await prisma.inspectionItem.create({
-            data: {
-              inspectionId,
-              poItemNo: item.poItemNo || "'1",
-              tagNumber: item.tagNumber,
-              serialNumber: item.serialNumber || '',
-              jobNo: item.jobNo || '',
-              itemName: item.itemName || item.description || item.tagNumber || '',
-              sizeInch: item.sizeInch || '',
-              rating: item.rating || '',
-              bodyMaterial: item.bodyMaterial || '',
-              valveSeries: item.valveSeries || '',
-              orderedQty: item.orderedQty || qty,
-              presentedQty: qty,
-              acceptedThisVisit: item.acceptedThisVisit || qty,
-              acceptedToDate: item.acceptedToDate || qty,
-            },
-          });
+          const created = await prisma.inspectionItem.create({ data: itemData });
+          inspection.items.push(created);
           itemsAdded++;
         }
       }
@@ -999,33 +1060,19 @@ router.post('/:id/upload-doc', upload.single('file'), async (req, res) => {
       const extractedData = extractionResult.extractedData || {};
       let itemsToProcess = extractedData.items || [];
       if (itemsToProcess && Array.isArray(itemsToProcess) && itemsToProcess.length > 0) {
+        let itemIdx = 0;
         for (const item of itemsToProcess) {
+          itemIdx++;
+          const itemData = buildInspectionItemData(item, inspection.id, itemIdx);
+          if (!itemData) continue;
           const existingItem = await prisma.inspectionItem.findFirst({
             where: {
               inspectionId: inspection.id,
-              OR: [{ tagNumber: item.tagNumber }, ...(item.serialNumber ? [{ serialNumber: item.serialNumber }] : [])],
+              OR: [{ tagNumber: itemData.tagNumber }, ...(itemData.serialNumber ? [{ serialNumber: itemData.serialNumber }] : [])],
             },
           });
           if (!existingItem) {
-            const qty = item.presentedQty || item.orderedQty || 1;
-            await prisma.inspectionItem.create({
-              data: {
-                inspectionId: inspection.id,
-                poItemNo: item.poItemNo || "'1",
-                tagNumber: item.tagNumber,
-                serialNumber: item.serialNumber || '',
-                jobNo: item.jobNo || '',
-                itemName: item.itemName || item.description || item.tagNumber || '',
-                sizeInch: item.sizeInch || '',
-                rating: item.rating || '',
-                bodyMaterial: item.bodyMaterial || '',
-                valveSeries: item.valveSeries || '',
-                orderedQty: item.orderedQty || qty,
-                presentedQty: qty,
-                acceptedThisVisit: item.acceptedThisVisit || qty,
-                acceptedToDate: item.acceptedToDate || qty,
-              },
-            });
+            await prisma.inspectionItem.create({ data: itemData });
           }
         }
       }
@@ -1203,7 +1250,7 @@ router.post('/:id/recall-rfi', async (req, res) => {
     }
 
     // Clean up any items that do not exist in the RFI/Offer List
-    const validTags = new Set(rfiItems.map((i: any) => i.tagNumber));
+    const validTags = new Set(rfiItems.map((i: any) => resolveInspectionItemTag(i)).filter(Boolean));
     const invalidItems = (inspection.items || []).filter(i => !validTags.has(i.tagNumber));
     if (invalidItems.length > 0 || clearFirst) {
       const targetItems = clearFirst ? inspection.items : invalidItems;
@@ -1228,45 +1275,32 @@ router.post('/:id/recall-rfi', async (req, res) => {
     }
 
     let recalledCount = 0;
+    let recallIdx = 0;
     for (const item of rfiItems) {
-      const existing = inspection.items.find(i => i.tagNumber === item.tagNumber || (item.serialNumber && i.serialNumber === item.serialNumber));
-      const qty = item.presentedQty || item.orderedQty || 1;
+      recallIdx++;
+      const itemData = buildInspectionItemData(item, inspectionId, recallIdx);
+      if (!itemData) continue;
+      const existing = inspection.items.find(i => i.tagNumber === itemData.tagNumber || (itemData.serialNumber && i.serialNumber === itemData.serialNumber));
       if (existing) {
         await prisma.inspectionItem.update({
           where: { id: existing.id },
           data: {
-            poItemNo: item.poItemNo || existing.poItemNo,
-            serialNumber: item.serialNumber || existing.serialNumber,
-            jobNo: item.jobNo || existing.jobNo,
-            itemName: item.itemName || existing.itemName,
-            sizeInch: item.sizeInch || existing.sizeInch,
-            rating: item.rating || existing.rating,
-            bodyMaterial: item.bodyMaterial || existing.bodyMaterial,
-            valveSeries: item.valveSeries || existing.valveSeries,
-            orderedQty: item.orderedQty || existing.orderedQty || qty,
-            presentedQty: qty,
+            poItemNo: itemData.poItemNo || existing.poItemNo,
+            serialNumber: itemData.serialNumber || existing.serialNumber,
+            jobNo: itemData.jobNo || existing.jobNo,
+            itemName: itemData.itemName || existing.itemName,
+            sizeInch: itemData.sizeInch || existing.sizeInch,
+            rating: itemData.rating || existing.rating,
+            bodyMaterial: itemData.bodyMaterial || existing.bodyMaterial,
+            valveSeries: itemData.valveSeries || existing.valveSeries,
+            orderedQty: itemData.orderedQty || existing.orderedQty,
+            presentedQty: itemData.presentedQty,
           },
         });
         recalledCount++;
       } else {
-        await prisma.inspectionItem.create({
-          data: {
-            inspectionId,
-            poItemNo: item.poItemNo || "'1",
-            tagNumber: item.tagNumber,
-            serialNumber: item.serialNumber || '',
-            jobNo: item.jobNo || '',
-            itemName: item.itemName || item.description || item.tagNumber || '',
-            sizeInch: item.sizeInch || '',
-            rating: item.rating || '',
-            bodyMaterial: item.bodyMaterial || '',
-            valveSeries: item.valveSeries || '',
-            orderedQty: item.orderedQty || qty,
-            presentedQty: qty,
-            acceptedThisVisit: item.acceptedThisVisit || qty,
-            acceptedToDate: item.acceptedToDate || qty,
-          },
-        });
+        const created = await prisma.inspectionItem.create({ data: itemData });
+        inspection.items.push(created);
         recalledCount++;
       }
     }
@@ -1624,46 +1658,31 @@ router.post('/:id/apply-offer-list', async (req, res) => {
         await prisma.inspectionItem.deleteMany({ where: { id: { in: delIds } } });
       }
 
+      let niIdx = 0;
       for (const ni of newItems) {
-        if (!ni.tagNumber) continue;
-        const exists = inspection.items.find(i => !isPlaceholderItem(i) && (i.tagNumber === ni.tagNumber || (ni.serialNumber && i.serialNumber === ni.serialNumber)));
-        const qty = ni.presentedQty || ni.orderedQty || 1;
+        niIdx++;
+        const itemData = buildInspectionItemData(ni, inspectionId, niIdx);
+        if (!itemData) continue;
+        const exists = inspection.items.find(i => !isPlaceholderItem(i) && (i.tagNumber === itemData.tagNumber || (itemData.serialNumber && i.serialNumber === itemData.serialNumber)));
         if (exists) {
           await prisma.inspectionItem.update({
             where: { id: exists.id },
             data: {
-              poItemNo: ni.poItemNo || exists.poItemNo,
-              serialNumber: ni.serialNumber || exists.serialNumber,
-              jobNo: ni.jobNo || exists.jobNo,
-              itemName: ni.itemName || exists.itemName,
-              sizeInch: ni.sizeInch || exists.sizeInch,
-              rating: ni.rating || exists.rating,
-              bodyMaterial: ni.bodyMaterial || exists.bodyMaterial,
-              valveSeries: ni.valveSeries || exists.valveSeries,
-              orderedQty: ni.orderedQty || exists.orderedQty || qty,
-              presentedQty: qty,
+              poItemNo: itemData.poItemNo || exists.poItemNo,
+              serialNumber: itemData.serialNumber || exists.serialNumber,
+              jobNo: itemData.jobNo || exists.jobNo,
+              itemName: itemData.itemName || exists.itemName,
+              sizeInch: itemData.sizeInch || exists.sizeInch,
+              rating: itemData.rating || exists.rating,
+              bodyMaterial: itemData.bodyMaterial || exists.bodyMaterial,
+              valveSeries: itemData.valveSeries || exists.valveSeries,
+              orderedQty: itemData.orderedQty || exists.orderedQty,
+              presentedQty: itemData.presentedQty,
             },
           });
           offeredItemCount++;
         } else {
-          await prisma.inspectionItem.create({
-            data: {
-              inspectionId,
-              tagNumber: ni.tagNumber,
-              itemName: ni.itemName || ni.description || ni.tagNumber || '',
-              poItemNo: ni.poItemNo || "'1",
-              serialNumber: ni.serialNumber || '',
-              jobNo: ni.jobNo || '',
-              sizeInch: ni.sizeInch || '',
-              rating: ni.rating || '',
-              bodyMaterial: ni.bodyMaterial || '',
-              valveSeries: ni.valveSeries || '',
-              orderedQty: ni.orderedQty || qty,
-              presentedQty: qty,
-              acceptedThisVisit: ni.acceptedThisVisit || qty,
-              acceptedToDate: ni.acceptedToDate || qty,
-            },
-          });
+          await prisma.inspectionItem.create({ data: itemData });
           offeredItemCount++;
         }
       }
@@ -1687,29 +1706,14 @@ router.post('/:id/apply-offer-list', async (req, res) => {
 
       // Add any new items
       if (Array.isArray(newItems) && newItems.length > 0) {
+        let niIdx = 0;
         for (const ni of newItems) {
-          if (!ni.tagNumber) continue;
-          const exists = inspection.items.some(i => i.tagNumber === ni.tagNumber);
+          niIdx++;
+          const itemData = buildInspectionItemData(ni, inspectionId, niIdx);
+          if (!itemData) continue;
+          const exists = inspection.items.some(i => i.tagNumber === itemData.tagNumber);
           if (!exists) {
-            const qty = ni.presentedQty || ni.orderedQty || 1;
-            await prisma.inspectionItem.create({
-              data: {
-                inspectionId,
-                tagNumber: ni.tagNumber,
-                itemName: ni.itemName || ni.description || ni.tagNumber || '',
-                poItemNo: ni.poItemNo || "'1",
-                serialNumber: ni.serialNumber || '',
-                jobNo: ni.jobNo || '',
-                sizeInch: ni.sizeInch || '',
-                rating: ni.rating || '',
-                bodyMaterial: ni.bodyMaterial || '',
-                valveSeries: ni.valveSeries || '',
-                orderedQty: ni.orderedQty || qty,
-                presentedQty: qty,
-                acceptedThisVisit: ni.acceptedThisVisit || qty,
-                acceptedToDate: ni.acceptedToDate || qty,
-              },
-            });
+            await prisma.inspectionItem.create({ data: itemData });
             offeredItemCount++;
           }
         }
