@@ -9,7 +9,7 @@ export class DocumentService {
    * Extract raw text and metadata (page/sheet count) from various file formats:
    * .pdf, .docx, .doc, .xlsx, .xls, .csv
    */
-  public async extractTextFromFile(filePath: string): Promise<{ rawText: string; pageCount: number }> {
+  public async extractTextFromFile(filePath: string): Promise<{ rawText: string; pageCount: number; tables?: string[][][] }> {
     const absPath = path.resolve(filePath);
     const ext = path.extname(absPath).toLowerCase();
 
@@ -32,7 +32,18 @@ export class DocumentService {
         } else {
           rawText = JSON.stringify(textResult);
         }
-        return { rawText, pageCount };
+
+        let tables: string[][][] = [];
+        try {
+          const tableResult = await p.getTable();
+          if (tableResult?.pages && Array.isArray(tableResult.pages)) {
+            tables = tableResult.pages.flatMap((pg: any) => pg.tables || []);
+          } else if (tableResult?.mergedTables && Array.isArray(tableResult.mergedTables)) {
+            tables = tableResult.mergedTables;
+          }
+        } catch { /* table extraction optional */ }
+
+        return { rawText, pageCount, tables };
       } finally {
         await p.destroy();
       }
@@ -128,7 +139,7 @@ export class DocumentService {
         extractedData = this.parseCalibration(rawText);
         confidence = 0.88;
       } else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') {
-        extractedData = this.parseOfferList(rawText);
+        extractedData = this.parseOfferList(rawText, [], [], extractResult.tables || []);
         confidence = 0.95;
       } else {
         extractedData = {
@@ -196,12 +207,12 @@ export class DocumentService {
   }
 
   public async extractDataFromFile(filePath: string, documentType: string): Promise<any> {
-    const { rawText } = await this.extractTextFromFile(filePath);
+    const { rawText, tables } = await this.extractTextFromFile(filePath);
     let parsed: any = {};
     if (documentType === 'RFI') parsed = this.parseRFI(rawText);
     else if (documentType === 'ITP') parsed = this.parseITP(rawText);
     else if (documentType === 'CALIBRATION_CERTIFICATE') parsed = this.parseCalibration(rawText);
-    else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') parsed = this.parseOfferList(rawText);
+    else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') parsed = this.parseOfferList(rawText, [], [], tables || []);
     else parsed = { rawText };
 
     const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
@@ -802,19 +813,32 @@ export class DocumentService {
    * Helper to parse CSV or tab-delimited text line with quotes
    */
   public parseCsvLine(line: string): string[] {
+    if (line.includes('\t')) {
+      return line.split('\t').map(cell => {
+        const t = cell.trim();
+        if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+          return t.slice(1, -1).replace(/""/g, '"').trim();
+        }
+        return t;
+      });
+    }
     const result: string[] = [];
     let cur = '';
     let inQuotes = false;
     for (let i = 0; i < line.length; i++) {
       const ch = line[i];
       if (ch === '"') {
-        if (inQuotes && line[i + 1] === '"') {
+        if (!inQuotes && cur.trim().length === 0) {
+          inQuotes = true;
+        } else if (inQuotes && line[i + 1] === '"') {
           cur += '"';
           i++;
+        } else if (inQuotes && (i + 1 >= line.length || line[i + 1] === ',' || line[i + 1] === ';')) {
+          inQuotes = false;
         } else {
-          inQuotes = !inQuotes;
+          cur += '"';
         }
-      } else if ((ch === ',' || ch === '\t' || ch === ';') && !inQuotes) {
+      } else if ((ch === ',' || ch === ';') && !inQuotes) {
         result.push(cur.trim());
         cur = '';
       } else {
@@ -1022,7 +1046,12 @@ export class DocumentService {
   /**
    * Parse customer offer list / letter to identify offered items and inspection activities
    */
-  public parseOfferList(text: string, existingItems: any[] = [], existingActivities: any[] = []): any {
+  public parseOfferList(
+    text: string,
+    existingItems: any[] = [],
+    existingActivities: any[] = [],
+    tables: string[][][] = []
+  ): any {
     const result: any = {
       documentType: 'OFFER_LIST',
       matchedItemIds: [] as string[],
@@ -1046,18 +1075,23 @@ export class DocumentService {
     const norm = (s: any) => String(s || '').toLowerCase().replace(/[\s\-_()]/g, '');
 
     // 1. Offer letter reference and metadata
-    const refMatch = cleanText.match(/(?:Offer\s*(?:Ref|Letter|No|Number)?|Ref\s*No[.:]*)\s*([A-Za-z0-9\-_/]+)/i);
+    const refMatch =
+      cleanText.match(/Supplier\s*Document\s*No\.?\s*[:.]?\s*([A-Za-z0-9\-_/]+)/i) ||
+      cleanText.match(/(?:Offer\s*(?:Ref(?:erence)?|Letter\s*(?:No|Ref)|No\.?|Number)|Ref\.?\s*No\.?)\s*[:.]?\s*(?!LIST\b|LETTER\b|ANNEXURE\b)([A-Za-z0-9\-_/]+)/i);
     if (refMatch) result.offerReference = refMatch[1].trim();
 
-    const dateMatch = cleanText.match(/(?:Offer\s*Date|P\.?O\.?\s*Date|Date[.:]*\s*)\s*(\d{1,2}(?:st|nd|rd|th)?[\s\-\/]+[A-Za-z0-9]+[\s\-\/]+\d{2,4})/i);
+    const dateMatch = cleanText.match(/(?:Offer\s*Date|P\.?O\.?\s*Date|Date)\s*[:.]\s*(\d{1,2}(?:st|nd|rd|th)?[\s\-\/\.]+[A-Za-z0-9]+[\s\-\/\.]+\d{2,4})/i);
     if (dateMatch) result.offerDate = dateMatch[1].trim();
 
-    const custMatch = cleanText.match(/Customer\s*Name[.:,\s]*\s*([^\r\n,]+)/i);
+    const custMatch = cleanText.match(/Customer(?:\s*Name)?\s*(?!PO\b|Purchase)[.:]\s*([^\r\n,]+)/i);
     if (custMatch) result.customerName = custMatch[1].trim();
 
-    const poMatch = cleanText.match(/Customer\s*Purchase\s*Order[.:,\s]*\s*([^\r\n,]+)/i) ||
-                    cleanText.match(/Customer\s*PO[.:,\s]*\s*([^\r\n,]+)/i);
+    const poMatch =
+      cleanText.match(/Customer\s*(?:Purchase\s*Order|PO)\s*(?:No\.?)?\s*[:.]?\s*([A-Za-z0-9\-\/]+)/i);
     if (poMatch) result.poNumber = poMatch[1].trim();
+
+    const projMatch = cleanText.match(/^Project\s*[:.]\s*([^\r\n]+)/im);
+    if (projMatch) result.projectName = projMatch[1].trim();
 
     const companyMatch = cleanText.match(/(STEELSTRONG\s*VALVES[^\r\n,]*)/i) ||
                          cleanText.match(/^(?:Company|Vendor)?\s*([A-Za-z0-9\s().]+?PVT\.?\s*LTD\.?)/im);
@@ -1066,79 +1100,270 @@ export class DocumentService {
     const soMatch = cleanText.match(/Sales\s*Order\s*Number[.:,\s]*\s*([A-Za-z0-9\-]+)/i);
     if (soMatch) result.salesOrderNumber = soMatch[1].trim();
 
-    // 2. Parse Tabular / CSV rows from Offer List
-    const lines = cleanText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    const parsedOfferItems: any[] = [];
-    let headerIndex = -1;
-    let colSl = -1, colSo = -1, colItem = -1, colDrawing = -1, colDesc = -1, colQty = -1, colMat = -1;
+    // 2. Parse multi-page / multi-table rows from structured PDF tables and/or raw text lines
+    const extractOfferRows = (rowStream: string[][]) => {
+      const standardItems: any[] = [];
+      const annexureItems: any[] = [];
+      const seenAnnexTags = new Set<string>();
+      let hasReferAnnexureNote = false;
 
-    for (let i = 0; i < lines.length; i++) {
-      const parts = this.parseCsvLine(lines[i]);
-      const lower = parts.map(p => p.toLowerCase());
-      if (lower.some(p => p.includes('sl no') || p.includes('drawing') || p.includes('item description') || p.includes('offer qty') || (p.includes('so no') && p.includes('item')))) {
-        headerIndex = i;
-        colSl = lower.findIndex(p => p.includes('sl no') || p === 'sl' || p.includes('item no') || p === 'pos');
-        colSo = lower.findIndex(p => p.includes('so no') || p.includes('sales order') || p.includes('so #'));
-        colItem = lower.findIndex(p => p === 'item' || p.includes('item type') || p.includes('part name'));
-        colDrawing = lower.findIndex(p => p.includes('drawing') || p.includes('drg') || p.includes('part no') || p.includes('ref'));
-        colDesc = lower.findIndex(p => p.includes('item description') || p.includes('description') || p.includes('desc'));
-        colQty = lower.findIndex(p => p.includes('offer qty') || p.includes('offered qty') || p.includes('qty') || p.includes('quantity'));
-        colMat = lower.findIndex(p => p.includes('material') || p.includes('moc') || p.includes('grade'));
-        break;
-      }
-    }
+      let tableMode: 'NONE' | 'STANDARD' | 'ANNEXURE' = 'NONE';
+      let currentGroup = '';
+      let colSl = -1, colSo = -1, colItem = -1, colDrawing = -1, colDesc = -1, colQty = -1, colMat = -1;
 
-    if (headerIndex !== -1) {
       const colVal = (parts: string[], idx: number, fallback = '') =>
         idx >= 0 && idx < parts.length && parts[idx] !== undefined && parts[idx] !== null
-          ? String(parts[idx])
+          ? String(parts[idx]).replace(/\s+/g, ' ').trim()
           : fallback;
 
-      for (let i = headerIndex + 1; i < lines.length; i++) {
-        const parts = this.parseCsvLine(lines[i]);
-        if (parts.length < 3) continue;
-        if (parts.some(p => {
-          const lp = String(p || '').toLowerCase();
-          return lp.includes('total') || lp.includes('comments') || lp.includes('inspection notes');
-        })) break;
-
-        const slStr = colVal(parts, colSl, `${parsedOfferItems.length + 1}`).trim() || `${parsedOfferItems.length + 1}`;
-        if (!/^\d+$/.test(slStr)) continue;
-
-        const soNo = colVal(parts, colSo);
-        const itemType = colVal(parts, colItem);
-        const drawingRef = colVal(parts, colDrawing);
-        const desc = colVal(parts, colDesc);
-        const qtyStr = colVal(parts, colQty, '1');
-        const qty = parseInt(qtyStr.replace(/[^0-9]/g, ''), 10) || 1;
-        const mat = colVal(parts, colMat);
-
-        const fullItemName = desc ? (itemType && !desc.toLowerCase().includes(itemType.toLowerCase()) ? `${itemType} - ${desc}` : desc) : (itemType || 'Valve Component');
-        const sizeMatch = desc.match(/(?:^|\s|["'])(\d+(?:\/\d+)?["']|\d+(?:\.\d+)?["'])/);
-        const sizeInch = sizeMatch ? sizeMatch[1] : "2''";
-        const ratingMatch = desc.match(/\b(\d{3,4}#|ASME\s*#?\d+|CL(?:ASS)?\s*\d+)\b/i);
+      const makeItemFromSpecs = (
+        slStr: string,
+        soNo: string,
+        tagRaw: string,
+        serialRaw: string,
+        fullItemName: string,
+        mat: string,
+        qty: number,
+        groupName = ''
+      ) => {
+        const sizeMatch = fullItemName.match(/\b(\d+(?:\/\d+)?["']|\d+(?:\.\d+)?["']|\d+\s*NB)\b/i);
+        const sizeInch = sizeMatch ? sizeMatch[1].replace(/\s+/g, '') : '';
+        const ratingMatch = fullItemName.match(/\b(#\d+\s*CL|\d{3,4}#|\bCL\s*\d+|ASME\s*#?\d+)\b/i);
         const ratingText = ratingMatch?.[1] || '';
-        const rating = ratingText ? (ratingText.endsWith('#') ? `ASME #${ratingText.replace('#', '')} RF` : ratingText) : 'ASME #600 RF';
-        const seriesMatch = desc.match(/\b(FBV(?:\/[A-Za-z0-9\-]+)?|TBV(?:\/[A-Za-z0-9\-]+)?|DBB(?:\/[A-Za-z0-9\-]+)?)\b/i);
-        const valveSeries = seriesMatch ? seriesMatch[1] : 'FBV';
+        const rating = ratingText
+          ? (ratingText.endsWith('#') ? `ASME #${ratingText.replace('#', '')} RF` : ratingText)
+          : '';
+        const seriesMatch = fullItemName.match(/\b(FBV(?:\/[A-Za-z0-9\-]+)?|TBV(?:\/[A-Za-z0-9\-]+)?|DBB(?:\/[A-Za-z0-9\-]+)?)\b/i);
+        const valveSeries = seriesMatch ? seriesMatch[1] : groupName;
 
-        parsedOfferItems.push({
+        return {
           poItemNo: `'${slStr}`,
-          jobNo: soNo,
-          tagNumber: drawingRef || `PART-${slStr}`,
-          serialNumber: drawingRef,
+          jobNo: soNo || groupName,
+          areaLocation: groupName,
+          tagNumber: tagRaw || `PART-${slStr}`,
+          serialNumber: serialRaw,
           itemName: fullItemName,
           sizeInch,
           rating,
           valveSeries,
-          bodyMaterial: mat || 'B564 N08825',
+          bodyMaterial: mat,
           orderedQty: qty,
           presentedQty: qty,
           acceptedThisVisit: qty,
           acceptedToDate: qty,
-        });
+        };
+      };
+
+      for (const rawRow of rowStream) {
+        const parts = rawRow.map(c => String(c || '').replace(/\s+/g, ' ').trim());
+        const nonEmpty = parts.filter(Boolean);
+        if (nonEmpty.length === 0) continue;
+
+        const rowJoined = nonEmpty.join(' ');
+        const rowLower = rowJoined.toLowerCase();
+
+        // Skip PDF page markers and header/footer chrome
+        if (/^--\s*\d+\s*of\s*\d+\s*--$/i.test(rowJoined) || /^page\s+\d+\s+of\s+\d+$/i.test(rowJoined)) {
+          continue;
+        }
+        if (/^annexure\s+project\b/i.test(rowJoined) || /^inspection\s+offer\s+list$/i.test(rowJoined)) {
+          continue;
+        }
+
+        const lower = parts.map(p => p.toLowerCase());
+
+        // Check for Annexure / SAP BOM table header (e.g., "Steam Spool - 1 | SAP Code | Material Grade | Qty")
+        const isAnnexHeader =
+          lower.some(p => p.includes('sap code') || p.includes('material code') || p.includes('part code') || p.includes('stock code')) ||
+          (lower.some(p => p.includes('material grade')) && lower.some(p => p === 'qty' || p.includes('quantity')));
+
+        if (isAnnexHeader) {
+          tableMode = 'ANNEXURE';
+          colDrawing = lower.findIndex(p => p.includes('sap code') || p.includes('material code') || p.includes('part code') || p.includes('stock code') || p === 'code');
+          colMat = lower.findIndex(p => p.includes('material grade') || p === 'material' || p.includes('moc') || p.includes('grade'));
+          colQty = lower.findIndex(p => p.includes('offer qty') || p.includes('offered qty') || p === 'qty' || p.includes('quantity'));
+          colDesc = lower.findIndex(p => p.includes('description') || p.includes('desc') || p.includes('spool') || p.includes('component') || p.includes('item'));
+          if (colDesc === -1) colDesc = 0;
+          const firstCell = parts[0] || '';
+          if (firstCell && !/^(description|item|sl|sr|no\.?)/i.test(firstCell)) {
+            currentGroup = firstCell;
+          }
+          continue;
+        }
+
+        // Check for Standard Offer List table header (do NOT break; allow later Annexure pages!)
+        const isStandardHeader =
+          lower.some(p => p.includes('sl no') || p.includes('sr no') || p.includes('item description') || p.includes('offer qty') || (p.includes('so no') && p.includes('item'))) ||
+          (lower.some(p => p.includes('description')) && lower.some(p => p === 'qty' || p.includes('quantity')));
+
+        if (isStandardHeader) {
+          tableMode = 'STANDARD';
+          colSl = lower.findIndex(p => p.includes('sl no') || p.includes('sr no') || p === 'sl' || p.includes('item no') || p === 'pos');
+          colSo = lower.findIndex(p => p.includes('so no') || p.includes('sales order') || p.includes('so #'));
+          colItem = lower.findIndex(p => p === 'item' || p.includes('item type') || p.includes('part name'));
+          colDesc = lower.findIndex(p => p.includes('item description') || p.includes('description') || p.includes('desc'));
+          colDrawing = lower.findIndex(p => !p.includes('description') && (p.includes('drawing') || p.includes('drg') || p.includes('part no') || p === 'ref. no.' || p === 'ref no' || p.includes('sap')));
+          colQty = lower.findIndex(p => p.includes('offer qty') || p.includes('offered qty') || p === 'qty' || p.includes('quantity'));
+          colMat = lower.findIndex(p => p.includes('material') || p.includes('moc') || p.includes('grade'));
+          continue;
+        }
+
+        if (tableMode === 'ANNEXURE') {
+          if (lower.some(p => p === 'total' || p.startsWith('total ') || p.includes('comments') || p.includes('inspection notes'))) {
+            continue;
+          }
+
+          // Group / spool subheader row (single cell without SAP code + trailing qty)
+          if (nonEmpty.length === 1 && !/\s+[A-Z]{1,4}\d{4,10}\s+.*\d+\s*$/.test(nonEmpty[0])) {
+            if (/spool|section|group|skid|module|assembly/i.test(nonEmpty[0]) || nonEmpty[0].length <= 40) {
+              currentGroup = nonEmpty[0];
+            }
+            continue;
+          }
+
+          let desc = '';
+          let sapCode = '';
+          let mat = '';
+          let qtyStr = '';
+
+          if (parts.length === 1) {
+            // Single-space-joined PDF text line: "<Desc> <SAPCode> [Material Grade] <Qty>"
+            const mFull = parts[0].match(/^(.+?)\s+([A-Z]{1,4}\d{4,10}(?:-[A-Za-z0-9]+)?)\s+(.*?)\s+(\d+)\s*$/);
+            const mNoMat = !mFull ? parts[0].match(/^(.+?)\s+([A-Z]{1,4}\d{4,10}(?:-[A-Za-z0-9]+)?)\s+(\d+)\s*$/) : null;
+            if (mFull) {
+              desc = mFull[1].trim();
+              sapCode = mFull[2].trim();
+              mat = mFull[3].trim();
+              qtyStr = mFull[4].trim();
+            } else if (mNoMat) {
+              desc = mNoMat[1].trim();
+              sapCode = mNoMat[2].trim();
+              qtyStr = mNoMat[3].trim();
+            }
+          } else {
+            desc = colVal(parts, colDesc);
+            sapCode = colVal(parts, colDrawing);
+            mat = colVal(parts, colMat);
+            qtyStr = colVal(parts, colQty, '');
+
+            // Handle plain-text PDF row where empty Material Grade collapsed: [Desc, SAPCode, Qty]
+            if (
+              nonEmpty.length === 3 &&
+              colQty >= 3 &&
+              parts.length === 3 &&
+              /^\d+$/.test(parts[2]) &&
+              !/^\d+$/.test(parts[1])
+            ) {
+              desc = parts[0];
+              sapCode = parts[1];
+              mat = '';
+              qtyStr = parts[2];
+            }
+
+            // Fallback positional mapping on continuation pages (e.g., Page 3 without repeated header)
+            if (!sapCode && parts.length >= 3) {
+              const sapIdx = parts.findIndex((p, idx) => idx > 0 && /^[A-Z]{1,4}\d{4,10}$/i.test(p));
+              if (sapIdx !== -1) {
+                desc = parts.slice(0, sapIdx).join(' ').trim();
+                sapCode = parts[sapIdx];
+                const last = parts[parts.length - 1];
+                if (parts.length - 1 > sapIdx && /^\d+$/.test(last)) {
+                  qtyStr = last;
+                  mat = parts.slice(sapIdx + 1, parts.length - 1).join(' ').trim();
+                } else {
+                  mat = parts.slice(sapIdx + 1).join(' ').trim();
+                }
+              }
+            }
+          }
+
+          if (!desc || (!sapCode && !/^\d+$/.test(qtyStr))) continue;
+
+          const slStr = `${annexureItems.length + 1}`;
+          const qty = parseInt(qtyStr.replace(/[^0-9]/g, ''), 10) || 1;
+          const baseTag = sapCode || `PART-${slStr}`;
+          let uniqueTag = baseTag;
+          if (seenAnnexTags.has(uniqueTag.toLowerCase())) {
+            uniqueTag = currentGroup ? `${baseTag} (${currentGroup})` : `${baseTag}-${slStr}`;
+          }
+          seenAnnexTags.add(uniqueTag.toLowerCase());
+
+          annexureItems.push(
+            makeItemFromSpecs(slStr, currentGroup, uniqueTag, sapCode, desc, mat, qty, currentGroup)
+          );
+          continue;
+        }
+
+        if (tableMode === 'STANDARD') {
+          if (parts.length < 3) continue;
+          if (lower.some(p => p === 'total' || p.includes('comments') || p.includes('inspection notes'))) {
+            continue;
+          }
+
+          if (rowLower.includes('refer annex')) {
+            hasReferAnnexureNote = true;
+          }
+
+          const slStr = colVal(parts, colSl, `${standardItems.length + 1}`) || `${standardItems.length + 1}`;
+          if (!/^\d+$/.test(slStr)) continue;
+
+          const soNo = colVal(parts, colSo);
+          const itemType = colVal(parts, colItem);
+          const drawingRef = colVal(parts, colDrawing);
+          const desc = colVal(parts, colDesc);
+          const qtyStr = colVal(parts, colQty, '1') || '1';
+          const qty = parseInt(qtyStr.replace(/[^0-9]/g, ''), 10) || 1;
+          const mat = colVal(parts, colMat);
+
+          const cleanDrawingRef = /^(na|n\/a|-)$/i.test(drawingRef) ? '' : drawingRef;
+          const fullItemName = desc ? (itemType && !desc.toLowerCase().includes(itemType.toLowerCase()) ? `${itemType} - ${desc}` : desc) : (itemType || 'Component');
+
+          standardItems.push(
+            makeItemFromSpecs(
+              slStr,
+              soNo,
+              cleanDrawingRef || fullItemName || `PART-${slStr}`,
+              cleanDrawingRef,
+              fullItemName,
+              /refer\s+annex/i.test(mat) ? '' : mat,
+              qty
+            )
+          );
+        }
       }
-    }
+
+      return { standardItems, annexureItems, hasReferAnnexureNote };
+    };
+
+    const textRows = cleanText
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(Boolean)
+      .map(line => {
+        const csvParts = this.parseCsvLine(line);
+        if (csvParts.length === 1 && /\s{2,}/.test(line)) {
+          return line.split(/\s{2,}/).map(s => s.trim());
+        }
+        return csvParts;
+      });
+
+    const tableRows: string[][] = Array.isArray(tables) && tables.length > 0
+      ? tables.flatMap(tbl => (Array.isArray(tbl) ? tbl : []))
+      : [];
+
+    const fromTables = tableRows.length > 0 ? extractOfferRows(tableRows) : { standardItems: [], annexureItems: [], hasReferAnnexureNote: false };
+    const fromText = extractOfferRows(textRows);
+
+    const bestAnnexure = fromTables.annexureItems.length >= fromText.annexureItems.length
+      ? fromTables.annexureItems
+      : fromText.annexureItems;
+    const bestStandard = fromTables.standardItems.length >= fromText.standardItems.length
+      ? fromTables.standardItems
+      : fromText.standardItems;
+
+    const parsedOfferItems: any[] = bestAnnexure.length > 0
+      ? bestAnnexure
+      : bestStandard;
 
     // 3. Determine if RFI has NO material details
     const isGenericPlaceholder = (item: any) => {
@@ -1153,9 +1378,11 @@ export class DocumentService {
         tag.includes('for all') ||
         tag.includes('ball & seat') ||
         tag.includes('annexure') ||
+        tag.includes('annexture') ||
         tag.includes('offer list') ||
         name.includes('for all') ||
         name.includes('annexure') ||
+        name.includes('annexture') ||
         name.includes('offer list')
       );
     };

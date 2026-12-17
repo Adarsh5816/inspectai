@@ -2611,7 +2611,7 @@ function OfferListModal({ inspection, offerDocs, isOpen, onClose, onReload }: { 
                     <div>
                       <p className="font-bold text-sm text-purple-900">Material Fallback Active: Offer List Specifications Loaded</p>
                       <p className="text-purple-800 mt-1">
-                        The RFI did not provide detailed material breakdown. Found <strong>{parseResult.newItems?.length || 0} material items</strong> with drawing references, sizes (3/4" to 4"), ratings (300#/600#), MOC (B564 N08825), and quantities (Total: <strong>{newItemsTotalQty}</strong>) from the Customer Offer List.
+                        The RFI did not provide detailed material breakdown. Found <strong>{parseResult.newItems?.length || 0} material items</strong> with extracted references, specifications, materials, and quantities (Total: <strong>{newItemsTotalQty}</strong>) from the Customer Offer List.
                       </p>
                     </div>
                   </div>
@@ -2779,7 +2779,12 @@ function OfferListModal({ inspection, offerDocs, isOpen, onClose, onReload }: { 
                                         </td>
                                         <td className="py-2 px-3 font-mono text-slate-600">{item.poItemNo}</td>
                                         <td className="py-2 px-3 font-bold text-slate-800">{item.tagNumber}</td>
-                                        <td className="py-2 px-3 text-slate-700">{item.itemName}</td>
+                                        <td className="py-2 px-3 text-slate-700">
+                                          <div>{item.itemName}</div>
+                                          {item.areaLocation && (
+                                            <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">{item.areaLocation}</span>
+                                          )}
+                                        </td>
                                         <td className="py-2 px-3 text-slate-600 font-mono">{item.sizeInch} {item.rating}</td>
                                         <td className="py-2 px-3 text-slate-600">{item.bodyMaterial}</td>
                                         <td className="py-2 px-3 text-right font-bold text-purple-800">{item.presentedQty}</td>

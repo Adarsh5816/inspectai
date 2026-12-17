@@ -515,7 +515,7 @@ router.post('/:id/import-rfi', async (req, res) => {
         const offerDoc = await prisma.document.findUnique({ where: { id: linkedOfferDocId } });
         if (offerDoc) {
           const offerExt = await docSvc.extractTextFromFile(path.resolve(offerDoc.storageKey));
-          const parsedOffer = docSvc.parseOfferList(offerExt.rawText, [], []);
+          const parsedOffer = docSvc.parseOfferList(offerExt.rawText, [], [], offerExt.tables || []);
           if (parsedOffer.newItems && parsedOffer.newItems.length > 0) {
             itemsToProcess = parsedOffer.newItems;
             console.log(`[import-rfi] Auto-fallback to Offer List: picked up ${parsedOffer.newItems.length} items from ${offerDoc.originalFilename}.`);
@@ -1228,7 +1228,7 @@ router.post('/:id/recall-rfi', async (req, res) => {
         const offerDoc = await prisma.document.findUnique({ where: { id: linkedOfferDocId } });
         if (offerDoc) {
           const offerExt = await docSvc.extractTextFromFile(path.resolve(offerDoc.storageKey));
-          const parsedOffer = docSvc.parseOfferList(offerExt.rawText, [], []);
+          const parsedOffer = docSvc.parseOfferList(offerExt.rawText, [], [], offerExt.tables || []);
           if (parsedOffer.newItems && parsedOffer.newItems.length > 0) {
             rfiItems = parsedOffer.newItems;
             console.log(`[recall-rfi] Auto-fallback to Offer List: picked up ${parsedOffer.newItems.length} items from ${offerDoc.originalFilename}.`);
@@ -1553,6 +1553,7 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
     if (!inspection) return res.status(404).json({ error: 'Inspection not found' });
 
     let rawText = '';
+    let tables: string[][][] = [];
     let documentId = req.body.documentId;
 
     const docService = new DocumentService();
@@ -1573,12 +1574,14 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
       documentId = doc.id;
       const extracted = await docService.extractTextFromFile(req.file.path);
       rawText = String(extracted?.rawText || '');
+      tables = extracted?.tables || [];
     } else if (documentId) {
       // User picked an existing document
       const doc = await prisma.document.findUnique({ where: { id: documentId } });
       if (!doc) return res.status(404).json({ error: 'Document not found' });
       const extracted = await docService.extractTextFromFile(path.resolve(doc.storageKey));
       rawText = String(extracted?.rawText || '');
+      tables = extracted?.tables || [];
     } else if (req.body.offerText) {
       // User pasted text directly
       rawText = String(req.body.offerText);
@@ -1586,7 +1589,7 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
       return res.status(400).json({ error: 'Please upload a file, select a document, or paste the offer text.' });
     }
 
-    const parseResult = docService.parseOfferList(rawText, inspection.items || [], inspection.activities || []);
+    const parseResult = docService.parseOfferList(rawText, inspection.items || [], inspection.activities || [], tables);
 
     res.json({
       success: true,
