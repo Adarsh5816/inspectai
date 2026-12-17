@@ -153,6 +153,18 @@ export const getTemplateStatus = (inspectionId: string, templateName?: string) =
 export const useDocumentAsTemplate = (inspectionId: string, documentId: string) =>
   api.post(`/reports/use-document-as-template/${inspectionId}/${documentId}`);
 
+// Test Evidence (Hydraulic, NDE, MTC)
+export const extractEvidence = (inspectionId: string, formDataOrPayload: FormData | { documentId: string }) => {
+  const isForm = formDataOrPayload instanceof FormData;
+  return api.post(
+    `/inspections/${inspectionId}/extract-evidence`,
+    formDataOrPayload,
+    isForm ? { headers: { 'Content-Type': 'multipart/form-data' } } : undefined
+  );
+};
+export const applyEvidence = (inspectionId: string, data: any) =>
+  api.post(`/inspections/${inspectionId}/apply-evidence`, data);
+
 // Admin & Releases
 export const getReleases = () => api.get('/admin/releases');
 export const addReleaseNote = (data: any) => api.post('/admin/releases', data);

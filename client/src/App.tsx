@@ -203,17 +203,35 @@ function Layout({ user, onLogout, children }: { user: any; onLogout: () => void;
 function DashboardPage() {
   const [stats, setStats] = useState({ projects: 0, inspections: 0, documents: 0 });
   const [inspections, setInspections] = useState<any[]>([]);
+  const [loadError, setLoadError] = useState('');
+
+  const loadDashboard = () => {
+    setLoadError('');
+    Promise.allSettled([API.getProjects(), API.getInspections()]).then(([pRes, iRes]) => {
+      const pCount = pRes.status === 'fulfilled' ? (pRes.value.data?.length || 0) : 0;
+      const iList = iRes.status === 'fulfilled' ? (iRes.value.data || []) : [];
+      setStats({ projects: pCount, inspections: iList.length, documents: 0 });
+      setInspections(iList.slice(0, 5));
+      if (pRes.status === 'rejected' || iRes.status === 'rejected') {
+        const errObj: any = pRes.status === 'rejected' ? pRes.reason : (iRes as any).reason;
+        setLoadError(errObj?.response?.data?.error || errObj?.message || 'Unable to load dashboard data from server.');
+      }
+    });
+  };
 
   useEffect(() => {
-    Promise.all([API.getProjects(), API.getInspections()]).then(([p, i]) => {
-      setStats({ projects: p.data.length, inspections: i.data.length, documents: 0 });
-      setInspections(i.data.slice(0, 5));
-    }).catch(() => {});
+    loadDashboard();
   }, []);
 
   return (
     <div>
       <h1 className="text-2xl font-bold text-slate-800 mb-6">Dashboard</h1>
+      {loadError && (
+        <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 flex items-center justify-between gap-2">
+          <span>Server connection error: {loadError}</span>
+          <button onClick={loadDashboard} className="px-3 py-1 bg-red-600 text-white rounded text-xs font-medium">Retry</button>
+        </div>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
         <StatCard title="Projects" value={stats.projects} icon="📁" color="blue" />
         <StatCard title="Inspections" value={stats.inspections} icon="🔍" color="green" />
@@ -280,7 +298,13 @@ function ProjectsPage({ currentUser }: { currentUser?: any }) {
     return draft?.data || { projectNumber: '', projectName: '', customerName: '', supplierName: '', supplierAddress: '', poNumber: '' };
   });
 
-  const load = () => API.getProjects().then(r => setProjects(r.data)).catch(() => {});
+  const [loadError, setLoadError] = useState('');
+  const load = () => {
+    setLoadError('');
+    API.getProjects()
+      .then(r => setProjects(r.data))
+      .catch((err: any) => setLoadError(err?.response?.data?.error || err?.message || 'Failed to load projects'));
+  };
   useEffect(() => { load(); }, []);
 
   // Auto-save draft and open window on change
@@ -339,6 +363,12 @@ function ProjectsPage({ currentUser }: { currentUser?: any }) {
         </div>
         <button onClick={() => setShowForm(!showForm)} className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 font-medium">+ New Project</button>
       </div>
+      {loadError && (
+        <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 flex items-center justify-between gap-2">
+          <span>Server error loading projects: {loadError}</span>
+          <button onClick={load} className="px-3 py-1 bg-red-600 text-white rounded text-xs font-medium">Retry</button>
+        </div>
+      )}
 
       {showForm && (
         <form onSubmit={handleCreate} className="bg-white rounded-xl border border-slate-200 p-6 mb-6 space-y-4">
@@ -2604,6 +2634,11 @@ function OfferListModal({ inspection, offerDocs, isOpen, onClose, onReload }: { 
 
             return (
               <div className="space-y-4 pt-4 border-t border-slate-200">
+                {parseResult.isScannedWithoutAi && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                    <strong>Scanned Document Detected:</strong> {parseResult.summary}
+                  </div>
+                )}
                 {/* Fallback Banner if RFI had no details */}
                 {isFallbackPrimary && (
                   <div className="p-3.5 bg-gradient-to-r from-purple-50 via-indigo-50 to-blue-50 border border-purple-200 rounded-xl text-xs text-purple-950 flex items-start gap-3 shadow-xs">
@@ -4603,6 +4638,11 @@ function ResultsTab({ inspection, onReload }: any) {
     const d = loadDraft<any>(`result_form_${inspection.id}`);
     return win?.windowId === 'add_result' || !!(d?.data?.itemId || d?.data?.activityId);
   });
+  const [showEvidenceImporter, setShowEvidenceImporter] = useState(false);
+  const [evidenceFile, setEvidenceFile] = useState<File | null>(null);
+  const [extractingEvidence, setExtractingEvidence] = useState(false);
+  const [savingEvidence, setSavingEvidence] = useState(false);
+  const [evidencePreview, setEvidencePreview] = useState<any | null>(null);
   const [form, setForm] = useState(() => {
     const d = loadDraft<any>(`result_form_${inspection.id}`);
     return d?.data || {
@@ -4641,12 +4681,154 @@ function ResultsTab({ inspection, onReload }: any) {
     }
   };
 
+  const handleExtractEvidence = async () => {
+    if (!evidenceFile) {
+      alert('Please select a Test Report PDF or image (Hydraulic, LPI, RT, or Calibration).');
+      return;
+    }
+    setExtractingEvidence(true);
+    setEvidencePreview(null);
+    try {
+      const fd = new FormData();
+      fd.append('file', evidenceFile);
+      const res = await API.extractEvidence(inspection.id, fd);
+      setEvidencePreview(res.data?.evidence || null);
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to analyze test report');
+    } finally {
+      setExtractingEvidence(false);
+    }
+  };
+
+  const handleApplyEvidence = async () => {
+    if (!evidencePreview) return;
+    setSavingEvidence(true);
+    try {
+      const res = await API.applyEvidence(inspection.id, evidencePreview);
+      alert(res.data?.message || 'Test evidence imported cleanly.');
+      setEvidencePreview(null);
+      setEvidenceFile(null);
+      setShowEvidenceImporter(false);
+      onReload();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to apply test evidence');
+    } finally {
+      setSavingEvidence(false);
+    }
+  };
+
+  const updateEvidenceRow = (idx: number, key: string, value: any) => {
+    setEvidencePreview((prev: any) => {
+      if (!prev) return prev;
+      const rows = [...(prev.testReports || [])];
+      rows[idx] = { ...rows[idx], [key]: value };
+      return { ...prev, testReports: rows };
+    });
+  };
+
   return (
     <div>
-      <div className="flex justify-between items-center mb-4">
+      <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
         <h3 className="font-semibold text-slate-800">Inspection Results</h3>
-        <button onClick={() => setShowForm(!showForm)} className="bg-green-600 text-white px-3 py-1.5 rounded-lg text-sm">+ Enter Result</button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowEvidenceImporter(!showEvidenceImporter)}
+            className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-sm font-medium transition"
+          >
+            📄 Import Test Report PDF
+          </button>
+          <button onClick={() => setShowForm(!showForm)} className="bg-green-600 text-white px-3 py-1.5 rounded-lg text-sm">+ Enter Result</button>
+        </div>
       </div>
+
+      {showEvidenceImporter && (
+        <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 mb-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="font-bold text-indigo-950 text-sm">Extract Test Evidence from Scanned / Text Test Reports</h4>
+              <p className="text-xs text-indigo-700">Automatically pulls Hydraulic/NDE pressures, holding times, report numbers, standards, and pressure gauge calibration due dates.</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.webp"
+                onChange={e => setEvidenceFile(e.target.files?.[0] || null)}
+                className="text-xs bg-white border border-indigo-200 rounded-lg px-2 py-1"
+              />
+              <button
+                type="button"
+                disabled={extractingEvidence || !evidenceFile}
+                onClick={handleExtractEvidence}
+                className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-xs font-semibold"
+              >
+                {extractingEvidence ? 'Analyzing...' : 'Analyze Report'}
+              </button>
+            </div>
+          </div>
+
+          {evidencePreview && (
+            <div className="bg-white border border-indigo-200 rounded-lg p-3 space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
+                <Input label="ITP Clause" value={evidencePreview.itpClause || ''} onChange={v => setEvidencePreview({ ...evidencePreview, itpClause: v })} placeholder="3.9.5" />
+                <Input label="Drawing No." value={evidencePreview.drawingNumber || ''} onChange={v => setEvidencePreview({ ...evidencePreview, drawingNumber: v })} />
+                <Input label="Turbine / Eq. Tag" value={evidencePreview.turbineTag || ''} onChange={v => setEvidencePreview({ ...evidencePreview, turbineTag: v })} />
+                <Input label="Testing Standard" value={evidencePreview.testingStandard || ''} onChange={v => setEvidencePreview({ ...evidencePreview, testingStandard: v })} />
+              </div>
+
+              {(evidencePreview.testReports || []).length > 0 && (
+                <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="p-2 text-left">Report #</th>
+                        <th className="p-2 text-left">Item / Spool Description</th>
+                        <th className="p-2 text-left">Pressure</th>
+                        <th className="p-2 text-left">Unit</th>
+                        <th className="p-2 text-left">Hold (min)</th>
+                        <th className="p-2 text-left">Gauge S/N</th>
+                        <th className="p-2 text-left">Cal Due</th>
+                        <th className="p-2 text-left">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {(evidencePreview.testReports || []).map((tr: any, idx: number) => (
+                        <tr key={idx}>
+                          <td className="p-1.5"><input className="w-20 border rounded px-1.5 py-1" value={tr.reportNumber || ''} onChange={e => updateEvidenceRow(idx, 'reportNumber', e.target.value)} /></td>
+                          <td className="p-1.5"><input className="w-48 border rounded px-1.5 py-1" value={tr.itemDescription || ''} onChange={e => updateEvidenceRow(idx, 'itemDescription', e.target.value)} /></td>
+                          <td className="p-1.5"><input className="w-16 border rounded px-1.5 py-1" type="number" step="any" value={tr.testPressure ?? ''} onChange={e => updateEvidenceRow(idx, 'testPressure', e.target.value)} /></td>
+                          <td className="p-1.5"><input className="w-20 border rounded px-1.5 py-1" value={tr.pressureUnit || ''} onChange={e => updateEvidenceRow(idx, 'pressureUnit', e.target.value)} /></td>
+                          <td className="p-1.5"><input className="w-16 border rounded px-1.5 py-1" type="number" value={tr.holdingTimeMin ?? ''} onChange={e => updateEvidenceRow(idx, 'holdingTimeMin', e.target.value)} /></td>
+                          <td className="p-1.5"><input className="w-28 border rounded px-1.5 py-1" value={tr.gaugeSerialNumber || ''} onChange={e => updateEvidenceRow(idx, 'gaugeSerialNumber', e.target.value)} /></td>
+                          <td className="p-1.5"><input className="w-24 border rounded px-1.5 py-1" value={tr.gaugeCalDueDate || ''} onChange={e => updateEvidenceRow(idx, 'gaugeCalDueDate', e.target.value)} /></td>
+                          <td className="p-1.5">
+                            <select className="border rounded px-1 py-1" value={tr.status || 'ACCEPTABLE'} onChange={e => updateEvidenceRow(idx, 'status', e.target.value)}>
+                              <option value="ACCEPTABLE">ACCEPTABLE</option>
+                              <option value="NOT_ACCEPTABLE">NOT ACCEPTABLE</option>
+                            </select>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setEvidencePreview(null)} className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg">Discard</button>
+                <button
+                  type="button"
+                  disabled={savingEvidence}
+                  onClick={handleApplyEvidence}
+                  className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-4 py-1.5 rounded-lg text-xs font-semibold"
+                >
+                  {savingEvidence ? 'Saving...' : 'Save Results & Instruments'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
       {showForm && (
         <form onSubmit={handleAdd} className="bg-green-50 p-4 rounded-lg mb-4 space-y-3 border border-green-200">
           <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
@@ -7065,10 +7247,12 @@ function InspectionsPage({ currentUser }: { currentUser?: any }) {
   const [selectedInspectorId, setSelectedInspectorId] = useState<string>('');
   const canFilter = currentUser?.role === 'ADMIN' || currentUser?.role === 'MANAGER';
 
+  const [loadError, setLoadError] = useState('');
   const load = () => {
+    setLoadError('');
     API.getInspections(undefined, selectedInspectorId || undefined)
       .then(r => setInspections(r.data))
-      .catch(() => {});
+      .catch((err: any) => setLoadError(err?.response?.data?.error || err?.message || 'Failed to load inspections'));
   };
 
   useEffect(() => {
@@ -7123,6 +7307,12 @@ function InspectionsPage({ currentUser }: { currentUser?: any }) {
           <Link to="/inspections/new" className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 font-medium whitespace-nowrap">+ New Inspection</Link>
         </div>
       </div>
+      {loadError && (
+        <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 flex items-center justify-between gap-2">
+          <span>Server error loading inspections: {loadError}</span>
+          <button onClick={load} className="px-3 py-1 bg-red-600 text-white rounded text-xs font-medium">Retry</button>
+        </div>
+      )}
       <div className="space-y-3">
         {inspections.map((insp: any) => (
           <div key={insp.id} className="flex items-center justify-between bg-white p-5 rounded-xl border border-slate-200 hover:border-blue-300 transition">

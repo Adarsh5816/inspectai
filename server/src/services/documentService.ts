@@ -159,17 +159,25 @@ export class DocumentService {
           const aiService = new AIService();
           let aiExtracted: any = null;
 
-          if (!isSparseText && rawText.length > 50) {
-            // Fast, high-accuracy text extraction
-            aiExtracted = await aiService.extractFromText(rawText, documentType);
-          } else if (fs.existsSync(absPath)) {
-            // Multimodal document file extraction (for scanned PDFs or images)
-            aiExtracted = await aiService.extractFromDocumentFile(absPath, documentType);
-          }
+          if ((documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') && isSparseText && fs.existsSync(absPath)) {
+            const aiOffer = await aiService.extractOfferListFromDocumentFile(absPath);
+            if (aiOffer && Object.keys(aiOffer).length > 0) {
+              extractedData = this.parseOfferListFromAi(aiOffer, [], []);
+              confidence = 0.96;
+            }
+          } else {
+            if (!isSparseText && rawText.length > 50) {
+              // Fast, high-accuracy text extraction
+              aiExtracted = await aiService.extractFromText(rawText, documentType);
+            } else if (fs.existsSync(absPath)) {
+              // Multimodal document file extraction (for scanned PDFs or images)
+              aiExtracted = await aiService.extractFromDocumentFile(absPath, documentType);
+            }
 
-          if (aiExtracted && Object.keys(aiExtracted).length > 0) {
-            extractedData = this.mergeAndNormalizeAiData(extractedData, aiExtracted, documentType);
-            confidence = 0.98;
+            if (aiExtracted && Object.keys(aiExtracted).length > 0) {
+              extractedData = this.mergeAndNormalizeAiData(extractedData, aiExtracted, documentType);
+              confidence = 0.98;
+            }
           }
         } catch (aiErr: any) {
           console.warn('AI document extraction notice (continuing with deterministic parsing):', aiErr?.message);
@@ -1365,6 +1373,92 @@ export class DocumentService {
       ? bestAnnexure
       : bestStandard;
 
+    return this.matchOfferListData(result, parsedOfferItems, cleanText, existingItems, existingActivities);
+  }
+
+  /**
+   * Normalize AI-extracted Offer List (e.g. from scanned PDFs) through the same matching pipeline.
+   */
+  public parseOfferListFromAi(aiOffer: any, existingItems: any[] = [], existingActivities: any[] = []): any {
+    const result: any = {
+      documentType: 'OFFER_LIST',
+      offerReference: aiOffer?.offerReference || '',
+      customerName: aiOffer?.customerName || '',
+      poNumber: aiOffer?.poNumber || '',
+      projectName: aiOffer?.projectName || '',
+      supplierName: aiOffer?.supplierName || '',
+      matchedItemIds: [] as string[],
+      matchedItems: [] as any[],
+      omittedItemIds: [] as string[],
+      omittedItems: [] as any[],
+      newItems: [] as any[],
+      matchedActivityIds: [] as string[],
+      matchedActivities: [] as any[],
+      omittedActivityIds: [] as string[],
+      omittedActivities: [] as any[],
+      newActivities: [] as any[],
+      offeredTags: [] as string[],
+      offeredClauses: [] as string[],
+      rfiHasNoDetails: false,
+      allOfferItemsAsPrimary: false,
+      summary: '',
+    };
+
+    const seenTags = new Set<string>();
+    const rawItems = Array.isArray(aiOffer?.items) ? aiOffer.items : [];
+    const parsedOfferItems: any[] = [];
+    rawItems.forEach((raw: any, idx: number) => {
+      const slStr = String(raw?.poItemNo || idx + 1).replace(/^['"`]/, '').trim() || `${idx + 1}`;
+      const baseTag = String(raw?.tagNumber || raw?.tagNo || raw?.serialNumber || raw?.itemName || `PART-${slStr}`).trim();
+      if (!baseTag) return;
+      const groupName = String(raw?.areaLocation || '').trim();
+      let uniqueTag = baseTag;
+      if (seenTags.has(uniqueTag.toLowerCase())) {
+        uniqueTag = groupName ? `${baseTag} (${groupName})` : `${baseTag}-${slStr}`;
+      }
+      seenTags.add(uniqueTag.toLowerCase());
+
+      const qty = Math.max(1, parseInt(String(raw?.quantity ?? raw?.presentedQty ?? 1).replace(/[^0-9]/g, ''), 10) || 1);
+      parsedOfferItems.push({
+        poItemNo: `'${slStr}`,
+        jobNo: String(raw?.jobNo || groupName || aiOffer?.projectNumber || '').trim(),
+        areaLocation: groupName,
+        tagNumber: uniqueTag,
+        serialNumber: String(raw?.serialNumber || raw?.tagNumber || baseTag).trim(),
+        itemName: String(raw?.itemName || raw?.description || baseTag).trim(),
+        sizeInch: String(raw?.sizeInch || '').trim(),
+        rating: String(raw?.rating || '').trim(),
+        valveSeries: groupName,
+        bodyMaterial: String(raw?.bodyMaterial || '').trim(),
+        orderedQty: qty,
+        presentedQty: qty,
+        acceptedThisVisit: qty,
+        acceptedToDate: qty,
+      });
+    });
+
+    const clauseText = Array.isArray(aiOffer?.clauses) ? aiOffer.clauses.join(' ') : '';
+    const syntheticText = [
+      aiOffer?.offerReference,
+      aiOffer?.customerName,
+      aiOffer?.poNumber,
+      aiOffer?.projectName,
+      clauseText,
+      parsedOfferItems.map(i => `${i.tagNumber} ${i.itemName} ${i.bodyMaterial}`).join('\n'),
+    ].filter(Boolean).join('\n');
+
+    return this.matchOfferListData(result, parsedOfferItems, syntheticText, existingItems, existingActivities);
+  }
+
+  private matchOfferListData(
+    result: any,
+    parsedOfferItems: any[],
+    cleanText: string,
+    existingItems: any[] = [],
+    existingActivities: any[] = []
+  ): any {
+    const norm = (s: any) => String(s || '').toLowerCase().replace(/[\s\-_()]/g, '');
+
     // 3. Determine if RFI has NO material details
     const isGenericPlaceholder = (item: any) => {
       if (!item) return true;
@@ -1405,7 +1499,6 @@ export class DocumentService {
       for (const item of existingItems) {
         let isOffered = false;
 
-        // Check drawing reference or tag match
         if (item.tagNumber) {
           const itemTagNorm = norm(item.tagNumber);
           if (parsedOfferItems.some(poi => norm(poi.tagNumber) === itemTagNorm)) {
@@ -1415,14 +1508,12 @@ export class DocumentService {
           }
         }
 
-        // Check serial number match
         if (!isOffered && item.serialNumber && item.serialNumber.length >= 4) {
           if (cleanText.toLowerCase().includes(item.serialNumber.toLowerCase())) {
             isOffered = true;
           }
         }
 
-        // Check PO item number match
         if (!isOffered && item.poItemNo) {
           const cleanPo = String(item.poItemNo || '').replace(/['"`]/g, '').trim();
           if (cleanPo && parsedOfferItems.some(poi => String(poi.poItemNo || '').replace(/['"`]/g, '').trim() === cleanPo)) {
@@ -1444,7 +1535,6 @@ export class DocumentService {
       result.matchedItemIds = Array.from(matchedItemIds);
       result.omittedItemIds = result.omittedItems.map((i: any) => i.id);
 
-      // Any offer items not present in RFI
       for (const poi of parsedOfferItems) {
         if (!existingItems.some((ei: any) => norm(ei.tagNumber) === norm(poi.tagNumber))) {
           result.newItems.push(poi);
@@ -1453,7 +1543,6 @@ export class DocumentService {
     }
 
     // 5. Match Activities from Offer comments / inspection notes
-    // e.g. "2.16 Visual & Dimension (SEAT RING & BALL)", "2.17 PMI (SEAT RING & BALL)"
     const matchedActIds = new Set<string>();
 
     for (const act of existingActivities || []) {
@@ -1461,21 +1550,18 @@ export class DocumentService {
       const actNameLower = String(act?.activityName || '').toLowerCase();
       const clauseNorm = String(act?.clauseNumber || '').toLowerCase().replace(',', '.');
 
-      // Check comments matching Visual & Dimension
       if (actNameLower.includes('visual') || actNameLower.includes('dimension') || clauseNorm === '19.5' || clauseNorm === '19.9') {
         if (cleanText.toLowerCase().includes('visual') || cleanText.toLowerCase().includes('dimension')) {
           isOffered = true;
         }
       }
 
-      // Check comments matching PMI
       if (actNameLower.includes('pmi') || actNameLower.includes('positive material') || clauseNorm === '19.6' || clauseNorm === '19.61') {
         if (cleanText.toLowerCase().includes('pmi') || cleanText.toLowerCase().includes('positive material')) {
           isOffered = true;
         }
       }
 
-      // Check generic clause mentions
       if (!isOffered && clauseNorm) {
         if (cleanText.includes(clauseNorm)) {
           isOffered = true;

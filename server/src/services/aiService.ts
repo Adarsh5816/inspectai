@@ -265,19 +265,38 @@ ${cleanSample}`;
     }
   }
 
-  /**
-   * Multimodal document parsing: ingest PDF or image and extract full inspection schema
-   */
-  public async extractFromDocumentFile(filePath: string, documentType: string): Promise<ExtractedInspectionDocument> {
+  private async callGeminiWithFile(filePath: string, prompt: string, systemInstruction: string): Promise<any> {
     if (!fs.existsSync(filePath)) {
       throw new Error(`File not found: ${filePath}`);
     }
 
     const buffer = fs.readFileSync(filePath);
     const ext = path.extname(filePath).toLowerCase();
-    const mimeType = ext === '.pdf' ? 'application/pdf' : (ext === '.png' ? 'image/png' : 'image/jpeg');
+    const mimeType =
+      ext === '.pdf' ? 'application/pdf'
+        : ext === '.png' ? 'image/png'
+        : ext === '.webp' ? 'image/webp'
+        : 'image/jpeg';
     const base64Data = buffer.toString('base64');
 
+    const jsonText = await this.callGemini(
+      [{ role: 'user', parts: [{ inlineData: { mimeType, data: base64Data } }, { text: prompt }] }],
+      systemInstruction,
+      { type: 'OBJECT' }
+    );
+
+    try {
+      const cleanJson = jsonText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+      return JSON.parse(cleanJson);
+    } catch {
+      return JSON.parse(jsonText);
+    }
+  }
+
+  /**
+   * Multimodal document parsing: ingest PDF or image and extract full inspection schema
+   */
+  public async extractFromDocumentFile(filePath: string, documentType: string): Promise<ExtractedInspectionDocument> {
     const prompt = `You are an expert QA/QC Third-Party Inspection Engineer analyzing an industrial engineering document (Type: ${documentType}).
 Extract all structured data with high precision.
 
@@ -339,30 +358,119 @@ Return a valid JSON object matching this schema:
   ]
 }`;
 
-    const parts = [
-      {
-        inlineData: {
-          mimeType,
-          data: base64Data
-        }
-      },
-      {
-        text: prompt
-      }
-    ];
-
-    const jsonText = await this.callGemini(
-      [{ role: 'user', parts }],
-      'You are a specialized industrial QA/QC document parsing agent. Always return pure JSON with zero markdown code block formatting.',
-      { type: 'OBJECT' }
+    return this.callGeminiWithFile(
+      filePath,
+      prompt,
+      'You are a specialized industrial QA/QC document parsing agent. Always return pure JSON with zero markdown code block formatting.'
     );
+  }
 
-    try {
-      const cleanJson = jsonText.replace(/^```json\s*/, '').replace(/```\s*$/, '').trim();
-      return JSON.parse(cleanJson);
-    } catch {
-      return JSON.parse(jsonText);
+  /**
+   * Multimodal Offer List extractor for scanned PDFs / images (including multi-page Annexures).
+   */
+  public async extractOfferListFromDocumentFile(filePath: string): Promise<any> {
+    const prompt = `You are a Principal QA/QC Inspection Engineer extracting a Customer Inspection Offer List (including any multi-page Annexure material schedules).
+Inspect EVERY page carefully (including Page 2+ annexures/BOM tables) and return a valid JSON object:
+{
+  "offerReference": "string (Offer Ref or Supplier Document No)",
+  "customerName": "string",
+  "poNumber": "string (Customer PO Number)",
+  "projectName": "string",
+  "projectNumber": "string (e.g. C-4706)",
+  "supplierName": "string",
+  "inspectionDate": "string",
+  "location": "string",
+  "clauses": ["string (e.g. QAP/ITP clause numbers referenced, such as 3.9.5)"],
+  "items": [
+    {
+      "poItemNo": "string",
+      "tagNumber": "string (SAP Code, Tag No, or Drawing Ref — do NOT omit)",
+      "serialNumber": "string (SAP Code or Serial No)",
+      "itemName": "string (Exact part/component description)",
+      "areaLocation": "string (Spool/group name such as 'Steam Spool - 1', 'OIL SPOOL-2')",
+      "bodyMaterial": "string (Material Grade exactly as printed, e.g. ASTM A182 Gr F22, or empty string if blank)",
+      "sizeInch": "string (if printed in description, else empty string)",
+      "rating": "string (if printed in description, else empty string)",
+      "quantity": 1
     }
+  ]
+}
+CRITICAL RULES:
+- If Page 1 says "Refer Annexure" or "Refer Annexture" and Page 2+ lists detailed materials (by Spool/Group, SAP Code, Material Grade, Qty), extract ALL individual material rows from Page 2+ rather than just the summary rows.
+- Preserve literal inch marks like 1/2" and blank materials as empty string "".`;
+
+    return this.callGeminiWithFile(
+      filePath,
+      prompt,
+      'You are a specialized QA/QC offer list & BOM extraction agent. Return pure JSON only.'
+    );
+  }
+
+  /**
+   * Multimodal Test Evidence extractor for scanned Hydraulic Test Reports, NDE (LPI/RT) reports, and MTCs.
+   */
+  public async extractTestEvidenceFromFile(filePath: string, rawTextFallback = ''): Promise<any> {
+    const prompt = `You are a Principal QA/QC Third-Party Inspection Engineer extracting verified inspection & test evidence from vendor test reports (Hydraulic Test Reports, LPI/RT NDE Reports, Calibration Certificates, or MTCs).
+Inspect EVERY page carefully and extract structured test evidence into pure JSON:
+{
+  "itpClause": "string (Primary ITP/QAP clause referenced, e.g. 3.9.5)",
+  "projectNumber": "string (e.g. C-4706)",
+  "turbineTag": "string (Equipment/Turbine Tag if shown, e.g. 262-B-701A (762-STT-00-0103))",
+  "drawingNumber": "string (Primary Drawing No & Rev if shown, e.g. TA-025661 R0)",
+  "testingStandard": "string (Testing procedure/standard if shown, e.g. SBC/SOP/011 R2)",
+  "summaryNotes": "string (Concise engineering summary of tests witnessed/reviewed)",
+  "testReports": [
+    {
+      "reportNumber": "string (e.g. 1187, 1188, 1189, DFAB/TTL/549/26-27)",
+      "testType": "string (Hydrostatic Test, LPI, RT, PMI, MTC, Visual)",
+      "itemDescription": "string (e.g. Steam Piping - Steam Spool - 1 & 2)",
+      "projectNo": "string",
+      "tagNumber": "string",
+      "drawingNo": "string",
+      "testMedium": "string (e.g. Water)",
+      "testPressure": 0,
+      "pressureUnit": "string (e.g. BAR G, kg/cm²)",
+      "holdingTimeMin": 0,
+      "leakageObserved": "string (e.g. No visible leakage and pressure drop observed)",
+      "status": "ACCEPTABLE",
+      "testDate": "string",
+      "testingStandard": "string",
+      "gaugeSerialNumber": "string",
+      "gaugeCalDueDate": "string (YYYY-MM-DD if convertible, else exact printed date)",
+      "materialGrade": "string",
+      "heatNumber": "string",
+      "remarks": "string"
+    }
+  ],
+  "instruments": [
+    {
+      "instrumentName": "string (e.g. Pressure Gauge)",
+      "serialNumber": "string",
+      "certificateNo": "string",
+      "calibratedDate": "string",
+      "expiryDate": "string"
+    }
+  ]
+}
+RULES:
+- Extract every test report page verbatim (do NOT invent pressure, holding time, gauge serials, or due dates; leave null/"" if not shown).
+- Capture exact Pressure Gauge numbers and Calibration Due Dates shown on each test report.`;
+
+    if (rawTextFallback && rawTextFallback.trim().length >= 300) {
+      const jsonText = await this.callGemini(
+        [{ role: 'user', parts: [{ text: `${prompt}\n\nDOCUMENT TEXT:\n${rawTextFallback.substring(0, 18000)}` }] }],
+        'You are a specialized QA/QC test evidence extraction agent. Return pure JSON only.',
+        { type: 'OBJECT' }
+      );
+      const cleanJson = jsonText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+      return JSON.parse(cleanJson);
+    }
+
+    return this.callGeminiWithFile(
+      filePath,
+      prompt,
+      'You are a specialized QA/QC test evidence extraction agent. Return pure JSON only.'
+    );
   }
 
   /**

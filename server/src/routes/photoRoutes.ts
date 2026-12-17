@@ -75,12 +75,33 @@ router.post('/upload', upload.any(), async (req, res) => {
   }
 });
 
-// Get photos (optionally by inspectionId)
+// Get photos (optionally by inspectionId) — exclude base64 fileData blobs from list queries to keep RAM low
 router.get('/', async (req, res) => {
   try {
     const where: any = {};
     if (req.query.inspectionId) where.inspectionId = String(req.query.inspectionId);
-    const photos = await prisma.photo.findMany({ where, orderBy: { sortOrder: 'asc' } });
+    const photos = await prisma.photo.findMany({
+      where,
+      orderBy: { sortOrder: 'asc' },
+      select: {
+        id: true,
+        inspectionId: true,
+        itemId: true,
+        activityId: true,
+        resultId: true,
+        storageKey: true,
+        thumbnailKey: true,
+        originalFilename: true,
+        category: true,
+        caption: true,
+        aiSuggestedCategory: true,
+        detectedTags: true,
+        ocrExtractedText: true,
+        confirmedByUser: true,
+        sortOrder: true,
+        uploadedAt: true,
+      },
+    });
     res.json(photos);
   } catch (err: any) {
     res.status(500).json({ error: err.message });

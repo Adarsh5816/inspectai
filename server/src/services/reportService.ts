@@ -630,6 +630,43 @@ export class ReportService {
 
     const project = inspection.project!;
 
+    let attendedActivities = (inspection.activities || []).filter((act: any) => {
+      const result = inspection.results?.find((r: any) => r.activityId === act.id);
+      const st = (act.status || '').toUpperCase();
+      return st === 'ACCEPTABLE' || st === 'ACCEPTED' || st === 'SATISFACTORY' ||
+             st === 'PASSED' || st === 'COMPLETED' || st === 'NOT_ACCEPTABLE' ||
+             st === 'ON_HOLD' || (result && result.status !== 'PENDING');
+    });
+    if (attendedActivities.length === 0 && (inspection.activities || []).length > 0) {
+      attendedActivities = inspection.activities || [];
+    }
+
+    const isOcaFlashReport =
+      docXml.includes('Inspection Notification No:') &&
+      docXml.includes('Delivery Impact:') &&
+      docXml.includes('FORMCHECKBOX');
+
+    if (isOcaFlashReport) {
+      docXml = await this.populateOcaFlashReport(
+        zip,
+        docXml,
+        inspection,
+        project,
+        rfiExtracted,
+        itpExtracted,
+        attendedActivities,
+        dateStr,
+        dateFormatted
+      );
+
+      const xmlValidation = XMLValidator.validate(docXml);
+      if (xmlValidation !== true) {
+        console.error('XML Validation Error in OCA Flash Report:', xmlValidation.err);
+        fs.writeFileSync('debug_docXml.xml', docXml);
+        throw new Error(`Generated document XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
+      }
+      zip.file(docXmlPath, docXml);
+    } else {
     // === 1. METADATA REPLACEMENTS ===
     // Strip template sample text and replace strictly with actual project/inspection metadata
     const replacements: [RegExp | string, string][] = [
@@ -728,16 +765,6 @@ export class ReportService {
     }
 
     // Filter attended activities (or fall back to all inspection activities if none are graded yet)
-    let attendedActivities = (inspection.activities || []).filter((act: any) => {
-      const result = inspection.results?.find((r: any) => r.activityId === act.id);
-      const st = (act.status || '').toUpperCase();
-      return st === 'ACCEPTABLE' || st === 'ACCEPTED' || st === 'SATISFACTORY' ||
-             st === 'PASSED' || st === 'COMPLETED' || st === 'NOT_ACCEPTABLE' ||
-             st === 'ON_HOLD' || (result && result.status !== 'PENDING');
-    });
-    if (attendedActivities.length === 0 && (inspection.activities || []).length > 0) {
-      attendedActivities = inspection.activities || [];
-    }
 
     const isFlashReport = (tplName || '').toLowerCase().includes('flash') ||
       docXml.includes('Items Inspected / Activities / Results') ||
@@ -1730,6 +1757,7 @@ export class ReportService {
 
     // === 9. UPDATE HEADERS & FOOTERS ===
     await this.updateHeadersAndFooters(zip, inspection, project, dateLong, dateStr);
+    }
 
     // 10. Generate output file (.docx is the modern standard Word format supported across all devices)
     const outputFilename = `IR-${inspection.reportNumber}-${Date.now()}.docx`;
@@ -4720,6 +4748,317 @@ ${rowsXml}
     } catch {}
 
     return outputPath;
+  }
+
+  /**
+   * Dedicated, isolated renderer for OCA Global Flash Report (FF-3005-0106).
+   * Preserves original branding, checkboxes (FORMCHECKBOX), and footer fields while building
+   * dynamic Inspection Details (clause narrative + nested summary table + outcome bullets).
+   */
+  private async populateOcaFlashReport(
+    zip: JSZip,
+    docXml: string,
+    inspection: any,
+    project: any,
+    rfiExtracted: any,
+    itpExtracted: any,
+    attendedActivities: any[],
+    dateStr: string,
+    dateFormatted: string
+  ): Promise<string> {
+    const rowMatches = [...docXml.matchAll(/<w:tr\b[\s\S]*?<\/w:tr>/g)];
+    if (rowMatches.length < 9) {
+      return docXml;
+    }
+
+    const effectiveProject = [
+      project?.projectName || rfiExtracted?.projectName || itpExtracted?.projectName || '',
+      project?.projectCode || rfiExtracted?.projectNumber ? `(${project?.projectCode || rfiExtracted?.projectNumber})` : '',
+    ].filter(Boolean).join(' ');
+    const effectivePo = project?.poNumber || rfiExtracted?.poNumber || '';
+    const effectiveNotification =
+      (inspection as any).notificationNo ||
+      (inspection as any).noiNumber ||
+      rfiExtracted?.rfiNumber ||
+      inspection.reportNumber ||
+      '';
+    const effectiveVendor = [
+      project?.supplierName || rfiExtracted?.supplierName || rfiExtracted?.vendorName || '',
+      rfiExtracted?.subSupplier || '',
+    ].filter(Boolean).join(' / ');
+    const effectiveLocation = inspection.location || project?.supplierAddress || rfiExtracted?.inspectionLocation || '';
+    const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted?.inspectorName || '';
+
+    const itpNo = inspection.itpNumber || itpExtracted?.itpNumber || rfiExtracted?.itpReference || '';
+    const itpRev = inspection.itpRevision || itpExtracted?.revision || rfiExtracted?.itpRevision || '';
+    const itpFullRef = itpNo && itpRev && !itpNo.includes(itpRev) ? `${itpNo} Rev ${itpRev}` : itpNo;
+
+    const setRowCellText = (rowXml: string, cellIdx: number, text: string, bold = false): string => {
+      const cells = [...rowXml.matchAll(/<w:tc\b[\s\S]*?<\/w:tc>/g)];
+      if (cellIdx < 0 || cellIdx >= cells.length) return rowXml;
+      const m = cells[cellIdx];
+      const cellXml = m[0];
+      const tcPrEnd = cellXml.indexOf('</w:tcPr>');
+      const tcPr = tcPrEnd !== -1 ? cellXml.substring(0, tcPrEnd + 9) : '<w:tcPr/>';
+      const boldTag = bold ? '<w:b/>' : '';
+      const rPr = `<w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:cstheme="minorHAnsi"/>${boldTag}<w:sz w:val="20"/><w:lang w:val="en-GB"/></w:rPr>`;
+      const lines = String(text || '').split(/\r?\n/);
+      const paras = (lines.length ? lines : ['']).map(ln =>
+        `<w:p><w:pPr>${rPr}</w:pPr><w:r>${rPr}<w:t xml:space="preserve">${escapeXml(ln)}</w:t></w:r></w:p>`
+      ).join('');
+      const newCell = `${tcPr}${paras}</w:tc>`;
+      return rowXml.slice(0, m.index!) + newCell + rowXml.slice(m.index! + cellXml.length);
+    };
+
+    const setCheckboxState = (cellXml: string, checked: boolean): string => {
+      const val = checked ? '1' : '0';
+      return cellXml.replace(/<w:checkBox>[\s\S]*?<\/w:checkBox>/g, () =>
+        checked
+          ? `<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked w:val="1"/></w:checkBox>`
+          : `<w:checkBox><w:sizeAuto/><w:default w:val="${val}"/></w:checkBox>`
+      );
+    };
+
+    const setRowCheckboxes = (rowXml: string, activeCellIdx: number): string => {
+      const cells = [...rowXml.matchAll(/<w:tc\b[\s\S]*?<\/w:tc>/g)];
+      let out = '';
+      let cursor = 0;
+      cells.forEach((m, idx) => {
+        out += rowXml.slice(cursor, m.index!);
+        const cellXml = m[0];
+        out += cellXml.includes('<w:checkBox>') ? setCheckboxState(cellXml, idx === activeCellIdx) : cellXml;
+        cursor = m.index! + cellXml.length;
+      });
+      return out + rowXml.slice(cursor);
+    };
+
+    const ocaRun = (text: string, opts?: { bold?: boolean; underline?: boolean; sz?: number }) => {
+      const sz = opts?.sz ?? 20;
+      const bTag = opts?.bold ? '<w:b/>' : '';
+      const uTag = opts?.underline ? '<w:u w:val="single"/>' : '';
+      return `<w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:cstheme="minorHAnsi"/>${bTag}${uTag}<w:sz w:val="${sz}"/><w:lang w:val="en-GB"/></w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+    };
+
+    const ocaBullet = (text: string, sz = 19) =>
+      `<w:p><w:pPr><w:spacing w:before="30" w:after="25" w:line="225" w:lineRule="auto"/><w:ind w:left="360" w:hanging="220"/></w:pPr>${ocaRun('➢ ', { sz })}${ocaRun(text, { sz })}</w:p>`;
+
+    const parseTag = (remarks: string, key: string): string => {
+      const m = remarks.match(new RegExp(`\\[${key}:\\s*([^\\]]+)\\]`, 'i'));
+      return m ? m[1].trim() : '';
+    };
+    const stripTags = (remarks: string): string =>
+      remarks.replace(/\[(?:Report|Drg|Std|Gauge|Project|Mat):[^\]]+\]\s*/gi, '').trim();
+
+    // Build Row 5 Inspection Details XML strictly from DB data
+    const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
+    const results = Array.isArray(inspection.results) ? inspection.results : [];
+
+    const tableEntries: Array<{
+      title: string;
+      projectNo: string;
+      tagNo: string;
+      drawingNo: string;
+      reportNo: string;
+      pressure: string;
+      holding: string;
+      remarks: string;
+    }> = [];
+
+    if (results.length > 0) {
+      for (const r of results) {
+        const rem = String(r.remarks || '');
+        const rep = parseTag(rem, 'Report');
+        const drg = parseTag(rem, 'Drg') || r.item?.areaLocation || '';
+        const proj = parseTag(rem, 'Project') || r.item?.jobNo || project?.projectCode || '';
+        const press = r.testPressure !== null && r.testPressure !== undefined
+          ? `${r.testPressure}${r.pressureUnit ? ' ' + r.pressureUnit : ''}`
+          : '';
+        const hold = r.holdingTimeMin !== null && r.holdingTimeMin !== undefined
+          ? `${r.holdingTimeMin} Minutes`
+          : '';
+        const stLabel = r.status === 'NOT_ACCEPTABLE' ? 'Not Acceptable' : r.status === 'ON_HOLD' ? 'On Hold' : 'Accepted / Satisfactory';
+        tableEntries.push({
+          title: r.item?.itemName || r.activity?.activityName || 'Inspected Item',
+          projectNo: proj,
+          tagNo: r.item?.tagNumber || '',
+          drawingNo: drg,
+          reportNo: rep,
+          pressure: press,
+          holding: hold,
+          remarks: stLabel,
+        });
+      }
+    } else {
+      for (const it of offeredItems) {
+        tableEntries.push({
+          title: it.itemName || it.tagNumber || 'Material / Equipment',
+          projectNo: it.jobNo || project?.projectCode || '',
+          tagNo: it.tagNumber || '',
+          drawingNo: it.areaLocation || '',
+          reportNo: '',
+          pressure: '',
+          holding: '',
+          remarks: 'Offered / Inspected',
+        });
+      }
+    }
+
+    const colWidths = [480, 2200, 860, 1640, 1150, 850, 1000, 820, 880]; // sum = 9880 dxa inside 10188 dxa cell
+    const headers = ['S.No', 'Title / Item Description', 'Project No', 'Tag No', 'Drawing No', 'Report No', 'Test Pressure', 'Holding Time', 'Remarks'];
+    const borderXml = `<w:tcBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tcBorders>`;
+    const cellMar = `<w:tcMar><w:top w:w="50" w:type="dxa"/><w:bottom w:w="50" w:type="dxa"/><w:left w:w="70" w:type="dxa"/><w:right w:w="70" w:type="dxa"/></w:tcMar>`;
+
+    const buildNestedCell = (txt: string, w: number, isHeader = false) => {
+      const shd = isHeader ? `<w:shd w:val="clear" w:color="auto" w:fill="E9EDF4"/>` : '';
+      return `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${borderXml}${shd}${cellMar}<w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="20" w:after="20" w:line="210" w:lineRule="auto"/><w:jc w:val="${isHeader ? 'center' : 'left'}"/></w:pPr>${ocaRun(txt || '-', { bold: isHeader, sz: 17 })}</w:p></w:tc>`;
+    };
+
+    const nestedTblRows: string[] = [];
+    nestedTblRows.push(`<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>${headers.map((h, i) => buildNestedCell(h, colWidths[i], true)).join('')}</w:tr>`);
+    tableEntries.forEach((row, idx) => {
+      const vals = [String(idx + 1), row.title, row.projectNo, row.tagNo, row.drawingNo, row.reportNo, row.pressure, row.holding, row.remarks];
+      nestedTblRows.push(`<w:tr><w:trPr><w:cantSplit/></w:trPr>${vals.map((v, i) => buildNestedCell(v, colWidths[i], false)).join('')}</w:tr>`);
+    });
+
+    const nestedTableXml = tableEntries.length > 0
+      ? `<w:tbl><w:tblPr><w:tblW w:w="9880" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>${colWidths.map(w => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>${nestedTblRows.join('')}</w:tbl>`
+      : '';
+
+    const clausesText = attendedActivities.map((a: any, idx: number) => {
+      const cl = String(a.clauseNumber || `${idx + 1}`).replace(/^(?:clause|itp|sl\.?\s*no\.?)\s*/i, '').trim();
+      const name = String(a.activityName || '').trim();
+      return `${idx + 1}. ITP Clause No ${cl}${name ? ` – ${name}` : ''}:`;
+    });
+
+    const stdSet = new Set<string>();
+    const drgSet = new Set<string>();
+    for (const r of results) {
+      const rem = String(r.remarks || '');
+      const std = parseTag(rem, 'Std');
+      const drg = parseTag(rem, 'Drg');
+      if (std) stdSet.add(std);
+      if (drg) drgSet.add(drg);
+    }
+
+    const detailParas: string[] = [];
+    detailParas.push(`<w:p><w:pPr><w:spacing w:before="40" w:after="60"/></w:pPr>${ocaRun('INSPECTION DETAILS:', { bold: true, underline: true, sz: 20 })}</w:p>`);
+    detailParas.push(ocaBullet(
+      `An inspection visit was carried out${effectiveNotification ? ` in reference to Notification No: ${effectiveNotification}` : ''}${effectivePo ? ` (PO: ${effectivePo})` : ''}${effectiveLocation ? ` at ${effectiveLocation}` : ''}${dateStr ? ` on ${dateStr}` : ''}${effectiveVendor ? ` (Vendor/Sub-Vendor: ${effectiveVendor})` : ''}. The following inspection activities were witnessed and below are the outcomes:`
+    ));
+
+    if (clausesText.length > 0) {
+      detailParas.push(`<w:p><w:pPr><w:spacing w:before="80" w:after="60"/></w:pPr>${ocaRun(clausesText.join('  |  '), { bold: true, underline: true, sz: 19 })}</w:p>`);
+    }
+
+    if (nestedTableXml) {
+      detailParas.push(nestedTableXml);
+      detailParas.push(`<w:p><w:pPr><w:spacing w:before="40" w:after="20"/></w:pPr></w:p>`);
+    }
+
+    if (itpFullRef) {
+      detailParas.push(ocaBullet(`ITP / Document Reference: ${itpFullRef}.`));
+    }
+    if (drgSet.size > 0) {
+      detailParas.push(ocaBullet(`Reference Drawing(s): ${Array.from(drgSet).join(', ')}.`));
+    }
+    if (stdSet.size > 0) {
+      detailParas.push(ocaBullet(`Testing Procedure / Standard(s): ${Array.from(stdSet).join(', ')}.`));
+    }
+
+    const instruments = Array.isArray(inspection.instruments) ? inspection.instruments : [];
+    if (instruments.length > 0) {
+      const instSummary = instruments.map((inst: any) => {
+        const exp = inst.expiryDate ? new Date(inst.expiryDate).toLocaleDateString('en-GB').replace(/\//g, '-') : '';
+        return `${inst.instrumentName} (S/N: ${inst.serialNumber}${exp ? `, Cal Due: ${exp}` : ''})`;
+      }).join('; ');
+      detailParas.push(ocaBullet(`Calibrated Instruments Verified: ${instSummary}.`));
+    }
+
+    for (const r of results) {
+      const rem = String(r.remarks || '');
+      const rep = parseTag(rem, 'Report');
+      const obs = stripTags(rem) || r.leakageObserved || '';
+      const press = r.testPressure !== null && r.testPressure !== undefined ? `${r.testPressure}${r.pressureUnit ? ' ' + r.pressureUnit : ''}` : '';
+      const hold = r.holdingTimeMin !== null && r.holdingTimeMin !== undefined ? `${r.holdingTimeMin} minutes` : '';
+      const partsLine = [
+        `${r.item?.itemName || 'Test Item'}${rep ? ` (Report No. ${rep})` : ''}:`,
+        press ? `Tested at ${press}` : '',
+        r.testMedium ? `using ${r.testMedium}` : '',
+        hold ? `with holding duration of ${hold}` : '',
+        obs ? `${obs}` : '',
+        `Result: ${r.status === 'NOT_ACCEPTABLE' ? 'Not Acceptable' : 'Accepted'}.`,
+      ].filter(Boolean).join(' ');
+      detailParas.push(ocaBullet(partsLine));
+    }
+
+    if (results.length === 0 && inspection.summaryNarrative) {
+      inspection.summaryNarrative.split(/\r?\n/).filter((l: string) => l.trim()).forEach((line: string) => {
+        detailParas.push(ocaBullet(line.trim()));
+      });
+    }
+
+    // Update each of the 9 outer rows cleanly
+    const disp = String(inspection.disposition || 'ACCEPTABLE').toUpperCase();
+    const resultActiveCell = disp.includes('NOT') || disp.includes('UNSAT') || disp.includes('REJECT') ? 3
+      : disp.includes('PARTIAL') || disp.includes('HOLD') || disp.includes('CONDITIONAL') ? 2
+      : 1;
+
+    const negObs = (inspection.observations || []).filter((o: any) => o.obsType === 'NEGATIVE');
+    const punchListItems = negObs.filter((o: any) => o.criticality !== 'CRITICAL');
+    const ncrItems = negObs.filter((o: any) => o.criticality === 'CRITICAL');
+    const hasPL = punchListItems.length > 0;
+    const hasNCR = ncrItems.length > 0;
+    const hasDeliveryImpact = Boolean((inspection as any).deliveryImpact);
+
+    let updatedDoc = '';
+    let docCursor = 0;
+    rowMatches.slice(0, 9).forEach((rm, idx) => {
+      updatedDoc += docXml.slice(docCursor, rm.index!);
+      let rXml = rm[0];
+      if (idx === 0) {
+        rXml = setRowCellText(rXml, 1, effectiveProject, true);
+        rXml = setRowCellText(rXml, 3, effectivePo);
+      } else if (idx === 1) {
+        rXml = setRowCellText(rXml, 1, dateStr);
+        rXml = setRowCellText(rXml, 3, effectiveVendor);
+      } else if (idx === 2) {
+        rXml = setRowCellText(rXml, 1, effectiveNotification);
+        rXml = setRowCellText(rXml, 3, effectiveLocation);
+      } else if (idx === 3) {
+        rXml = setRowCheckboxes(rXml, resultActiveCell);
+      } else if (idx === 5) {
+        const tcStart = rXml.indexOf('<w:tc');
+        const tcPrEnd = rXml.indexOf('</w:tcPr>', tcStart);
+        const tcEnd = rXml.lastIndexOf('</w:tc>');
+        if (tcStart !== -1 && tcPrEnd !== -1 && tcEnd !== -1) {
+          rXml = rXml.slice(0, tcPrEnd + 9) + detailParas.join('') + rXml.slice(tcEnd);
+        }
+      } else if (idx === 6) {
+        rXml = setRowCheckboxes(rXml, hasPL ? 1 : 2);
+        rXml = setRowCellText(rXml, 4, hasPL ? punchListItems.map((o: any) => o.description).join('; ') : 'NA');
+      } else if (idx === 7) {
+        rXml = setRowCheckboxes(rXml, hasNCR ? 1 : 2);
+        rXml = setRowCellText(rXml, 4, hasNCR ? ncrItems.map((o: any) => o.description).join('; ') : 'NA');
+      } else if (idx === 8) {
+        rXml = setRowCheckboxes(rXml, hasDeliveryImpact ? 1 : 2);
+        rXml = setRowCellText(rXml, 4, hasDeliveryImpact ? String((inspection as any).deliveryDate || '') : 'NA');
+      }
+      updatedDoc += rXml;
+      docCursor = rm.index! + rm[0].length;
+    });
+    updatedDoc += docXml.slice(docCursor);
+
+    // Update footer1.xml placeholders cleanly
+    const footerFile = zip.file('word/footer1.xml');
+    if (footerFile) {
+      let ftrXml = await footerFile.async('string');
+      ftrXml = ftrXml
+        .replace(/Inspector[’']s name/g, escapeXml(inspectorName || 'Inspector'))
+        .replace(/DD\/MM\/YYYY/g, escapeXml(dateFormatted));
+      zip.file('word/footer1.xml', ftrXml);
+    }
+
+    return updatedDoc;
   }
 }
 
