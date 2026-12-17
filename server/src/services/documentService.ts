@@ -64,7 +64,7 @@ export class DocumentService {
           extracted.getBody(),
           extracted.getFooters()
         ].filter(Boolean).join('\n\n');
-        return { rawText: rawText || extracted.getBody(), pageCount: 1 };
+        return { rawText: String(rawText || extracted.getBody() || ''), pageCount: 1 };
       } catch (docErr) {
         // Fallback for docx using JSZip
         if (ext === '.docx') {
@@ -1042,8 +1042,8 @@ export class DocumentService {
       summary: '',
     };
 
-    const cleanText = text || '';
-    const norm = (s: string) => (s || '').toLowerCase().replace(/[\s\-_()]/g, '');
+    const cleanText = String(text || '');
+    const norm = (s: any) => String(s || '').toLowerCase().replace(/[\s\-_()]/g, '');
 
     // 1. Offer letter reference and metadata
     const refMatch = cleanText.match(/(?:Offer\s*(?:Ref|Letter|No|Number)?|Ref\s*No[.:]*)\s*([A-Za-z0-9\-_/]+)/i);
@@ -1089,27 +1089,36 @@ export class DocumentService {
     }
 
     if (headerIndex !== -1) {
+      const colVal = (parts: string[], idx: number, fallback = '') =>
+        idx >= 0 && idx < parts.length && parts[idx] !== undefined && parts[idx] !== null
+          ? String(parts[idx])
+          : fallback;
+
       for (let i = headerIndex + 1; i < lines.length; i++) {
         const parts = this.parseCsvLine(lines[i]);
         if (parts.length < 3) continue;
-        if (parts.some(p => p.toLowerCase().includes('total') || p.toLowerCase().includes('comments') || p.toLowerCase().includes('inspection notes'))) break;
+        if (parts.some(p => {
+          const lp = String(p || '').toLowerCase();
+          return lp.includes('total') || lp.includes('comments') || lp.includes('inspection notes');
+        })) break;
 
-        const slStr = colSl !== -1 && parts[colSl] ? parts[colSl] : `${parsedOfferItems.length + 1}`;
+        const slStr = colVal(parts, colSl, `${parsedOfferItems.length + 1}`).trim() || `${parsedOfferItems.length + 1}`;
         if (!/^\d+$/.test(slStr)) continue;
 
-        const soNo = colSo !== -1 ? parts[colSo] : '';
-        const itemType = colItem !== -1 ? parts[colItem] : '';
-        const drawingRef = colDrawing !== -1 ? parts[colDrawing] : '';
-        const desc = colDesc !== -1 ? parts[colDesc] : '';
-        const qtyStr = colQty !== -1 ? parts[colQty] : '1';
+        const soNo = colVal(parts, colSo);
+        const itemType = colVal(parts, colItem);
+        const drawingRef = colVal(parts, colDrawing);
+        const desc = colVal(parts, colDesc);
+        const qtyStr = colVal(parts, colQty, '1');
         const qty = parseInt(qtyStr.replace(/[^0-9]/g, ''), 10) || 1;
-        const mat = colMat !== -1 ? parts[colMat] : '';
+        const mat = colVal(parts, colMat);
 
         const fullItemName = desc ? (itemType && !desc.toLowerCase().includes(itemType.toLowerCase()) ? `${itemType} - ${desc}` : desc) : (itemType || 'Valve Component');
         const sizeMatch = desc.match(/(?:^|\s|["'])(\d+(?:\/\d+)?["']|\d+(?:\.\d+)?["'])/);
         const sizeInch = sizeMatch ? sizeMatch[1] : "2''";
         const ratingMatch = desc.match(/\b(\d{3,4}#|ASME\s*#?\d+|CL(?:ASS)?\s*\d+)\b/i);
-        const rating = ratingMatch ? (ratingMatch[1].endsWith('#') ? `ASME #${ratingMatch[1].replace('#', '')} RF` : ratingMatch[1]) : 'ASME #600 RF';
+        const ratingText = ratingMatch?.[1] || '';
+        const rating = ratingText ? (ratingText.endsWith('#') ? `ASME #${ratingText.replace('#', '')} RF` : ratingText) : 'ASME #600 RF';
         const seriesMatch = desc.match(/\b(FBV(?:\/[A-Za-z0-9\-]+)?|TBV(?:\/[A-Za-z0-9\-]+)?|DBB(?:\/[A-Za-z0-9\-]+)?)\b/i);
         const valveSeries = seriesMatch ? seriesMatch[1] : 'FBV';
 
@@ -1188,8 +1197,8 @@ export class DocumentService {
 
         // Check PO item number match
         if (!isOffered && item.poItemNo) {
-          const cleanPo = item.poItemNo.replace(/['"`]/g, '').trim();
-          if (parsedOfferItems.some(poi => poi.poItemNo.replace(/['"`]/g, '').trim() === cleanPo)) {
+          const cleanPo = String(item.poItemNo || '').replace(/['"`]/g, '').trim();
+          if (cleanPo && parsedOfferItems.some(poi => String(poi.poItemNo || '').replace(/['"`]/g, '').trim() === cleanPo)) {
             isOffered = true;
           }
         }
@@ -1220,10 +1229,10 @@ export class DocumentService {
     // e.g. "2.16 Visual & Dimension (SEAT RING & BALL)", "2.17 PMI (SEAT RING & BALL)"
     const matchedActIds = new Set<string>();
 
-    for (const act of existingActivities) {
+    for (const act of existingActivities || []) {
       let isOffered = false;
-      const actNameLower = (act.activityName || '').toLowerCase();
-      const clauseNorm = (act.clauseNumber || '').toLowerCase().replace(',', '.');
+      const actNameLower = String(act?.activityName || '').toLowerCase();
+      const clauseNorm = String(act?.clauseNumber || '').toLowerCase().replace(',', '.');
 
       // Check comments matching Visual & Dimension
       if (actNameLower.includes('visual') || actNameLower.includes('dimension') || clauseNorm === '19.5' || clauseNorm === '19.9') {

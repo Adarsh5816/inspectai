@@ -1572,13 +1572,13 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
       });
       documentId = doc.id;
       const extracted = await docService.extractTextFromFile(req.file.path);
-      rawText = extracted.rawText;
+      rawText = String(extracted?.rawText || '');
     } else if (documentId) {
       // User picked an existing document
       const doc = await prisma.document.findUnique({ where: { id: documentId } });
       if (!doc) return res.status(404).json({ error: 'Document not found' });
       const extracted = await docService.extractTextFromFile(path.resolve(doc.storageKey));
-      rawText = extracted.rawText;
+      rawText = String(extracted?.rawText || '');
     } else if (req.body.offerText) {
       // User pasted text directly
       rawText = String(req.body.offerText);
@@ -1586,7 +1586,7 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
       return res.status(400).json({ error: 'Please upload a file, select a document, or paste the offer text.' });
     }
 
-    const parseResult = docService.parseOfferList(rawText, inspection.items, inspection.activities);
+    const parseResult = docService.parseOfferList(rawText, inspection.items || [], inspection.activities || []);
 
     res.json({
       success: true,
