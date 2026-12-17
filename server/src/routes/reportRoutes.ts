@@ -2,6 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import JSZip from 'jszip';
 import { ReportService } from '../services/reportService';
 import { AccessControlService } from '../services/accessControlService';
 import prisma from '../db/prisma';
@@ -286,6 +287,182 @@ router.post('/cleanup', async (req, res) => {
     res.json({ success: true, ...result });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Download organized folder package (.zip dump) grouping KTI Docs, ITP/RFI, Offer Lists, Supporting Docs, Reports & Photos
+router.get('/export-package/:inspectionId', async (req, res) => {
+  try {
+    const inspectionId = req.params.inspectionId;
+    const user = (req as any).user;
+    if (user) {
+      const canAccess = await AccessControlService.canAccessInspection(user, inspectionId);
+      if (!canAccess) {
+        return res.status(403).json({ error: 'Access denied: You do not have permission to export this inspection package.' });
+      }
+    }
+
+    const inspection = await prisma.inspection.findUnique({
+      where: { id: inspectionId },
+      include: {
+        project: { include: { documents: true } },
+        inspector: true,
+        rfiDocument: true,
+        itpDocument: true,
+        offerDocument: true,
+        documents: true,
+        items: true,
+        activities: true,
+        results: true,
+        instruments: true,
+        photos: {
+          orderBy: { sortOrder: 'asc' },
+          select: { id: true, storageKey: true, originalFilename: true, category: true, caption: true },
+        },
+        reports: { orderBy: { generatedAt: 'desc' }, take: 5 },
+      },
+    });
+    if (!inspection) return res.status(404).json({ error: 'Inspection not found' });
+
+    const pkgZip = new JSZip();
+    const safeName = (s: string) => String(s || 'file').replace(/[^A-Za-z0-9._\-() ]/g, '_').trim() || 'file';
+    const safeReportNo = safeName(inspection.reportNumber || inspection.id);
+    const manifestLines: string[] = [
+      `INSPECTAI ORGANIZED INSPECTION PACKAGE`,
+      `====================================`,
+      `Report No: ${inspection.reportNumber || 'N/A'}`,
+      `Project: ${inspection.project?.projectNumber || ''} - ${inspection.project?.projectName || ''}`,
+      `Customer: ${inspection.project?.customerName || 'N/A'}`,
+      `Supplier/Vendor: ${inspection.project?.supplierName || 'N/A'}`,
+      `PO Number: ${inspection.project?.poNumber || 'N/A'}`,
+      `Inspector: ${inspection.inspector?.fullName || 'N/A'} (${inspection.inspector?.organization || 'Inspection Agency'})`,
+      `Exported At: ${new Date().toISOString()}`,
+      ``,
+      `Folder Contents:`,
+    ];
+
+    const seenDocIds = new Set<string>();
+    const allDocs: any[] = [];
+    for (const d of [
+      inspection.itpDocument,
+      inspection.rfiDocument,
+      inspection.offerDocument,
+      ...(inspection.documents || []),
+      ...(inspection.project?.documents || []),
+    ]) {
+      if (d && !seenDocIds.has(d.id)) {
+        seenDocIds.add(d.id);
+        allDocs.push(d);
+      }
+    }
+
+    const resolveDocFile = (storageKey?: string | null) => {
+      if (!storageKey) return null;
+      const abs = path.resolve(storageKey);
+      if (fs.existsSync(abs)) return abs;
+      const storageRoot = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
+      const cand = path.join(storageRoot, 'documents', path.basename(storageKey));
+      return fs.existsSync(cand) ? cand : null;
+    };
+
+    const usedPaths = new Set<string>();
+    const addToFolder = (folder: string, filename: string, content: Buffer) => {
+      let target = `${folder}/${safeName(filename)}`;
+      if (usedPaths.has(target)) {
+        const ext = path.extname(filename);
+        const base = path.basename(filename, ext);
+        let n = 2;
+        while (usedPaths.has(`${folder}/${safeName(`${base}_${n}${ext}`)}`)) n++;
+        target = `${folder}/${safeName(`${base}_${n}${ext}`)}`;
+      }
+      usedPaths.add(target);
+      pkgZip.file(target, content);
+      manifestLines.push(`  - ${target}`);
+    };
+
+    // 1. Documents classified cleanly into dedicated folders (KTI docs in 01_KTI_Docs, etc.)
+    for (const doc of allDocs) {
+      const filePath = resolveDocFile(doc.storageKey);
+      if (!filePath) continue;
+      const buf = fs.readFileSync(filePath);
+      const fname = doc.originalFilename || path.basename(filePath);
+      const upperName = fname.toUpperCase();
+      const docType = String(doc.documentType || 'OTHER').toUpperCase();
+
+      if (upperName.includes('KTI') || upperName.includes('TIMESHEET')) {
+        addToFolder('01_KTI_Docs', fname, buf);
+      } else if (docType === 'ITP' || docType === 'RFI') {
+        addToFolder('02_ITP_and_RFI', fname, buf);
+      } else if (docType === 'OFFER_LIST' || docType === 'OFFER_LETTER') {
+        addToFolder('03_Offer_Lists', fname, buf);
+      } else {
+        addToFolder('04_Supporting_Docs_and_Certificates', fname, buf);
+      }
+    }
+
+    // 2. Always include freshly generated Inspection / Flash Report
+    try {
+      const repPath = await reportService.generateReport(inspectionId, inspection.selectedTemplate || undefined);
+      if (repPath && fs.existsSync(repPath)) {
+        const isKtiRep = /kti/i.test(inspection.selectedTemplate || '') || /kti/i.test(inspection.inspector?.organization || '');
+        const repFolder = isKtiRep ? '01_KTI_Docs' : '05_Generated_Reports';
+        addToFolder(repFolder, path.basename(repPath), fs.readFileSync(repPath));
+      }
+    } catch (repErr: any) {
+      manifestLines.push(`  [Notice] Could not auto-generate report: ${repErr?.message || 'Error'}`);
+    }
+
+    // 3. Include KTI Timesheet (TS) in 01_KTI_Docs if inspector/template is KTI or TS draft exists
+    try {
+      const savedTs = reportService.getSavedTimesheetData(inspectionId);
+      const isKti = /kti/i.test(inspection.inspector?.organization || '') || /kti/i.test(inspection.selectedTemplate || '') || Boolean(savedTs);
+      if (isKti) {
+        const tsPath = await reportService.generateTimesheet(inspectionId, { timesheetData: savedTs || undefined });
+        if (tsPath && fs.existsSync(tsPath)) {
+          addToFolder('01_KTI_Docs', path.basename(tsPath), fs.readFileSync(tsPath));
+        }
+      }
+    } catch (tsErr: any) {
+      manifestLines.push(`  [Notice] KTI Timesheet skipped: ${tsErr?.message || 'Error'}`);
+    }
+
+    // 4. Include Inspection Photos in 06_Inspection_Photos
+    const photosDir = path.join(process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage'), 'photos');
+    for (let i = 0; i < (inspection.photos || []).length; i++) {
+      const p = inspection.photos[i];
+      let photoBuf: Buffer | null = null;
+      const diskCandidates = [
+        p.storageKey ? path.resolve(p.storageKey) : '',
+        p.storageKey ? path.join(photosDir, path.basename(p.storageKey)) : '',
+      ].filter(Boolean);
+      for (const c of diskCandidates) {
+        if (fs.existsSync(c)) {
+          photoBuf = fs.readFileSync(c);
+          break;
+        }
+      }
+      if (!photoBuf) {
+        const fullPhoto = await prisma.photo.findUnique({ where: { id: p.id }, select: { fileData: true } });
+        if (fullPhoto?.fileData) {
+          photoBuf = Buffer.from(fullPhoto.fileData, 'base64');
+        }
+      }
+      if (photoBuf) {
+        const cat = safeName(p.category || 'Photo');
+        const fname = p.originalFilename || `${p.id}.jpg`;
+        addToFolder('06_Inspection_Photos', `${String(i + 1).padStart(2, '0')}_${cat}_${fname}`, photoBuf);
+      }
+    }
+
+    pkgZip.file('00_Package_Index.txt', manifestLines.join('\n'));
+    const zipBuffer = await pkgZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="Inspection_Package_${safeReportNo}.zip"`);
+    res.send(zipBuffer);
+  } catch (err: any) {
+    console.error('Export package error:', err);
+    res.status(500).json({ error: err.message || 'Failed to export document package' });
   }
 });
 

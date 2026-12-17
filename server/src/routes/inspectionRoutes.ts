@@ -237,7 +237,64 @@ router.post('/', async (req, res) => {
       }).catch(() => {});
     }
 
-    res.json(inspection);
+    // Auto-pick existing Project ITP (if already uploaded to the project)
+    let finalInspection: any = inspection;
+    if (projectId) {
+      try {
+        const itpDoc = await prisma.document.findFirst({
+          where: { projectId, documentType: 'ITP' },
+          include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+          orderBy: { uploadedAt: 'desc' },
+        });
+        if (itpDoc) {
+          let itpData: any = {};
+          if (itpDoc.extractions?.[0]?.extractedData) {
+            try { itpData = JSON.parse(itpDoc.extractions[0].extractedData); } catch {}
+          } else {
+            const docSvc = new DocumentService();
+            const proc = await docSvc.processDocument(itpDoc.id, path.resolve(itpDoc.storageKey), 'ITP');
+            itpData = proc?.extractedData || {};
+          }
+
+          const itpNo = itpData.itpNumber || itpData.docNo || '';
+          const itpRev = itpData.revision || itpData.itpRevision || '';
+          const matDesc = itpData.materialDescription || '';
+
+          finalInspection = await prisma.inspection.update({
+            where: { id: inspection.id },
+            data: {
+              itpDocumentId: itpDoc.id,
+              ...(itpNo && { itpNumber: String(itpNo) }),
+              ...(itpRev && { itpRevision: String(itpRev) }),
+              ...(matDesc && !inspection.materialDescription && { materialDescription: String(matDesc) }),
+            },
+            include: {
+              project: true,
+              itpDocument: true,
+              inspector: { select: { id: true, fullName: true, email: true, role: true } },
+              documents: { include: { extractions: true } },
+            },
+          });
+
+          // Enrich empty Project stakeholder fields from ITP
+          const proj = finalInspection.project;
+          if (proj && (itpData.client || itpData.clientName || itpData.vendor || itpData.supplierName || itpData.contractor)) {
+            await prisma.project.update({
+              where: { id: projectId },
+              data: {
+                ...(!proj.customerName && (itpData.client || itpData.clientName) ? { customerName: String(itpData.client || itpData.clientName) } : {}),
+                ...(!proj.supplierName && (itpData.vendor || itpData.supplierName) ? { supplierName: String(itpData.vendor || itpData.supplierName) } : {}),
+                ...(!proj.epcContractor && itpData.contractor ? { epcContractor: String(itpData.contractor) } : {}),
+              },
+            }).catch(() => {});
+          }
+        }
+      } catch (itpErr) {
+        console.warn('[POST /inspections] Auto-pick project ITP notice:', itpErr);
+      }
+    }
+
+    res.json(finalInspection);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

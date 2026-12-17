@@ -136,6 +136,8 @@ export const autofillTimesheet = (inspectionId: string, includeDefaultDayRow = f
   api.post(`/inspections/${inspectionId}/timesheet/autofill`, { includeDefaultDayRow });
 export const generateTimesheet = (inspectionId: string, timesheetData?: any, templateName?: string, format: 'docx' | 'pdf' = 'docx') =>
   api.post(`/reports/generate-timesheet/${inspectionId}`, { timesheetData, templateName, format }, { responseType: 'blob' });
+export const exportInspectionPackage = (inspectionId: string) =>
+  api.get(`/reports/export-package/${inspectionId}`, { responseType: 'blob' });
 export const uploadTemplate = (formData: FormData) =>
   api.post('/reports/templates/upload', formData, { headers: { 'Content-Type': 'multipart/form-data' } });
 export const updateTemplateCategory = (name: string, type: 'IR' | 'FR') =>

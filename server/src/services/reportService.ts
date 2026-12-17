@@ -548,7 +548,23 @@ export class ReportService {
         activities: true,
         results: { include: { item: true, activity: true } },
         attendees: true,
-        photos: true,
+        photos: {
+          orderBy: { sortOrder: 'asc' },
+          select: {
+            id: true,
+            inspectionId: true,
+            itemId: true,
+            activityId: true,
+            resultId: true,
+            storageKey: true,
+            thumbnailKey: true,
+            originalFilename: true,
+            category: true,
+            caption: true,
+            sortOrder: true,
+            uploadedAt: true,
+          },
+        },
         observations: true,
         instruments: true,
         rfiDocument: { include: { extractions: true } },
@@ -3877,23 +3893,30 @@ ${rowsXml}
         let buf: Buffer | null = null;
         let ext = 'jpeg';
 
-        // 1. Try persistent database fileData first (survives container restarts)
-        if (p.fileData) {
+        // 1. Try disk storage path first (fast, zero DB memory bloat)
+        const filePath = this.resolvePhotoPath(p.storageKey);
+        if (filePath && fs.existsSync(filePath)) {
           try {
-            buf = Buffer.from(p.fileData, 'base64');
-            const origExt = path.extname(p.originalFilename || p.storageKey || '').toLowerCase().replace('.', '');
-            if (origExt) ext = origExt;
+            buf = fs.readFileSync(filePath);
+            const fileExt = path.extname(filePath).toLowerCase().replace('.', '');
+            if (fileExt) ext = fileExt;
           } catch {}
         }
 
-        // 2. Try disk storage path
+        // 2. Fallback to persistent database fileData fetched one-by-one (survives container restarts)
         if (!buf) {
-          const filePath = this.resolvePhotoPath(p.storageKey);
-          if (filePath && fs.existsSync(filePath)) {
+          let fileData = p.fileData;
+          if (!fileData && p.id) {
             try {
-              buf = fs.readFileSync(filePath);
-              const fileExt = path.extname(filePath).toLowerCase().replace('.', '');
-              if (fileExt) ext = fileExt;
+              const photoRow = await prisma.photo.findUnique({ where: { id: p.id }, select: { fileData: true } });
+              fileData = photoRow?.fileData || null;
+            } catch {}
+          }
+          if (fileData) {
+            try {
+              buf = Buffer.from(fileData, 'base64');
+              const origExt = path.extname(p.originalFilename || p.storageKey || '').toLowerCase().replace('.', '');
+              if (origExt) ext = origExt;
             } catch {}
           }
         }

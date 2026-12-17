@@ -934,7 +934,19 @@ function NewInspectionPage({ currentUser }: { currentUser?: any }) {
   });
 
   const loadProjects = () => {
-    API.getProjects().then(r => setProjects(r.data)).catch(() => {});
+    API.getProjects().then(r => {
+      setProjects(r.data);
+      if (projectId) {
+        const matchedProj = (r.data || []).find((p: any) => p.id === projectId);
+        if (matchedProj) {
+          setForm((prev: any) => ({
+            ...prev,
+            projectId,
+            ...(!prev.location && matchedProj.supplierAddress ? { location: matchedProj.supplierAddress } : {}),
+          }));
+        }
+      }
+    }).catch(() => {});
   };
 
   useEffect(() => {
@@ -1130,11 +1142,18 @@ function NewInspectionPage({ currentUser }: { currentUser?: any }) {
         {form.projectId && (() => {
           const selectedProj = projects.find((p: any) => p.id === form.projectId);
           if (!selectedProj) return null;
+          const projItp = (selectedProj.documents || []).find((d: any) => d.documentType === 'ITP');
           return (
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs flex flex-wrap gap-4 text-slate-600">
-              <div><span className="font-semibold text-slate-700">Customer:</span> {selectedProj.customerName}</div>
-              <div><span className="font-semibold text-slate-700">Supplier:</span> {selectedProj.supplierName}</div>
+              <div><span className="font-semibold text-slate-700">Customer:</span> {selectedProj.customerName || '—'}</div>
+              <div><span className="font-semibold text-slate-700">Supplier:</span> {selectedProj.supplierName || '—'}</div>
               {selectedProj.supplierAddress && <div><span className="font-semibold text-slate-700">Supplier Location:</span> {selectedProj.supplierAddress}</div>}
+              {projItp && (
+                <div className="w-full text-emerald-700 font-semibold flex items-center gap-1.5 pt-1 border-t border-slate-200">
+                  <span>✅</span>
+                  <span>Project ITP Ready ({projItp.originalFilename}) — ITP details will be picked automatically!</span>
+                </div>
+              )}
             </div>
           );
         })()}
@@ -1690,17 +1709,65 @@ function InspectionWorkspacePage() {
 
   const tabs = [
     { key: 'overview', label: '📊 Overview' },
-    { key: 'docs', label: `📁 Documents (${inspection.documents?.length || 0})` },
+    { key: 'docs', label: `📁 Supporting Docs (${inspection.documents?.length || 0})` },
     { key: 'items', label: `🔧 Items (${inspection.items?.length || 0})` },
     { key: 'activities', label: `📋 Activities (${inspection.activities?.length || 0})` },
-    { key: 'results', label: `📝 Results (${inspection.results?.length || 0})` },
-    { key: 'instruments', label: `🛠️ Equipment (5.0) (${inspection.instruments?.length || 0})` },
-    { key: 'attendees', label: `👥 Attendees (${inspection.attendees?.length || 0})` },
+    { key: 'results', label: `📝 Results & Test PDFs (${inspection.results?.length || 0})` },
     { key: 'photos', label: `📸 Photos (${inspection.photos?.length || 0})` },
+    { key: 'instruments', label: `🛠️ Machines & Certs (${inspection.instruments?.length || 0})` },
     { key: 'observations', label: `📌 Observations` },
-    { key: 'report', label: '📄 Report' },
+    { key: 'attendees', label: `👥 Attendees (${inspection.attendees?.length || 0})` },
     { key: 'timesheet', label: '⏱️ KTI Timesheet (TS)' },
+    { key: 'report', label: '📄 Preview, Report & ZIP' },
   ];
+
+  const workflowSteps = [
+    {
+      num: 1,
+      title: 'ITP / RFI / Offer',
+      subtitle: 'Auto-picked ITP, Notification RFI & Offer verify',
+      done: Boolean(inspection.itpDocumentId || inspection.rfiDocumentId),
+      keys: ['overview', 'docs'],
+    },
+    {
+      num: 2,
+      title: 'Items & Checklist',
+      subtitle: 'Materials (Offer/RFI) & ITP Scope',
+      done: (inspection.items?.length || 0) > 0 && (inspection.activities?.length || 0) > 0,
+      keys: ['items', 'activities'],
+    },
+    {
+      num: 3,
+      title: 'Company Docs & Results',
+      subtitle: 'Validate test reports & record test data',
+      done: (inspection.results?.length || 0) > 0,
+      keys: ['results', 'docs'],
+    },
+    {
+      num: 4,
+      title: 'Photos & Machines',
+      subtitle: 'Inspection photos, instruments & certs',
+      done: (inspection.photos?.length || 0) > 0 || (inspection.instruments?.length || 0) > 0,
+      keys: ['photos', 'instruments'],
+    },
+    {
+      num: 5,
+      title: 'Obs, Attendees & TS',
+      subtitle: 'Observations, attendees & KTI timesheet',
+      done: (inspection.attendees?.length || 0) > 0 || (inspection.observations?.length || 0) > 0,
+      keys: ['observations', 'attendees', 'timesheet'],
+    },
+    {
+      num: 6,
+      title: 'Preview & Folder Dump',
+      subtitle: 'Generate report & organized ZIP folders',
+      done: inspection.status === 'COMPLETED' || inspection.status === 'REPORT_GENERATED',
+      keys: ['report'],
+    },
+  ];
+
+  const activeStep = workflowSteps.find(s => s.keys.includes(activeTab)) || workflowSteps[0];
+  const activeStepIdx = workflowSteps.findIndex(s => s.num === activeStep.num);
 
   return (
     <div>
@@ -1901,14 +1968,84 @@ function InspectionWorkspacePage() {
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex gap-1 mb-4 overflow-x-auto pb-2">
-        {tabs.map(t => (
-          <button key={t.key} onClick={() => handleTabChange(t.key)}
-            className={`px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap ${activeTab === t.key ? 'bg-blue-600 text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'}`}>
-            {t.label}
-          </button>
-        ))}
+      {/* Guided 6-Step Inspection Workflow */}
+      <div className="mb-4 space-y-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+          {workflowSteps.map(step => {
+            const isCurrent = step.num === activeStep.num;
+            return (
+              <button
+                key={step.num}
+                type="button"
+                onClick={() => handleTabChange(step.keys[0])}
+                className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
+                  isCurrent
+                    ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300/60'
+                    : step.done
+                    ? 'bg-emerald-50/70 text-emerald-950 border-emerald-200 hover:border-emerald-400'
+                    : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-slate-50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1 mb-1">
+                  <span className={`text-[10px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                    isCurrent ? 'bg-blue-500 text-white' : step.done ? 'bg-emerald-200 text-emerald-900' : 'bg-slate-100 text-slate-600'
+                  }`}>
+                    Step {step.num}
+                  </span>
+                  {step.done && <span className={isCurrent ? 'text-white text-xs' : 'text-emerald-600 text-xs'}>✓</span>}
+                </div>
+                <div className="font-bold text-xs leading-tight">{step.title}</div>
+                <div className={`text-[10px] mt-0.5 line-clamp-1 ${isCurrent ? 'text-blue-100' : 'text-slate-500'}`}>
+                  {step.subtitle}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Sub-views inside active step + Next/Prev */}
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2">
+          <div className="flex flex-wrap gap-1.5">
+            {activeStep.keys.map(k => {
+              const t = tabs.find(tb => tb.key === k);
+              if (!t) return null;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => handleTabChange(t.key)}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+                    activeTab === t.key
+                      ? 'bg-slate-900 text-white shadow-2xs'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {activeStepIdx > 0 && (
+              <button
+                type="button"
+                onClick={() => handleTabChange(workflowSteps[activeStepIdx - 1].keys[0])}
+                className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition"
+              >
+                ← Prev Step
+              </button>
+            )}
+            {activeStepIdx < workflowSteps.length - 1 && (
+              <button
+                type="button"
+                onClick={() => handleTabChange(workflowSteps[activeStepIdx + 1].keys[0])}
+                className="px-3 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition"
+              >
+                Next: {workflowSteps[activeStepIdx + 1].title} →
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* Tab Content */}
@@ -5993,6 +6130,7 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
   const [selectedTemplate, setSelectedTemplate] = useState(inspection.selectedTemplate || 'master-template.docx');
   const [uploadingTemplate, setUploadingTemplate] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [downloadingPackage, setDownloadingPackage] = useState(false);
 
   // Live in-browser document preview states
   const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
@@ -6021,6 +6159,26 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
     });
   };
 
+  const extractApiError = async (err: any, fallback: string): Promise<string> => {
+    if (err?.response?.data instanceof Blob) {
+      try {
+        const text = await err.response.data.text();
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.error) return `Server Error: ${parsed.error}`;
+        } catch {
+          if (err.response?.status) {
+            return `Server returned HTTP ${err.response.status}${err.response.status === 503 ? ' (Service Temporarily Unavailable / Restarting — please click Retry Preview in a few seconds)' : ''}.`;
+          }
+        }
+      } catch {}
+    }
+    if (err?.response?.data?.error) return `Server Error: ${err.response.data.error}`;
+    if (err?.response?.status) return `Server returned HTTP ${err.response.status}.`;
+    if (err?.message) return `Error: ${err.message}`;
+    return fallback;
+  };
+
   const loadPreview = useCallback(async (tmplToUse?: string) => {
     const tmpl = tmplToUse || selectedTemplate;
     if (!tmpl || !inspection.id) return;
@@ -6047,26 +6205,16 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       });
     } catch (err: any) {
       console.error('Preview generation failed:', err);
-      let errMsg = 'Failed to generate document preview. Check that required inspection data is present.';
-      if (err.response?.data instanceof Blob) {
-        try {
-          const text = await err.response.data.text();
-          const parsed = JSON.parse(text);
-          if (parsed.error) errMsg = `Server Error: ${parsed.error}`;
-        } catch {}
-      } else if (err.response?.data?.error) {
-        errMsg = `Server Error: ${err.response.data.error}`;
-      } else if (err.message) {
-        errMsg = `Error: ${err.message}`;
-      }
-      setPreviewError(errMsg);
+      setPreviewError(await extractApiError(err, 'Failed to generate document preview. Check that required inspection data is present.'));
     } finally {
       setPreviewLoading(false);
     }
   }, [inspection.id, selectedTemplate]);
 
   useEffect(() => {
+    let cancelled = false;
     API.getTemplates().then(r => {
+      if (cancelled) return;
       setTemplates(r.data);
       const currentType: 'IR' | 'FR' = inspection.reportFormatType === 'FR' ? 'FR' : 'IR';
       setReportType(currentType);
@@ -6089,7 +6237,9 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       }
       loadPreview(chosen);
     }).catch(() => {});
-  }, [inspection.id, inspection.reportFormatType, inspection.selectedTemplate, loadPreview]);
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inspection.id]);
 
   const handleTypeChange = async (newType: 'IR' | 'FR') => {
     setReportType(newType);
@@ -6175,6 +6325,24 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
     }
   };
 
+  const handleDownloadPackage = async () => {
+    setDownloadingPackage(true);
+    try {
+      const res = await API.exportInspectionPackage(inspection.id);
+      const blob = new Blob([res.data], { type: 'application/zip' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Inspection_Package_${inspection.reportNumber || inspection.id}.zip`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+    } catch (err: any) {
+      alert(await extractApiError(err, 'Failed to export organized folder package (.zip).'));
+    } finally {
+      setDownloadingPackage(false);
+    }
+  };
+
   const handleDownloadPdf = async () => {
     setDownloadingPdf(true);
     try {
@@ -6188,19 +6356,7 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       window.URL.revokeObjectURL(url);
     } catch (err: any) {
       console.error('PDF generation error:', err);
-      let errMsg = 'Failed to generate PDF. Please ensure Microsoft Word or LibreOffice is available on the server.';
-      if (err.response?.data instanceof Blob) {
-        try {
-          const text = await err.response.data.text();
-          const parsed = JSON.parse(text);
-          if (parsed.error) errMsg = `Server Error: ${parsed.error}`;
-        } catch {}
-      } else if (err.response?.data?.error) {
-        errMsg = `Server Error: ${err.response.data.error}`;
-      } else if (err.message) {
-        errMsg = `Error: ${err.message}`;
-      }
-      alert(errMsg);
+      alert(await extractApiError(err, 'Failed to generate PDF. Please ensure Microsoft Word or LibreOffice is available on the server.'));
     } finally {
       setDownloadingPdf(false);
     }
@@ -6222,19 +6378,7 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       await renderDocxBlob(blob);
     } catch (e: any) {
       console.error('Report generation error:', e);
-      let errMsg = 'Report generation failed. Check that all required data is present.';
-      if (e.response?.data instanceof Blob) {
-        try {
-          const text = await e.response.data.text();
-          const parsed = JSON.parse(text);
-          if (parsed.error) errMsg = `Server Error: ${parsed.error}`;
-        } catch {}
-      } else if (e.response?.data?.error) {
-        errMsg = `Server Error: ${e.response.data.error}`;
-      } else if (e.message) {
-        errMsg = `Error: ${e.message}`;
-      }
-      setPreviewError(errMsg);
+      setPreviewError(await extractApiError(e, 'Report generation failed. Check that all required data is present.'));
     }
     setGenerating(false);
   };
@@ -6581,12 +6725,24 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
             <button
               type="button"
               onClick={handleDownloadPdf}
-              disabled={previewLoading || generating || downloadingPdf}
+              disabled={previewLoading || generating || downloadingPdf || downloadingPackage}
               className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white rounded-lg text-xs font-bold shadow-md flex items-center gap-1.5 transition disabled:opacity-50"
               title="Download official PDF report for direct distribution and printing"
             >
               <span className={downloadingPdf ? 'animate-spin' : ''}>{downloadingPdf ? '⏳' : '📕'}</span>
               <span>{downloadingPdf ? 'Exporting PDF...' : 'Download PDF'}</span>
+            </button>
+
+            {/* Download Organized Folder Package (.zip Dump) */}
+            <button
+              type="button"
+              onClick={handleDownloadPackage}
+              disabled={downloadingPackage}
+              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 text-white rounded-lg text-xs font-bold shadow-md flex items-center gap-1.5 transition disabled:opacity-50"
+              title="Download organized .zip folders (01_KTI_Docs, 02_ITP_and_RFI, 03_Offer_Lists, 04_Supporting_Docs, 05_Generated_Reports, 06_Photos)"
+            >
+              <span>{downloadingPackage ? '⏳' : '📦'}</span>
+              <span>{downloadingPackage ? 'Packaging ZIP...' : 'Folder Package (.zip)'}</span>
             </button>
           </div>
         </div>
