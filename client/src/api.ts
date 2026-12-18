@@ -61,6 +61,8 @@ export const importITP = (inspectionId: string, documentId: string) =>
   api.post(`/inspections/${inspectionId}/import-itp`, { documentId });
 export const autofillSummary = (inspectionId: string) =>
   api.post(`/inspections/${inspectionId}/autofill-summary`);
+export const aiSynthesizeInspection = (inspectionId: string, options?: { forceOverwriteSummary?: boolean }) =>
+  api.post(`/inspections/${inspectionId}/ai-synthesize`, options || {});
 export const recallRFI = (inspectionId: string, options?: { documentId?: string; clearFirst?: boolean }) =>
   api.post(`/inspections/${inspectionId}/recall-rfi`, options || {});
 export const saveDailyChecklist = (inspectionId: string, entries: any[]) =>

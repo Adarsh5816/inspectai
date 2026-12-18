@@ -1528,6 +1528,32 @@ function InspectionWorkspacePage() {
   };
 
   const [autofillingSummary, setAutofillingSummary] = useState(false);
+  const [aiSynthesizing, setAiSynthesizing] = useState(false);
+  const [aiWarnings, setAiWarnings] = useState<string[]>([]);
+
+  const handleAiSynthesize = async () => {
+    if (!id || !inspection) return;
+    setAiSynthesizing(true);
+    try {
+      const res = await API.aiSynthesizeInspection(id, { forceOverwriteSummary: true });
+      if (res.data?.inspection) {
+        setInspection(res.data.inspection);
+        setDetailsForm((prev: any) => ({
+          ...prev,
+          summaryNarrative: res.data.inspection.summaryNarrative || prev.summaryNarrative,
+        }));
+      } else {
+        await load();
+      }
+      setAiWarnings(Array.isArray(res.data?.validationWarnings) ? res.data.validationWarnings : []);
+      alert(res.data?.summary || 'AI synthesis completed!');
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to synthesize inspection with AI');
+    } finally {
+      setAiSynthesizing(false);
+    }
+  };
+
   const handleAutofillSummary = async () => {
     if (!id || !inspection) return;
     setAutofillingSummary(true);
@@ -1838,6 +1864,16 @@ function InspectionWorkspacePage() {
           )}
 
           <button
+            type="button"
+            onClick={handleAiSynthesize}
+            disabled={aiSynthesizing}
+            className="px-3.5 py-1.5 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white rounded-lg text-sm font-semibold transition flex items-center gap-1.5 shadow-xs disabled:opacity-50"
+            title="Use AI across all uploaded ITP, RFI, Offer List, Test Reports, Calibration Certs, and Supporting Docs to auto-fill summary, results, gauges, and observations"
+          >
+            <span>✨</span> {aiSynthesizing ? 'AI Synthesizing...' : 'AI Auto-Fill from Docs'}
+          </button>
+
+          <button
             onClick={openEditDetailsModal}
             className="px-3.5 py-1.5 bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100 rounded-lg text-sm font-semibold transition flex items-center gap-1.5 shadow-xs"
             title="Edit supplier, location, customer, scope description, ITP & report metadata"
@@ -2080,12 +2116,23 @@ function InspectionWorkspacePage() {
       </div>
 
       {/* Tab Content */}
+      {aiWarnings.length > 0 && (
+        <div className="mb-4 bg-violet-50 border border-violet-200 rounded-xl p-4 text-xs text-violet-900 space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="font-bold flex items-center gap-1.5">✨ AI Cross-Document Validation Notes ({aiWarnings.length})</span>
+            <button type="button" onClick={() => setAiWarnings([])} className="text-violet-600 hover:underline font-semibold">Dismiss</button>
+          </div>
+          <ul className="list-disc pl-5 space-y-0.5 text-violet-800">
+            {aiWarnings.map((w, i) => <li key={i}>{w}</li>)}
+          </ul>
+        </div>
+      )}
       <div className="bg-white rounded-xl border border-slate-200 p-6">
         {activeTab === 'overview' && <OverviewTab inspection={inspection} onValidate={async () => {
           const r = await API.validateInspection(id!);
           setValidation(r.data);
-        }} validation={validation} onOpenRfiModal={loadRfiDocuments} onOpenItpModal={loadItpDocuments} onOpenOfferModal={loadOfferDocuments} onRecallRfi={handleRecallRfi} recallingRfi={recallingRfi} onOpenEditDetailsModal={openEditDetailsModal} onAutofillSummary={handleAutofillSummary} autofillingSummary={autofillingSummary} />}
-        {activeTab === 'docs' && <InspectionDocumentsTab inspection={inspection} onReload={load} />}
+        }} validation={validation} onOpenRfiModal={loadRfiDocuments} onOpenItpModal={loadItpDocuments} onOpenOfferModal={loadOfferDocuments} onRecallRfi={handleRecallRfi} recallingRfi={recallingRfi} onOpenEditDetailsModal={openEditDetailsModal} onAutofillSummary={handleAutofillSummary} autofillingSummary={autofillingSummary} onAiSynthesize={handleAiSynthesize} aiSynthesizing={aiSynthesizing} />}
+        {activeTab === 'docs' && <InspectionDocumentsTab inspection={inspection} onReload={load} onAiSynthesize={handleAiSynthesize} aiSynthesizing={aiSynthesizing} />}
         {activeTab === 'items' && <ItemsTab inspection={inspection} onReload={load} onOpenRfiModal={loadRfiDocuments} onOpenOfferModal={loadOfferDocuments} onRecallRfi={handleRecallRfi} recallingRfi={recallingRfi} />}
         {activeTab === 'activities' && <ActivitiesTab inspection={inspection} onReload={load} onOpenRfiModal={loadRfiDocuments} onOpenItpModal={loadItpDocuments} onOpenOfferModal={loadOfferDocuments} />}
         {activeTab === 'results' && <ResultsTab inspection={inspection} onReload={load} />}
@@ -3321,7 +3368,7 @@ function ChangeFormatModal({ inspection, isOpen, onClose, onReload }: { inspecti
 }
 
 // Tab: Dedicated Inspection Documents & Multi-RFI repository
-function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onReload: () => void }) {
+function InspectionDocumentsTab({ inspection, onReload, onAiSynthesize, aiSynthesizing }: { inspection: any; onReload: () => void; onAiSynthesize?: () => void; aiSynthesizing?: boolean }) {
   const [uploadingType, setUploadingType] = useState<string | null>(null);
   const [syncingDocId, setSyncingDocId] = useState<string | null>(null);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
@@ -3442,14 +3489,26 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
           </div>
         </div>
       ) : (
-        <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-4 text-xs text-blue-900 flex items-center gap-3 shadow-2xs">
-          <span className="text-2xl">💡</span>
-          <div>
-            <p className="font-bold text-sm text-blue-950">Per-Inspection Document Uploads &amp; Multi-RFI Support</p>
-            <p className="text-blue-800 mt-0.5">
-              Each inspection has its own independent document repository. Upload multiple independent RFIs, an ITP, and custom Word (.docx) report formats.
-            </p>
+        <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-4 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+          <div className="flex items-center gap-3">
+            <span className="text-2xl">💡</span>
+            <div>
+              <p className="font-bold text-sm text-blue-950">Per-Inspection Document Uploads &amp; Multi-RFI Support</p>
+              <p className="text-blue-800 mt-0.5">
+                Upload all company supporting docs (Test Reports, MTCs, Calibration Certs, Datasheets, GADs, RFI/ITP, Report Formats) below, then run AI Auto-Fill to populate every report section cleanly.
+              </p>
+            </div>
           </div>
+          {onAiSynthesize && (
+            <button
+              type="button"
+              onClick={onAiSynthesize}
+              disabled={aiSynthesizing}
+              className="px-3.5 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-lg text-xs font-bold shadow-xs transition disabled:opacity-50 shrink-0"
+            >
+              {aiSynthesizing ? '✨ AI Analyzing Docs...' : '✨ AI Auto-Fill Report from Docs'}
+            </button>
+          )}
         </div>
       )}
 
@@ -3661,7 +3720,7 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
 }
 
 // Tab: Overview
-function OverviewTab({ inspection, onValidate, validation, onOpenRfiModal, onOpenItpModal, onOpenOfferModal, onRecallRfi, recallingRfi, onOpenEditDetailsModal, onAutofillSummary, autofillingSummary }: any) {
+function OverviewTab({ inspection, onValidate, validation, onOpenRfiModal, onOpenItpModal, onOpenOfferModal, onRecallRfi, recallingRfi, onOpenEditDetailsModal, onAutofillSummary, autofillingSummary, onAiSynthesize, aiSynthesizing }: any) {
   const totalAct = inspection.activities?.length || 0;
   const doneAct = inspection.activities?.filter((a: any) => a.status === 'ACCEPTABLE' || a.status === 'NOT_ACCEPTABLE').length || 0;
   const pct = totalAct > 0 ? Math.round((doneAct / totalAct) * 100) : 0;
@@ -3775,7 +3834,17 @@ function OverviewTab({ inspection, onValidate, validation, onOpenRfiModal, onOpe
             </h4>
             <p className="text-xs text-slate-500">Auto-synthesized engineering narrative from approved ITP, accepted items, supplier and location.</p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {onAiSynthesize && (
+              <button
+                type="button"
+                onClick={onAiSynthesize}
+                disabled={aiSynthesizing}
+                className="text-xs font-semibold text-white bg-violet-600 hover:bg-violet-700 px-3 py-1.5 rounded-lg shadow-xs transition flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <span>✨</span> {aiSynthesizing ? 'Synthesizing...' : 'AI Synthesize All Docs'}
+              </button>
+            )}
             {onAutofillSummary && (
               <button
                 type="button"

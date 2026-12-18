@@ -175,47 +175,19 @@ export class DocumentService {
         extractedData = this.parseOfferList(rawText, [], [], extractResult.tables || []);
         confidence = 0.95;
       } else {
+        const evidenceBase = rawText.trim().length >= 50 ? this.parseTestEvidenceText(rawText) : {};
         extractedData = {
+          ...evidenceBase,
           documentType,
-          textPreview: rawText.substring(0, 2000),
+          textPreview: rawText.substring(0, 4000),
           totalLength: rawText.length,
         };
       }
 
-      // Run AI document extraction whenever GEMINI_API_KEY is configured for intelligent reconciliation
-      const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
-      const isSparseText = rawText.trim().length < 100;
-      const isRfiOrItp = documentType === 'RFI' || documentType === 'ITP';
-
-      if (hasApiKey && (isRfiOrItp || isSparseText)) {
-        try {
-          const aiService = new AIService();
-          let aiExtracted: any = null;
-
-          if ((documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') && isSparseText && fs.existsSync(absPath)) {
-            const aiOffer = await aiService.extractOfferListFromDocumentFile(absPath);
-            if (aiOffer && Object.keys(aiOffer).length > 0) {
-              extractedData = this.parseOfferListFromAi(aiOffer, [], []);
-              confidence = 0.96;
-            }
-          } else {
-            if (!isSparseText && rawText.length > 50) {
-              // Fast, high-accuracy text extraction
-              aiExtracted = await aiService.extractFromText(rawText, documentType);
-            } else if (fs.existsSync(absPath)) {
-              // Multimodal document file extraction (for scanned PDFs or images)
-              aiExtracted = await aiService.extractFromDocumentFile(absPath, documentType);
-            }
-
-            if (aiExtracted && Object.keys(aiExtracted).length > 0) {
-              extractedData = this.mergeAndNormalizeAiData(extractedData, aiExtracted, documentType);
-              confidence = 0.98;
-            }
-          }
-        } catch (aiErr: any) {
-          console.warn('AI document extraction notice (continuing with deterministic parsing):', aiErr?.message);
-        }
-      }
+      // Run AI document extraction across RFI, ITP, Offer Lists, Test Reports, Calibration Certs, and Company Supporting Docs
+      const enriched = await this.enrichWithAiIfAvailable(absPath, rawText, documentType, extractedData);
+      extractedData = enriched.extractedData;
+      if (enriched.confidence) confidence = enriched.confidence;
 
       // Ensure all activities have standardized format
       if (extractedData.activities && Array.isArray(extractedData.activities)) {
@@ -241,6 +213,80 @@ export class DocumentService {
   }
 
   /**
+   * Enrich baseline deterministic extraction with Gemini AI across all supporting document types.
+   */
+  private async enrichWithAiIfAvailable(
+    absPath: string,
+    rawText: string,
+    documentType: string,
+    baseline: any
+  ): Promise<{ extractedData: any; confidence?: number }> {
+    const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+    if (!hasApiKey) return { extractedData: baseline };
+    if (documentType === 'INSPECTION_REPORT') return { extractedData: baseline };
+
+    const isSparseText = rawText.trim().length < 120;
+    const isRfiOrItp = documentType === 'RFI' || documentType === 'ITP';
+    const isOffer = documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER';
+
+    try {
+      const aiService = new AIService();
+
+      if (isOffer) {
+        const hasItems = (baseline?.newItems?.length || 0) > 0;
+        if (!hasItems && fs.existsSync(absPath)) {
+          const aiOffer = await aiService.extractOfferListFromDocumentFile(absPath);
+          if (aiOffer && Object.keys(aiOffer).length > 0) {
+            return { extractedData: this.parseOfferListFromAi(aiOffer, [], []), confidence: 0.96 };
+          }
+        }
+        return { extractedData: baseline };
+      }
+
+      if (isRfiOrItp) {
+        let aiExtracted: any = null;
+        if (!isSparseText && rawText.length > 50) {
+          aiExtracted = await aiService.extractFromText(rawText, documentType);
+        } else if (fs.existsSync(absPath)) {
+          aiExtracted = await aiService.extractFromDocumentFile(absPath, documentType);
+        }
+        if (aiExtracted && Object.keys(aiExtracted).length > 0) {
+          return {
+            extractedData: this.mergeAndNormalizeAiData(baseline, aiExtracted, documentType),
+            confidence: 0.98,
+          };
+        }
+        return { extractedData: baseline };
+      }
+
+      // Company Supporting Documents (TEST_REPORT, MTC, CALIBRATION_CERTIFICATE, DATASHEET, GAD, FAT_PROCEDURE, OTHER)
+      const supportSource = isSparseText ? absPath : rawText;
+      if (isSparseText && !fs.existsSync(absPath)) return { extractedData: baseline };
+      const aiCtx = await aiService.extractSupportingDocumentContext(supportSource, documentType, isSparseText);
+      if (aiCtx && typeof aiCtx === 'object') {
+        const merged = {
+          ...baseline,
+          ...aiCtx,
+          documentType,
+          aiEnhanced: true,
+          testReports: (aiCtx.testReports?.length ? aiCtx.testReports : baseline?.testReports) || [],
+          instruments: (aiCtx.instruments?.length ? aiCtx.instruments : baseline?.instruments) || [],
+          standards: (aiCtx.standards?.length ? aiCtx.standards : baseline?.standards) || [],
+          drawings: (aiCtx.drawings?.length ? aiCtx.drawings : baseline?.drawings) || [],
+          items: (aiCtx.items?.length ? aiCtx.items : baseline?.items) || [],
+          attendees: aiCtx.attendees || [],
+          observations: aiCtx.observations || [],
+        };
+        return { extractedData: merged, confidence: 0.95 };
+      }
+    } catch (aiErr: any) {
+      console.warn('AI document extraction notice (continuing with deterministic parsing):', aiErr?.message);
+    }
+
+    return { extractedData: baseline };
+  }
+
+  /**
    * Extract data directly from file without database persistence (useful for preview/testing)
    */
   public async extractDataFromPDF(filePath: string, documentType: string): Promise<any> {
@@ -255,30 +301,10 @@ export class DocumentService {
     else if (documentType === 'ITP') parsed = this.parseITP(rawText);
     else if (documentType === 'CALIBRATION_CERTIFICATE') parsed = this.parseCalibration(rawText);
     else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') parsed = this.parseOfferList(rawText, [], [], tables || []);
-    else parsed = { rawText };
+    else parsed = { ...this.parseTestEvidenceText(rawText), rawText };
 
-    const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
-    const isSparseText = rawText.trim().length < 100;
-    const isRfiOrItp = documentType === 'RFI' || documentType === 'ITP';
-
-    if (hasApiKey && (isRfiOrItp || isSparseText)) {
-      try {
-        const aiService = new AIService();
-        let aiExtracted: any = null;
-
-        if (!isSparseText && rawText.length > 50) {
-          aiExtracted = await aiService.extractFromText(rawText, documentType);
-        } else if (fs.existsSync(absPath)) {
-          aiExtracted = await aiService.extractFromDocumentFile(absPath, documentType);
-        }
-
-        if (aiExtracted && Object.keys(aiExtracted).length > 0) {
-          parsed = this.mergeAndNormalizeAiData(parsed, aiExtracted, documentType);
-        }
-      } catch (aiErr: any) {
-        console.warn('AI document extraction notice (continuing with deterministic parsing):', aiErr?.message);
-      }
-    }
+    const enriched = await this.enrichWithAiIfAvailable(absPath, rawText, documentType, parsed);
+    parsed = enriched.extractedData;
 
     if (parsed.activities && Array.isArray(parsed.activities)) {
       parsed.activities = this.normalizeActivityList(parsed.activities);

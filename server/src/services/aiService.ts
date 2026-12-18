@@ -587,24 +587,288 @@ Return a structured JSON mapping plan mapping each tableIndex to its correct sem
   }
 
   /**
+   * Extract engineering facts, test parameters, calibration gauges, attendees, and observations
+   * from any company supporting document (Test Reports, MTCs, Datasheets, GADs, Calibration Certs, etc.).
+   */
+  public async extractSupportingDocumentContext(
+    rawTextOrFilePath: string,
+    documentType: string,
+    isBinaryFile = false
+  ): Promise<any> {
+    const prompt = `You are a Principal QA/QC Third-Party Inspection Engineer extracting verified engineering data from a "${documentType}" supporting document.
+Return PURE JSON ONLY matching this schema:
+{
+  "docSummary": "string (1-2 crisp engineering sentences summarizing what this document covers)",
+  "projectNumber": "string",
+  "poNumber": "string",
+  "clientName": "string",
+  "contractorName": "string",
+  "vendorName": "string",
+  "materialDescription": "string",
+  "standards": [{ "docNo": "string", "revision": "string", "description": "string" }],
+  "drawings": [{ "docNo": "string", "revision": "string", "description": "string" }],
+  "testReports": [
+    {
+      "reportNumber": "string",
+      "testType": "string (Hydrostatic Test, Pneumatic Test, LPI, DPT, RT, UT, PMI, FAT, Dimensional, Visual)",
+      "itemDescription": "string",
+      "tagNumber": "string",
+      "drawingNo": "string",
+      "testMedium": "string",
+      "testPressure": null,
+      "pressureUnit": "string",
+      "holdingTimeMin": null,
+      "leakageObserved": "string",
+      "status": "ACCEPTABLE",
+      "testingStandard": "string",
+      "gaugeSerialNumber": "string",
+      "gaugeCalDueDate": "string",
+      "remarks": "string"
+    }
+  ],
+  "instruments": [
+    {
+      "instrumentName": "string",
+      "serialNumber": "string",
+      "certificateNo": "string",
+      "calibratedDate": "string",
+      "expiryDate": "string"
+    }
+  ],
+  "items": [
+    {
+      "poItemNo": "string",
+      "tagNumber": "string",
+      "serialNumber": "string",
+      "itemName": "string",
+      "bodyMaterial": "string",
+      "sizeInch": "string",
+      "rating": "string",
+      "quantity": 1
+    }
+  ],
+  "attendees": [{ "fullName": "string", "roleTitle": "string", "companyName": "string" }],
+  "observations": [{ "description": "string", "obsType": "POSITIVE | NEGATIVE", "criticality": "LOW | MEDIUM | CRITICAL" }]
+}
+RULES:
+- Only extract facts explicitly evidenced in the document; leave unknown values empty "" or null.
+- Never hallucinate gauge serials, report numbers, pressures, or due dates.`;
+
+    if (isBinaryFile) {
+      return this.callGeminiWithFile(
+        rawTextOrFilePath,
+        prompt,
+        'You are a Principal QA/QC TPIA document extraction specialist. Return valid JSON only.'
+      );
+    }
+
+    const jsonText = await this.callGemini(
+      [{ role: 'user', parts: [{ text: `${prompt}\n\nDOCUMENT CONTENT:\n${String(rawTextOrFilePath || '').substring(0, 18000)}` }] }],
+      'You are a Principal QA/QC TPIA document extraction specialist. Return valid JSON only.',
+      { type: 'OBJECT' }
+    );
+    const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+    return JSON.parse(cleanJson);
+  }
+
+  /**
+   * Full multi-document QA/QC synthesis: cross-validates ITP, RFI, Offer List, Test Reports,
+   * Calibration Certificates, Supporting Docs, Photos, Items, and Selected Activities to populate
+   * publication-ready inspection data matching Principal TPIA engineering clarity.
+   */
+  public async synthesizeFullInspection(context: {
+    project: any;
+    inspection: any;
+    items: any[];
+    activities: any[];
+    results: any[];
+    instruments: any[];
+    attendees: any[];
+    observations: any[];
+    photos: any[];
+    documents: Array<{ id: string; documentType: string; originalFilename: string; extractedSummary: any; rawExcerpt: string }>;
+  }): Promise<any> {
+    const prompt = `You are a Principal Lead QA/QC Third-Party Inspection (TPIA) Engineer writing an audit-ready, crystal-clear inspection dossier & Flash/Inspection Report (ADNOC / Wood / NMDC / KTI / OCA Global standard).
+
+INSPECTION & PROJECT CONTEXT:
+- Report Format / Template: ${context.inspection?.selectedTemplate || 'Standard'} (${context.inspection?.reportFormatType || 'IR'})
+- Inspection Type: ${context.inspection?.inspectionType || 'Final Inspection'}
+- Visit Date(s): ${context.inspection?.inspectionDates || context.inspection?.startDate || ''}
+- Existing Metadata: ${JSON.stringify({
+      projectNumber: context.project?.projectNumber,
+      projectName: context.project?.projectName,
+      customerName: context.project?.customerName,
+      epcContractor: context.project?.epcContractor,
+      supplierName: context.project?.supplierName,
+      poNumber: context.project?.poNumber,
+      reportNumber: context.inspection?.reportNumber,
+      notificationNo: context.inspection?.notificationNo,
+      itpNumber: context.inspection?.itpNumber,
+      itpRevision: context.inspection?.itpRevision,
+      location: context.inspection?.location,
+      materialDescription: context.inspection?.materialDescription,
+    })}
+
+SELECTED / OFFERED ITP ACTIVITIES (${context.activities.length}):
+${JSON.stringify(context.activities.map(a => ({
+  clauseNumber: a.clauseNumber,
+  activityName: a.activityName,
+  acceptanceCriteria: a.acceptanceCriteria,
+  interventionTPIA: a.interventionTPIA,
+  status: a.status,
+})))}
+
+INSPECTED ITEMS (${context.items.length}):
+${JSON.stringify(context.items.slice(0, 60).map(i => ({
+  poItemNo: i.poItemNo,
+  tagNumber: i.tagNumber,
+  serialNumber: i.serialNumber,
+  itemName: i.itemName,
+  bodyMaterial: i.bodyMaterial,
+  sizeInch: i.sizeInch,
+  rating: i.rating,
+  presentedQty: i.presentedQty,
+})))}
+
+RECORDED TEST RESULTS (${context.results.length}):
+${JSON.stringify(context.results.slice(0, 40).map(r => ({
+  clauseNumber: r.activity?.clauseNumber,
+  tagNumber: r.item?.tagNumber,
+  testMedium: r.testMedium,
+  testPressure: r.testPressure,
+  pressureUnit: r.pressureUnit,
+  holdingTimeMin: r.holdingTimeMin,
+  status: r.status,
+  remarks: r.remarks,
+})))}
+
+INSTRUMENTS (${context.instruments.length}):
+${JSON.stringify(context.instruments)}
+
+ATTENDEES (${context.attendees.length}):
+${JSON.stringify(context.attendees)}
+
+PHOTOS OCR / CAPTIONS (${context.photos.length}):
+${JSON.stringify(context.photos.slice(0, 20).map(p => ({
+  category: p.category,
+  caption: p.caption,
+  ocr: p.ocrExtractedText ? String(p.ocrExtractedText).slice(0, 250) : '',
+})))}
+
+UPLOADED & SUPPORTING DOCUMENTS (${context.documents.length}):
+${JSON.stringify(context.documents.map(d => ({
+  documentType: d.documentType,
+  filename: d.originalFilename,
+  extracted: d.extractedSummary,
+  excerpt: d.rawExcerpt,
+})))}
+
+CRITICAL ENGINEERING RULES:
+1. NEVER invent or add unselected ITP clauses. Write the summary strictly around the SELECTED ACTIVITIES listed above (or core inspection scope if list is empty).
+2. Cite SPECIFIC facts evidenced in the documents: exact Report Numbers, Drawings, Testing Standards, Test Media, Test Pressures, Holding Times, Pressure Gauge Serial Numbers, Calibration Due Dates, Material Grades, and Quantities!
+3. Keep formatting clean and scannable:
+   Start "summaryNarrative" with:
+   Conducted below activities as per the ITP
+                   1. <Equipment / Material System Description>
+   •\tITP  SL No <Clause> – <Activity Name>
+    <2-3 crisp engineering sentences stating exact scope inspected, standards/drawings referenced, verified test values/reports/gauges, and compliance outcome.>
+4. Only include metadata fields in "metadata" that are clearly evidenced in the uploaded documents.
+5. Cross-validate calibration certificate expiry dates vs visit date, missing test evidence for witnessed activities, or NCR/punch items into "validationWarnings" and "observations".
+
+Return PURE JSON ONLY matching:
+{
+  "metadata": {
+    "customerName": "string",
+    "epcContractor": "string",
+    "supplierName": "string",
+    "poNumber": "string",
+    "notificationNo": "string",
+    "itpNumber": "string",
+    "itpRevision": "string",
+    "location": "string",
+    "materialDescription": "string",
+    "inspectionDates": "string",
+    "disposition": "ACCEPTABLE | PARTIALLY_ACCEPTABLE | NOT_ACCEPTABLE"
+  },
+  "summaryNarrative": "string",
+  "conclusion": "string",
+  "activityEnrichments": [
+    {
+      "clauseNumber": "string (must match existing clauseNumber)",
+      "acceptanceCriteria": "string",
+      "interventionTPIA": "H | W | R | M",
+      "status": "ACCEPTABLE | IN_PROGRESS | NOT_ACCEPTABLE | PENDING"
+    }
+  ],
+  "testResults": [
+    {
+      "clauseNumber": "string",
+      "reportNumber": "string",
+      "testType": "string",
+      "itemDescription": "string",
+      "tagNumber": "string",
+      "drawingNo": "string",
+      "testMedium": "string",
+      "testPressure": null,
+      "pressureUnit": "string",
+      "holdingTimeMin": null,
+      "leakageObserved": "string",
+      "testingStandard": "string",
+      "gaugeSerialNumber": "string",
+      "gaugeCalDueDate": "string",
+      "status": "ACCEPTABLE",
+      "remarks": "string"
+    }
+  ],
+  "instruments": [
+    { "instrumentName": "string", "serialNumber": "string", "certificateNo": "string", "calibratedDate": "string", "expiryDate": "string" }
+  ],
+  "attendees": [
+    { "fullName": "string", "roleTitle": "string", "companyName": "string", "email": "string", "phone": "string" }
+  ],
+  "observations": [
+    { "description": "string", "obsType": "POSITIVE | NEGATIVE", "criticality": "LOW | MEDIUM | CRITICAL" }
+  ],
+  "validationWarnings": ["string"]
+}`;
+
+    const jsonText = await this.callGemini(
+      [{ role: 'user', parts: [{ text: prompt }] }],
+      'You are a Principal Lead QA/QC Third-Party Inspection Engineer. Return pure JSON only.',
+      { type: 'OBJECT' }
+    );
+    const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+    return JSON.parse(cleanJson);
+  }
+
+  /**
    * Synthesize executive narrative and conclusion in standard TPIA engineering format
    */
   public async generateExecutiveNarrative(inspectionData: any): Promise<{ summary: string; conclusion: string }> {
-    const prompt = `Generate a professional, publication-ready Third-Party Inspection (TPIA) report narrative for ADNOC / Intertek / NMDC standards.
+    const prompt = `Generate a professional, publication-ready Third-Party Inspection (TPIA) report narrative for ADNOC / Wood / NMDC / KTI / OCA Global standards.
 
 INSPECTION DETAILS:
+- Equipment / Material: ${inspectionData.materialDescription || 'Industrial Equipment / Piping / Valves'}
 - Vendor: ${inspectionData.vendor || 'Manufacturer'}
 - Location: ${inspectionData.location || 'Factory site'}
-- Inspection Date: ${inspectionData.inspectionDate || '12/10/2026'}
+- Inspection Date: ${inspectionData.inspectionDate || ''}
 - ITP Ref: ${inspectionData.itpNumber || 'Approved ITP'} Rev ${inspectionData.itpRevision || '0'}
-- Activities Attended: ${JSON.stringify(inspectionData.activities || ['Positive Material Identification (PMI)', 'Visual and Dimensional inspection'])}
-- Items Tested: ${inspectionData.items?.length || 0} items (Valve balls, valve seats, inserts)
-- Results: All items met project specifications and acceptance criteria with zero deviations.
+- RFI / Notification: ${inspectionData.notificationNo || ''}
+- Activities Attended (${(inspectionData.activities || []).length}): ${JSON.stringify(inspectionData.activities || [])}
+- Items Inspected (${inspectionData.items?.length || 0}): ${JSON.stringify((inspectionData.items || []).slice(0, 25))}
+- Recorded Test Results: ${JSON.stringify((inspectionData.results || []).slice(0, 20))}
+- Instruments Verified: ${JSON.stringify(inspectionData.instruments || [])}
+- Observations: ${JSON.stringify(inspectionData.observations || [])}
+- Supporting Docs Excerpts: ${JSON.stringify((inspectionData.documents || []).slice(0, 8))}
 
 REQUIREMENTS:
-1. Provide a "summary" structured chronologically by Day / Stage (e.g. Day 1: PMI test as per ITP Clause; Day 2: Visual and Dimensional inspection as per ITP Clause).
-2. Provide a concise, rigorous engineering "conclusion" confirming acceptance against specified ITP clauses.
-3. Return JSON:
+1. Format "summary" cleanly using the exact standard TPIA layout:
+   Conducted below activities as per the ITP
+                   1. <Equipment / System Description>
+   •\tITP  SL No <Clause> – <Activity Name>
+    <2-3 detailed technical verification sentences referencing ONLY actual evidenced codes/standards, drawings, report numbers, pressures, holding times, gauges, and outcomes from the data above — NEVER add unselected ITP clauses!>
+2. Provide a concise, authoritative engineering "conclusion" aligned with the disposition (${inspectionData.disposition || 'ACCEPTABLE'}) and whether it is a final release or stage release.
+3. Return PURE JSON:
 {
   "summary": "string",
   "conclusion": "string"
@@ -616,11 +880,7 @@ REQUIREMENTS:
       { type: 'OBJECT' }
     );
 
-    try {
-      const cleanJson = jsonText.replace(/^```json\s*/, '').replace(/```\s*$/, '').trim();
-      return JSON.parse(cleanJson);
-    } catch {
-      return JSON.parse(jsonText);
-    }
+    const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+    return JSON.parse(cleanJson);
   }
 }

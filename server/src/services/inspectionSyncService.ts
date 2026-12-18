@@ -1,5 +1,6 @@
 import fs from 'fs';
 import prisma from '../db/prisma';
+import { AIService } from './aiService';
 import { DocumentService } from './documentService';
 import { ReportService } from './reportService';
 
@@ -568,6 +569,424 @@ export async function syncItpToInspection(inspectionId: string, documentId: stri
     activitiesAdded,
     enrichedCount,
     itpNumber: extractedData.itpNumber || inspection.itpNumber,
+    inspection: updated,
+  };
+}
+
+function parseFlexibleDocDate(raw: any): Date | null {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  const dmy = s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/);
+  if (dmy) {
+    const d = new Date(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]));
+    return isNaN(d.getTime()) ? null : d;
+  }
+  const parsed = new Date(s);
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Full-inspection AI synthesis & validation across all uploaded documents (ITP, RFI, Offer List,
+ * Test Reports, Calibration Certs, Datasheets, Support Docs) and workspace records.
+ */
+export async function synthesizeInspectionWithAI(
+  inspectionId: string,
+  options?: { forceOverwriteSummary?: boolean }
+) {
+  const inspection = await prisma.inspection.findUnique({
+    where: { id: inspectionId },
+    include: {
+      project: true,
+      items: true,
+      activities: true,
+      results: { include: { item: true, activity: true } },
+      instruments: true,
+      attendees: true,
+      observations: true,
+      photos: {
+        orderBy: { sortOrder: 'asc' },
+        select: {
+          id: true,
+          category: true,
+          caption: true,
+          aiSuggestedCategory: true,
+          detectedTags: true,
+          ocrExtractedText: true,
+        },
+      },
+      documents: { include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } }, orderBy: { uploadedAt: 'desc' } },
+    },
+  });
+  if (!inspection) throw new SyncHttpError(404, 'Inspection not found');
+
+  // Include any project-level ITP / RFI / Offer / Support docs not directly tagged with inspectionId
+  const projDocs = await prisma.document.findMany({
+    where: {
+      projectId: inspection.projectId,
+      id: { notIn: inspection.documents.map(d => d.id) },
+    },
+    include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+    orderBy: { uploadedAt: 'desc' },
+    take: 12,
+  });
+
+  const allDocs = [...inspection.documents, ...projDocs];
+  const docSvc = new DocumentService();
+
+  // Process any unprocessed docs still present on disk before synthesizing
+  const preparedDocs: Array<{ id: string; documentType: string; originalFilename: string; extractedSummary: any; rawExcerpt: string }> = [];
+  for (const doc of allDocs) {
+    let parsedEx = parseStoredExtraction(doc);
+    let rawText = doc.extractions?.[0]?.rawText || '';
+
+    if ((!parsedEx || parsedEx.error) && doc.documentType !== 'INSPECTION_REPORT') {
+      const resolvedPath = docSvc.resolveDocumentPath(doc.storageKey);
+      if (fs.existsSync(resolvedPath)) {
+        try {
+          const proc = await docSvc.processDocument(doc.id, resolvedPath, doc.documentType);
+          parsedEx = proc.extractedData;
+          rawText = proc.rawText || rawText;
+          if (!parsedEx?.error) {
+            await prisma.document.update({ where: { id: doc.id }, data: { isVerified: true } }).catch(() => {});
+          }
+        } catch (err: any) {
+          console.warn(`[ai-synthesize] Skipped re-extract for ${doc.originalFilename}:`, err?.message);
+        }
+      }
+    }
+
+    if (doc.documentType === 'INSPECTION_REPORT') continue;
+    preparedDocs.push({
+      id: doc.id,
+      documentType: doc.documentType,
+      originalFilename: doc.originalFilename,
+      extractedSummary: parsedEx && !parsedEx.error ? parsedEx : {},
+      rawExcerpt: String(rawText || '').slice(0, 2500),
+    });
+  }
+
+  const aiService = new AIService();
+  let aiPayload: any = null;
+  let aiEnhanced = false;
+  const counts = {
+    metadataFilled: 0,
+    activitiesEnriched: 0,
+    resultsAdded: 0,
+    instrumentsAdded: 0,
+    attendeesAdded: 0,
+    observationsAdded: 0,
+  };
+  const validationWarnings: string[] = [];
+
+  if (aiService.isEnabled()) {
+    try {
+      aiPayload = await aiService.synthesizeFullInspection({
+        project: inspection.project,
+        inspection,
+        items: inspection.items || [],
+        activities: inspection.activities || [],
+        results: inspection.results || [],
+        instruments: inspection.instruments || [],
+        attendees: inspection.attendees || [],
+        observations: inspection.observations || [],
+        photos: inspection.photos || [],
+        documents: preparedDocs,
+      });
+      aiEnhanced = Boolean(aiPayload && typeof aiPayload === 'object');
+    } catch (aiErr: any) {
+      validationWarnings.push(`AI synthesis fallback notice: ${aiErr?.message || 'Gemini unavailable'}; used deterministic synthesis.`);
+    }
+  } else {
+    validationWarnings.push('GEMINI_API_KEY is not configured; using deterministic multi-document extraction.');
+  }
+
+  if (aiPayload) {
+    // 1. Metadata enrichment (only fill blank / placeholder values safely)
+    const meta = aiPayload.metadata || {};
+    const proj = inspection.project;
+    if (proj) {
+      const projPatch: any = {};
+      if (!proj.customerName && meta.customerName) projPatch.customerName = String(meta.customerName).trim();
+      if (!proj.epcContractor && meta.epcContractor) projPatch.epcContractor = String(meta.epcContractor).trim();
+      if (!proj.supplierName && meta.supplierName) projPatch.supplierName = String(meta.supplierName).trim();
+      if (!proj.poNumber && meta.poNumber) projPatch.poNumber = String(meta.poNumber).trim();
+      if (Object.keys(projPatch).length > 0) {
+        await prisma.project.update({ where: { id: proj.id }, data: projPatch }).catch(() => {});
+        counts.metadataFilled += Object.keys(projPatch).length;
+      }
+    }
+
+    const inspPatch: any = {};
+    if (!inspection.notificationNo && meta.notificationNo) inspPatch.notificationNo = String(meta.notificationNo).trim();
+    if (!inspection.itpNumber && meta.itpNumber) inspPatch.itpNumber = String(meta.itpNumber).trim();
+    if (!inspection.itpRevision && meta.itpRevision) inspPatch.itpRevision = String(meta.itpRevision).trim();
+    if (!inspection.location && meta.location) inspPatch.location = String(meta.location).trim();
+    if (!inspection.materialDescription && meta.materialDescription) inspPatch.materialDescription = String(meta.materialDescription).trim();
+    if (!inspection.inspectionDates && meta.inspectionDates) inspPatch.inspectionDates = String(meta.inspectionDates).trim();
+    if (meta.disposition && (!inspection.disposition || inspection.disposition === 'ACCEPTABLE')) {
+      const disp = String(meta.disposition).toUpperCase().trim();
+      if (['ACCEPTABLE', 'PARTIALLY_ACCEPTABLE', 'NOT_ACCEPTABLE'].includes(disp)) {
+        inspPatch.disposition = disp;
+      }
+    }
+
+    const rs = new ReportService();
+    const shouldReplaceSummary =
+      Boolean(options?.forceOverwriteSummary) ||
+      !inspection.summaryNarrative ||
+      inspection.summaryNarrative.trim().length < 20 ||
+      rs.isAutoSynthesizedSummary(inspection.summaryNarrative);
+
+    if (aiPayload.summaryNarrative && shouldReplaceSummary) {
+      inspPatch.summaryNarrative = String(aiPayload.summaryNarrative).trim();
+    }
+    if (Object.keys(inspPatch).length > 0) {
+      await prisma.inspection.update({ where: { id: inspectionId }, data: inspPatch }).catch(() => {});
+      counts.metadataFilled += Object.keys(inspPatch).length;
+    }
+
+    // 2. Enrich existing selected activities only (never add unselected ITP clauses)
+    for (const enr of Array.isArray(aiPayload.activityEnrichments) ? aiPayload.activityEnrichments : []) {
+      const clNorm = String(enr?.clauseNumber || '').replace(',', '.').trim();
+      if (!clNorm) continue;
+      const targetAct = (inspection.activities || []).find(
+        a => (a.clauseNumber || '').replace(',', '.').trim() === clNorm
+      );
+      if (!targetAct) continue;
+
+      const patch: any = {};
+      if (enr.acceptanceCriteria && targetAct.acceptanceCriteria?.startsWith('Conform to approved')) {
+        patch.acceptanceCriteria = String(enr.acceptanceCriteria).trim();
+      }
+      if (enr.interventionTPIA && !targetAct.interventionTPIA) {
+        patch.interventionTPIA = String(enr.interventionTPIA).trim();
+      }
+      if (enr.status && targetAct.status === 'PENDING' && ['ACCEPTABLE', 'IN_PROGRESS', 'NOT_ACCEPTABLE'].includes(String(enr.status).toUpperCase())) {
+        patch.status = String(enr.status).toUpperCase();
+      }
+      if (Object.keys(patch).length > 0) {
+        await prisma.inspectionActivity.update({ where: { id: targetAct.id }, data: patch }).catch(() => {});
+        counts.activitiesEnriched++;
+      }
+    }
+
+    // 3. Add discovered gauges / instruments (deduped by serialNumber)
+    const instCandidates: any[] = [...(Array.isArray(aiPayload.instruments) ? aiPayload.instruments : [])];
+    for (const tr of Array.isArray(aiPayload.testResults) ? aiPayload.testResults : []) {
+      if (tr?.gaugeSerialNumber) {
+        for (const sn of String(tr.gaugeSerialNumber).split(',').map((s: string) => s.trim()).filter(Boolean)) {
+          if (!instCandidates.some(i => String(i?.serialNumber || '').toLowerCase() === sn.toLowerCase())) {
+            instCandidates.push({
+              instrumentName: 'Pressure Gauge',
+              serialNumber: sn,
+              certificateNo: tr.reportNumber ? `Ref Report ${tr.reportNumber}` : '',
+              expiryDate: tr.gaugeCalDueDate || '',
+            });
+          }
+        }
+      }
+    }
+    for (const inst of instCandidates) {
+      const serial = String(inst?.serialNumber || '').trim();
+      if (!serial) continue;
+      if ((inspection.instruments || []).some(i => i.serialNumber.toLowerCase() === serial.toLowerCase())) continue;
+      const createdInst = await prisma.instrument.create({
+        data: {
+          projectId: inspection.projectId,
+          inspectionId,
+          instrumentName: String(inst?.instrumentName || 'Test Instrument').trim(),
+          serialNumber: serial,
+          certificateNo: inst?.certificateNo ? String(inst.certificateNo).trim() : null,
+          calibratedDate: parseFlexibleDocDate(inst?.calibratedDate),
+          expiryDate: parseFlexibleDocDate(inst?.expiryDate),
+        },
+      }).catch(() => null);
+      if (createdInst) {
+        inspection.instruments.push(createdInst);
+        counts.instrumentsAdded++;
+      }
+    }
+
+    // 4. Add discovered test results (deduped by [Report: ...] tag or clause+tag)
+    const existingRemarks = (inspection.results || []).map(r => String(r.remarks || '').toLowerCase());
+    for (const tr of Array.isArray(aiPayload.testResults) ? aiPayload.testResults : []) {
+      const repNo = String(tr?.reportNumber || '').trim();
+      if (repNo && existingRemarks.some(er => er.includes(`[report: ${repNo.toLowerCase()}]`))) continue;
+
+      const trClause = String(tr?.clauseNumber || '').replace(',', '.').trim();
+      const matchedAct = (inspection.activities || []).find(a => (a.clauseNumber || '').replace(',', '.').trim() === trClause)
+        || (inspection.activities || []).find(a => tr?.testType && a.activityName?.toLowerCase().includes(String(tr.testType).toLowerCase().split(' ')[0]))
+        || inspection.activities?.[0];
+      if (!matchedAct) continue;
+
+      const tagStr = String(tr?.tagNumber || '').trim();
+      let matchedItem = (inspection.items || []).find(it => tagStr && it.tagNumber?.toLowerCase().includes(tagStr.toLowerCase()))
+        || inspection.items?.[0];
+      if (!matchedItem && (tr?.itemDescription || tagStr)) {
+        const builtItem = buildInspectionItemData(
+          {
+            poItemNo: `'${(inspection.items?.length || 0) + 1}`,
+            tagNumber: tagStr || `ITEM-${(inspection.items?.length || 0) + 1}`,
+            itemName: String(tr?.itemDescription || tagStr).trim(),
+            orderedQty: 1,
+            presentedQty: 1,
+          },
+          inspectionId,
+          (inspection.items?.length || 0) + 1
+        );
+        const createdItem = builtItem
+          ? await prisma.inspectionItem.create({ data: builtItem }).catch(() => null)
+          : null;
+        if (createdItem) {
+          inspection.items.push(createdItem);
+          matchedItem = createdItem;
+        }
+      }
+      if (!matchedItem) continue;
+
+      const tagParts: string[] = [];
+      if (repNo) tagParts.push(`[Report: ${repNo}]`);
+      if (tr?.drawingNo) tagParts.push(`[Drg: ${tr.drawingNo}]`);
+      if (tr?.testingStandard) tagParts.push(`[Std: ${tr.testingStandard}]`);
+      if (tr?.gaugeSerialNumber) tagParts.push(`[Gauge: ${tr.gaugeSerialNumber}${tr.gaugeCalDueDate ? ` (Due: ${tr.gaugeCalDueDate})` : ''}]`);
+      const fullRemarks = `${tagParts.join(' ')} ${tr?.leakageObserved || tr?.remarks || ''}`.trim();
+
+      const duplicate = (inspection.results || []).some(r =>
+        r.activityId === matchedAct.id &&
+        r.itemId === matchedItem!.id &&
+        (repNo ? String(r.remarks || '').includes(repNo) : r.testPressure === (tr?.testPressure != null ? Number(tr.testPressure) : null))
+      );
+      if (duplicate) continue;
+
+      const createdRes = await prisma.inspectionResult.create({
+        data: {
+          inspectionId,
+          activityId: matchedAct.id,
+          itemId: matchedItem.id,
+          testMedium: tr?.testMedium ? String(tr.testMedium) : null,
+          testPressure: tr?.testPressure !== null && tr?.testPressure !== undefined && !isNaN(Number(tr.testPressure)) ? Number(tr.testPressure) : null,
+          pressureUnit: tr?.pressureUnit ? String(tr.pressureUnit) : null,
+          holdingTimeMin: tr?.holdingTimeMin !== null && tr?.holdingTimeMin !== undefined && !isNaN(Number(tr.holdingTimeMin)) ? Math.round(Number(tr.holdingTimeMin)) : null,
+          status: ['NOT_ACCEPTABLE', 'ON_HOLD'].includes(String(tr?.status || '').toUpperCase()) ? String(tr.status).toUpperCase() : 'ACCEPTABLE',
+          remarks: fullRemarks || null,
+        },
+      }).catch(() => null);
+      if (createdRes) {
+        counts.resultsAdded++;
+        if (repNo) existingRemarks.push(`[report: ${repNo.toLowerCase()}]`);
+      }
+    }
+
+    // 5. Add attendees & observations (deduped against exact schema fields)
+    for (const att of Array.isArray(aiPayload.attendees) ? aiPayload.attendees : []) {
+      const name = String(att?.name || att?.fullName || '').trim();
+      if (!name || name.length < 2) continue;
+      if ((inspection.attendees || []).some(a => a.name.toLowerCase() === name.toLowerCase())) continue;
+      const company = String(att?.company || att?.companyName || '').trim() || 'Representative';
+      const createdAtt = await prisma.attendee.create({
+        data: {
+          inspectionId,
+          name,
+          title: String(att?.title || att?.roleTitle || 'Inspector / Engineer').trim(),
+          company,
+          representedOrg: String(att?.representedOrg || company).trim(),
+          email: att?.email ? String(att.email).trim() : null,
+          phone: att?.phone ? String(att.phone).trim() : null,
+        },
+      }).catch(() => null);
+      if (createdAtt) {
+        inspection.attendees.push(createdAtt);
+        counts.attendeesAdded++;
+      }
+    }
+
+    for (const obs of Array.isArray(aiPayload.observations) ? aiPayload.observations : []) {
+      const comments = String(obs?.comments || obs?.description || '').trim();
+      if (!comments || comments.length < 8) continue;
+      if ((inspection.observations || []).some(o => o.comments.toLowerCase() === comments.toLowerCase())) continue;
+      const rawCrit = String(obs?.criticality || '').toUpperCase();
+      const createdObs = await prisma.observation.create({
+        data: {
+          inspectionId,
+          itemDescription: String(obs?.itemDescription || inspection.materialDescription || inspection.items?.[0]?.itemName || 'Inspected Equipment').trim(),
+          category: String(obs?.category || 'Testing & Documentation Verification').trim(),
+          subCategory: obs?.subCategory ? String(obs.subCategory).trim() : 'AI Document Audit',
+          comments,
+          obsType: String(obs?.obsType || '').toUpperCase() === 'NEGATIVE' ? 'NEGATIVE' : 'POSITIVE',
+          criticality: rawCrit === 'CRITICAL' ? 'CRITICAL' : 'NON_CRITICAL',
+        },
+      }).catch(() => null);
+      if (createdObs) {
+        inspection.observations.push(createdObs);
+        counts.observationsAdded++;
+      }
+    }
+
+    if (Array.isArray(aiPayload.validationWarnings)) {
+      for (const w of aiPayload.validationWarnings) {
+        if (w && !validationWarnings.includes(String(w))) validationWarnings.push(String(w));
+      }
+    }
+  } else {
+    // Deterministic fallback synthesis across extracted supporting docs when GEMINI_API_KEY is absent
+    const rs = new ReportService();
+    const shouldReplaceSummary =
+      Boolean(options?.forceOverwriteSummary) ||
+      !inspection.summaryNarrative ||
+      inspection.summaryNarrative.trim().length < 20 ||
+      rs.isAutoSynthesizedSummary(inspection.summaryNarrative);
+    if (shouldReplaceSummary) {
+      const synth = rs.synthesizeInspectionSummary(inspection, inspection.project);
+      await prisma.inspection.update({ where: { id: inspectionId }, data: { summaryNarrative: synth } }).catch(() => {});
+    }
+  }
+
+  const updated = await prisma.inspection.findUnique({
+    where: { id: inspectionId },
+    include: {
+      project: true,
+      rfiDocument: true,
+      itpDocument: true,
+      offerDocument: true,
+      items: true,
+      activities: true,
+      results: { include: { item: true, activity: true } },
+      attendees: true,
+      photos: {
+        orderBy: { sortOrder: 'asc' },
+        select: {
+          id: true,
+          inspectionId: true,
+          itemId: true,
+          activityId: true,
+          resultId: true,
+          storageKey: true,
+          thumbnailKey: true,
+          originalFilename: true,
+          category: true,
+          caption: true,
+          aiSuggestedCategory: true,
+          detectedTags: true,
+          ocrExtractedText: true,
+          confirmedByUser: true,
+          sortOrder: true,
+          uploadedAt: true,
+        },
+      },
+      observations: true,
+      instruments: true,
+      documents: { include: { extractions: { orderBy: { extractedAt: 'desc' } } }, orderBy: { uploadedAt: 'desc' } },
+    },
+  });
+
+  return {
+    success: true,
+    aiEnhanced,
+    summary: aiEnhanced
+      ? `AI synthesized full inspection across ${preparedDocs.length} document(s): enriched ${counts.activitiesEnriched} activities, added ${counts.resultsAdded} test result(s), ${counts.instrumentsAdded} gauge(s), ${counts.attendeesAdded} attendee(s), ${counts.observationsAdded} observation(s).`
+      : `Deterministic synthesis completed across ${preparedDocs.length} document(s).`,
+    counts,
+    validationWarnings,
     inspection: updated,
   };
 }

@@ -15,6 +15,7 @@ import {
   refreshAutoSummaryNarrative,
   syncRfiToInspection,
   syncItpToInspection,
+  synthesizeInspectionWithAI,
 } from '../services/inspectionSyncService';
 
 const router = Router();
@@ -217,7 +218,7 @@ router.put('/:id', async (req, res) => {
   }
 });
 
-// AUTOFILL inspection summary narrative from ITP, items, vendor and location
+// AUTOFILL inspection summary narrative from ITP, items, results, instruments, vendor and docs (AI-first)
 router.post('/:id/autofill-summary', async (req, res) => {
   try {
     const inspection = await prisma.inspection.findUnique({
@@ -226,23 +227,76 @@ router.post('/:id/autofill-summary', async (req, res) => {
         project: true,
         items: true,
         activities: true,
-        results: true,
+        results: { include: { item: true, activity: true } },
+        instruments: true,
+        observations: true,
+        documents: { include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } } },
         inspector: true,
       },
     });
     if (!inspection) return res.status(404).json({ error: 'Inspection not found' });
 
-    const reportService = new ReportService();
-    const summaryNarrative = reportService.synthesizeInspectionSummary(inspection, inspection.project);
+    const aiService = new AIService();
+    let summaryNarrative = '';
+    let aiEnhanced = false;
+
+    if (aiService.isEnabled()) {
+      try {
+        const aiOut = await aiService.generateExecutiveNarrative({
+          materialDescription: inspection.materialDescription || inspection.project?.projectName,
+          vendor: inspection.project?.supplierName,
+          location: inspection.location,
+          inspectionDate: inspection.inspectionDates || inspection.startDate,
+          itpNumber: inspection.itpNumber,
+          itpRevision: inspection.itpRevision,
+          notificationNo: inspection.notificationNo,
+          disposition: inspection.disposition,
+          activities: inspection.activities,
+          items: inspection.items,
+          results: inspection.results,
+          instruments: inspection.instruments,
+          observations: inspection.observations,
+          documents: (inspection.documents || []).map(d => ({
+            type: d.documentType,
+            name: d.originalFilename,
+            excerpt: (d.extractions?.[0]?.rawText || '').slice(0, 1200),
+          })),
+        });
+        if (aiOut?.summary && aiOut.summary.trim().length > 20) {
+          summaryNarrative = aiOut.summary.trim();
+          aiEnhanced = true;
+        }
+      } catch (aiErr: any) {
+        console.warn('[autofill-summary] AI fallback to deterministic:', aiErr?.message);
+      }
+    }
+
+    if (!summaryNarrative) {
+      const reportService = new ReportService();
+      summaryNarrative = reportService.synthesizeInspectionSummary(inspection, inspection.project);
+    }
 
     const updated = await prisma.inspection.update({
       where: { id: req.params.id },
       data: { summaryNarrative },
     });
 
-    res.json({ success: true, summaryNarrative: updated.summaryNarrative });
+    res.json({ success: true, summaryNarrative: updated.summaryNarrative, aiEnhanced });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// FULL AI INSPECTION SYNTHESIS & CROSS-DOCUMENT VALIDATION
+router.post('/:id/ai-synthesize', async (req, res) => {
+  try {
+    const inspectionId = req.params.id;
+    const forceOverwriteSummary = req.body?.forceOverwriteSummary !== false;
+    const result = await synthesizeInspectionWithAI(inspectionId, { forceOverwriteSummary });
+    res.json(result);
+  } catch (err: any) {
+    console.error('AI synthesize inspection error:', err);
+    res.status(err instanceof SyncHttpError ? err.statusCode : 500).json({ error: err.message });
   }
 });
 
