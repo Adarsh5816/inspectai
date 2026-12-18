@@ -83,10 +83,10 @@ export class AIService {
 
   constructor(config?: AIServiceConfig) {
     this.apiKey = config?.apiKey || process.env.GEMINI_API_KEY || '';
-    this.model = config?.model || process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
+    this.model = config?.model || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   }
 
-  private isEnabled(): boolean {
+  public isEnabled(): boolean {
     return Boolean(this.apiKey && this.apiKey.trim().length > 0);
   }
 
@@ -98,29 +98,47 @@ export class AIService {
       throw new Error('GEMINI_API_KEY is not configured.');
     }
 
-    const candidateModels = Array.from(new Set([
+    const hasBinaryInput = Array.isArray(contents) && contents.some((c: any) =>
+      Array.isArray(c?.parts) && c.parts.some((p: any) => Boolean(p?.inlineData))
+    );
+
+    const baseCandidates = Array.from(new Set([
       this.model,
+      'gemini-2.5-flash',
+      'gemini-2.0-flash',
+      'gemini-flash-latest',
+      'gemini-2.5-flash-lite',
+      'gemini-1.5-flash',
       'gemini-3-flash-preview',
-      'gemini-3.6-flash',
       'gemma-4-26b-a4b-it',
       'gemma-4-31b-it',
-      'gemini-flash-latest',
-      'gemini-3.1-flash-lite'
-    ]));
+    ].filter(Boolean)));
+
+    // Gemma models do not reliably support multimodal PDF/binary inlineData or structured JSON schemas
+    const candidateModels = hasBinaryInput
+      ? baseCandidates.filter(m => !m.toLowerCase().startsWith('gemma-'))
+      : baseCandidates;
+
     let lastError: Error | null = null;
 
     for (const modelToTry of candidateModels) {
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelToTry}:generateContent?key=${this.apiKey}`;
         const body: any = { contents };
-        if (systemInstruction) {
+        const isGemma = modelToTry.toLowerCase().startsWith('gemma-');
+        if (systemInstruction && !isGemma) {
           body.systemInstruction = { parts: [{ text: systemInstruction }] };
+        } else if (systemInstruction && isGemma && Array.isArray(contents) && contents[0]?.parts) {
+          body.contents = [
+            { ...contents[0], parts: [{ text: systemInstruction + '\n\n' }, ...contents[0].parts] },
+            ...contents.slice(1),
+          ];
         }
         const generationConfig: any = { temperature: 0.1 };
-        if (responseSchema && responseSchema.properties) {
+        if (responseSchema && responseSchema.properties && !isGemma) {
           generationConfig.responseMimeType = 'application/json';
           generationConfig.responseSchema = responseSchema;
-        } else if (responseSchema) {
+        } else if (responseSchema && !isGemma) {
           generationConfig.responseMimeType = 'application/json';
         }
         body.generationConfig = generationConfig;
@@ -133,23 +151,27 @@ export class AIService {
 
         if (!res.ok) {
           const errText = await res.text();
-          if (res.status === 503 || res.status === 404 || res.status === 429) {
-            console.warn(`Model ${modelToTry} returned ${res.status}, trying fallback model...`);
-            lastError = new Error(`Gemini API Error (${res.status}): ${errText}`);
-            continue;
+          if (res.status === 401 || res.status === 403) {
+            throw new Error(`Gemini API Key error (${res.status}): ${errText}`);
           }
-          throw new Error(`Gemini API Error (${res.status}): ${errText}`);
+          console.warn(`Model ${modelToTry} returned ${res.status}, trying fallback model...`);
+          lastError = new Error(`Gemini API Error (${res.status} on ${modelToTry}): ${errText}`);
+          continue;
         }
 
         const data: any = await res.json();
         const candidate = data.candidates?.[0];
         const text = candidate?.content?.parts?.[0]?.text;
         if (!text) {
-          throw new Error('Gemini API returned empty response.');
+          lastError = new Error(`Gemini API (${modelToTry}) returned empty response.`);
+          continue;
         }
         return text;
       } catch (err: any) {
         lastError = err;
+        if (String(err?.message || '').includes('Gemini API Key error')) {
+          throw err;
+        }
       }
     }
 

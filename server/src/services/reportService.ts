@@ -4111,8 +4111,79 @@ ${rowsXml}
     }
   }
 
+  /**
+   * Normalize legacy Word RTL (<w:bidiVisual/>) + position:absolute VML shapes in KTI headers
+   * (e.g. KTI Flash Inspection Report & KTI Timesheet header2.xml) into a clean LTR inline
+   * 5-column table so Word, LibreOffice PDF, and docx-preview browser preview align identically.
+   */
+  public normalizeKtiFloatingHeader(xml: string): string {
+    if (!xml.includes('position:absolute') || !xml.includes('<v:shape')) {
+      return xml;
+    }
+
+    // Only target tables with the KTI 5-logo VML Row-1 header pattern (has bidiVisual or split 2985+7497 header row with rId1..rId5)
+    const tblStart = xml.indexOf('<w:tbl>');
+    const firstTrEnd = xml.indexOf('</w:tr>', tblStart);
+    if (tblStart === -1 || firstTrEnd === -1) return xml;
+
+    const headerTop = xml.substring(tblStart, firstTrEnd + 7);
+    const hasKtiFiveLogos =
+      headerTop.includes('r:id="rId1"') &&
+      headerTop.includes('r:id="rId2"') &&
+      headerTop.includes('r:id="rId3"') &&
+      headerTop.includes('r:id="rId4"') &&
+      headerTop.includes('r:id="rId5"') &&
+      headerTop.includes('position:absolute');
+
+    if (!hasKtiFiveLogos) return xml;
+
+    const shapetypeMatch = headerTop.match(/<v:shapetype[\s\S]*?<\/v:shapetype>/);
+    const shapetypeXml = shapetypeMatch
+      ? shapetypeMatch[0]
+      : '<v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" o:preferrelative="t" path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f"><v:stroke joinstyle="miter"/><v:path o:extrusionok="f" gradientshapeok="t" o:connecttype="rect"/><o:lock v:ext="edit" aspectratio="t"/></v:shapetype>';
+
+    const buildLogoCell = (
+      colW: number,
+      jc: 'left' | 'center' | 'right',
+      shapeId: string,
+      rId: string,
+      wPt: string,
+      hPt: string,
+      includeShapeType = false
+    ) =>
+      `<w:tc><w:tcPr><w:tcW w:w="${colW}" w:type="dxa"/><w:tcBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/></w:tcBorders><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="${jc}"/></w:pPr><w:r><w:rPr><w:noProof/></w:rPr><w:pict>${includeShapeType ? shapetypeXml : ''}<v:shape id="${shapeId}" type="#_x0000_t75" style="width:${wPt};height:${hPt};visibility:visible"><v:imagedata r:id="${rId}" o:title=""/></v:shape></w:pict></w:r></w:p></w:tc>`;
+
+    const logoRowNestedTbl =
+      `<w:tbl>` +
+      `<w:tblPr><w:tblW w:w="10482" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr>` +
+      `<w:tblGrid><w:gridCol w:w="3400"/><w:gridCol w:w="960"/><w:gridCol w:w="1480"/><w:gridCol w:w="1340"/><w:gridCol w:w="3302"/></w:tblGrid>` +
+      `<w:tr><w:trPr><w:trHeight w:val="1440"/></w:trPr>` +
+      buildLogoCell(3400, 'left', 'Picture 2', 'rId4', '158pt', '62pt', true) +
+      buildLogoCell(960, 'center', 'Picture 5', 'rId1', '38.85pt', '35.45pt') +
+      buildLogoCell(1480, 'center', 'Picture 3', 'rId3', '62.1pt', '62.35pt') +
+      buildLogoCell(1340, 'center', 'Picture 4', 'rId2', '51.05pt', '21.55pt') +
+      buildLogoCell(3302, 'right', 'Picture 1', 'rId5', '153pt', '62.5pt') +
+      `</w:tr></w:tbl>`;
+
+    const normalizedRow1 =
+      `<w:tr><w:trPr><w:trHeight w:val="1530"/><w:jc w:val="center"/></w:trPr>` +
+      `<w:tc><w:tcPr><w:tcW w:w="10482" w:type="dxa"/><w:gridSpan w:val="3"/>` +
+      `<w:tcBorders><w:bottom w:val="single" w:sz="36" w:space="0" w:color="0070C0"/></w:tcBorders>` +
+      `<w:tcMar><w:top w:w="40" w:type="dxa"/><w:left w:w="60" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tcMar>` +
+      `<w:vAlign w:val="center"/></w:tcPr>` +
+      logoRowNestedTbl +
+      `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>` +
+      `</w:tc></w:tr>`;
+
+    const row1Start = xml.indexOf('<w:tr', tblStart);
+    if (row1Start === -1) return xml;
+
+    const tblHeadCleaned = xml.substring(tblStart, row1Start).replace(/<w:bidiVisual\s*\/>/g, '');
+    return xml.substring(0, tblStart) + tblHeadCleaned + normalizedRow1 + xml.substring(firstTrEnd + 7);
+  }
+
   private updateHeaderXml(xml: string, values: { reportNumber: string; reportDate: string; customerName: string; jobNo: string; rev?: string; poNumber?: string; vendorName?: string }): string {
-    let result = xml;
+    let result = this.normalizeKtiFloatingHeader(xml);
 
     function setCellAfter(labelRegex: RegExp, newValue: string) {
       const match = labelRegex.exec(result);
@@ -4730,6 +4801,15 @@ ${rowsXml}
     const xmlValidation = XMLValidator.validate(docXml);
     if (xmlValidation !== true) {
       throw new Error(`Generated timesheet XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
+    }
+
+    // Normalize any KTI floating/RTL VML header shapes so Preview, Word, and PDF render identically
+    for (const hdrFile of Object.keys(zip.files).filter(f => f.includes('header') && f.endsWith('.xml'))) {
+      const hdrXml = await zip.files[hdrFile].async('text');
+      const normalizedHdr = this.normalizeKtiFloatingHeader(hdrXml);
+      if (normalizedHdr !== hdrXml) {
+        zip.file(hdrFile, normalizedHdr);
+      }
     }
 
     zip.file('word/document.xml', docXml);

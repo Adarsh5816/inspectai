@@ -7,83 +7,18 @@ import { DocumentService } from '../services/documentService';
 import { AIService } from '../services/aiService';
 import { AccessControlService } from '../services/accessControlService';
 import { ReportService } from '../services/reportService';
+import {
+  SyncHttpError,
+  resolveInspectionItemTag,
+  parseItemQty,
+  buildInspectionItemData,
+  refreshAutoSummaryNarrative,
+  syncRfiToInspection,
+  syncItpToInspection,
+} from '../services/inspectionSyncService';
 
 const router = Router();
 const storageDir = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
-
-function resolveInspectionItemTag(item: any): string {
-  const raw =
-    item?.tagNumber ??
-    item?.tagNo ??
-    item?.tag_no ??
-    item?.tag ??
-    item?.equipmentTag ??
-    item?.tag_number ??
-    item?.serialNumber ??
-    item?.serialNo ??
-    item?.itemName ??
-    item?.description ??
-    item?.desc ??
-    '';
-  const cleaned = String(raw).trim();
-  return cleaned === '-' || cleaned === 'N/A' ? '' : cleaned;
-}
-
-function parseItemQty(val: any, fallback: number): number {
-  if (val === undefined || val === null || val === '') return fallback;
-  const n = Number(val);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function buildInspectionItemData(item: any, inspectionId: string, fallbackIndex = 1) {
-  const tagNumber = resolveInspectionItemTag(item);
-  if (!tagNumber) return null;
-  const qty = parseItemQty(item?.presentedQty ?? item?.orderedQty ?? item?.quantity ?? item?.qty, 1);
-  const orderedQty = parseItemQty(item?.orderedQty ?? item?.quantity ?? item?.qty, qty);
-  return {
-    inspectionId,
-    poItemNo: String(item?.poItemNo ?? item?.itemNo ?? item?.item_no ?? `'${fallbackIndex}`).trim() || `'${fallbackIndex}`,
-    tagNumber,
-    serialNumber: String(item?.serialNumber ?? item?.serialNo ?? item?.serial_no ?? '').trim(),
-    jobNo: String(item?.jobNo ?? '').trim(),
-    itemName: String(item?.itemName ?? item?.description ?? item?.desc ?? tagNumber).trim() || tagNumber,
-    valveSeries: item?.valveSeries !== undefined ? String(item.valveSeries || '').trim() : '',
-    sizeInch: item?.sizeInch !== undefined ? String(item.sizeInch || '').trim() : '',
-    rating: item?.rating !== undefined ? String(item.rating || '').trim() : '',
-    bodyMaterial: item?.bodyMaterial !== undefined ? String(item.bodyMaterial || '').trim() : '',
-    ...(item?.areaLocation !== undefined ? { areaLocation: String(item.areaLocation || '').trim() } : {}),
-    orderedQty,
-    presentedQty: qty,
-    acceptedThisVisit: parseItemQty(item?.acceptedThisVisit, qty),
-    acceptedToDate: parseItemQty(item?.acceptedToDate, qty),
-  };
-}
-
-/**
- * Re-synthesize summaryNarrative when it is empty or was auto-generated,
- * so Overview & Report always reflect the current selected activities.
- */
-async function refreshAutoSummaryNarrative(inspectionId: string) {
-  const insp = await prisma.inspection.findUnique({
-    where: { id: inspectionId },
-    include: {
-      project: true,
-      items: true,
-      activities: true,
-      results: true,
-    },
-  });
-  if (!insp) return;
-
-  const reportService = new ReportService();
-  if (!insp.summaryNarrative || reportService.isAutoSynthesizedSummary(insp.summaryNarrative)) {
-    const freshSummary = reportService.synthesizeInspectionSummary(insp, insp.project);
-    await prisma.inspection.update({
-      where: { id: inspectionId },
-      data: { summaryNarrative: freshSummary },
-    });
-  }
-}
 const docsDir = path.join(storageDir, 'documents');
 if (!fs.existsSync(docsDir)) fs.mkdirSync(docsDir, { recursive: true });
 
@@ -166,7 +101,7 @@ router.get('/:id', async (req, res) => {
         },
         observations: true,
         instruments: true,
-        documents: { include: { extractions: true }, orderBy: { uploadedAt: 'desc' } },
+        documents: { include: { extractions: { orderBy: { extractedAt: 'desc' } } }, orderBy: { uploadedAt: 'desc' } },
       },
     });
     if (!inspection) return res.status(404).json({ error: 'Inspection not found' });
@@ -237,57 +172,26 @@ router.post('/', async (req, res) => {
       }).catch(() => {});
     }
 
-    // Auto-pick existing Project ITP (if already uploaded to the project)
+    // Auto-pick existing Project ITP (if already uploaded to the project) and seed its activities
     let finalInspection: any = inspection;
     if (projectId) {
       try {
         const itpDoc = await prisma.document.findFirst({
           where: { projectId, documentType: 'ITP' },
-          include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
           orderBy: { uploadedAt: 'desc' },
         });
         if (itpDoc) {
-          let itpData: any = {};
-          if (itpDoc.extractions?.[0]?.extractedData) {
-            try { itpData = JSON.parse(itpDoc.extractions[0].extractedData); } catch {}
-          } else {
-            const docSvc = new DocumentService();
-            const proc = await docSvc.processDocument(itpDoc.id, path.resolve(itpDoc.storageKey), 'ITP');
-            itpData = proc?.extractedData || {};
-          }
-
-          const itpNo = itpData.itpNumber || itpData.docNo || '';
-          const itpRev = itpData.revision || itpData.itpRevision || '';
-          const matDesc = itpData.materialDescription || '';
-
-          finalInspection = await prisma.inspection.update({
+          await syncItpToInspection(inspection.id, itpDoc.id);
+          finalInspection = await prisma.inspection.findUnique({
             where: { id: inspection.id },
-            data: {
-              itpDocumentId: itpDoc.id,
-              ...(itpNo && { itpNumber: String(itpNo) }),
-              ...(itpRev && { itpRevision: String(itpRev) }),
-              ...(matDesc && !inspection.materialDescription && { materialDescription: String(matDesc) }),
-            },
             include: {
               project: true,
               itpDocument: true,
+              activities: true,
               inspector: { select: { id: true, fullName: true, email: true, role: true } },
-              documents: { include: { extractions: true } },
+              documents: { include: { extractions: { orderBy: { extractedAt: 'desc' } } } },
             },
           });
-
-          // Enrich empty Project stakeholder fields from ITP
-          const proj = finalInspection.project;
-          if (proj && (itpData.client || itpData.clientName || itpData.vendor || itpData.supplierName || itpData.contractor)) {
-            await prisma.project.update({
-              where: { id: projectId },
-              data: {
-                ...(!proj.customerName && (itpData.client || itpData.clientName) ? { customerName: String(itpData.client || itpData.clientName) } : {}),
-                ...(!proj.supplierName && (itpData.vendor || itpData.supplierName) ? { supplierName: String(itpData.vendor || itpData.supplierName) } : {}),
-                ...(!proj.epcContractor && itpData.contractor ? { epcContractor: String(itpData.contractor) } : {}),
-              },
-            }).catch(() => {});
-          }
         }
       } catch (itpErr) {
         console.warn('[POST /inspections] Auto-pick project ITP notice:', itpErr);
@@ -547,294 +451,20 @@ router.post('/:id/import-rfi', async (req, res) => {
   try {
     const { documentId } = req.body;
     const inspectionId = req.params.id;
-
-    const inspection = await prisma.inspection.findUnique({
-      where: { id: inspectionId },
-      include: { items: true, activities: true },
-    });
-    if (!inspection) return res.status(404).json({ error: 'Inspection not found' });
-
-    const document = await prisma.document.findUnique({
-      where: { id: documentId },
-      include: { extractions: true },
-    });
-    if (!document) return res.status(404).json({ error: 'Document not found' });
-
-    // Always process with latest parser to guarantee fresh, clean extraction
-    const docSvc = new DocumentService();
-    const result = await docSvc.processDocument(document.id, path.resolve(document.storageKey), 'RFI');
-    const extractedData = result.extractedData;
-
-    let itemsAdded = 0;
-    let activitiesAdded = 0;
-
-    // 1. Add Items (strictly from RFI, or fall back to linked Offer List if no material details in RFI)
-    let itemsToProcess = extractedData.items || [];
-    const rfiHasNoDetails = extractedData.rfiHasNoDetails || itemsToProcess.length === 0 || itemsToProcess.some((i: any) => i.isPlaceholder);
-
-    let linkedOfferDocId = inspection.offerDocumentId;
-    if (rfiHasNoDetails && !linkedOfferDocId) {
-      // Find an offer list in the same project if not yet linked
-      const projOfferDoc = await prisma.document.findFirst({
-        where: {
-          projectId: inspection.projectId,
-          documentType: { in: ['OFFER_LIST', 'OFFER_LETTER'] },
-        },
-        orderBy: { uploadedAt: 'desc' },
-      });
-      if (projOfferDoc) {
-        linkedOfferDocId = projOfferDoc.id;
-      }
-    }
-
-    if (rfiHasNoDetails && linkedOfferDocId) {
-      // Clause: If no material details available in RFI, pick up from linked Offer List!
-      try {
-        const offerDoc = await prisma.document.findUnique({ where: { id: linkedOfferDocId } });
-        if (offerDoc) {
-          const offerExt = await docSvc.extractTextFromFile(path.resolve(offerDoc.storageKey));
-          const parsedOffer = docSvc.parseOfferList(offerExt.rawText, [], [], offerExt.tables || []);
-          if (parsedOffer.newItems && parsedOffer.newItems.length > 0) {
-            itemsToProcess = parsedOffer.newItems;
-            console.log(`[import-rfi] Auto-fallback to Offer List: picked up ${parsedOffer.newItems.length} items from ${offerDoc.originalFilename}.`);
-            
-            // Auto link offerDocId if not linked
-            if (!inspection.offerDocumentId) {
-              await prisma.inspection.update({
-                where: { id: inspectionId },
-                data: { offerDocumentId: linkedOfferDocId },
-              });
-            }
-
-            // Also enrich project if offer list has customer / supplier details
-            if (parsedOffer.customerName || parsedOffer.poNumber || parsedOffer.supplierName) {
-              await prisma.project.update({
-                where: { id: inspection.projectId },
-                data: {
-                  ...(parsedOffer.customerName && { customerName: parsedOffer.customerName }),
-                  ...(parsedOffer.poNumber && { poNumber: parsedOffer.poNumber }),
-                  ...(parsedOffer.supplierName && { supplierName: parsedOffer.supplierName }),
-                },
-              }).catch(() => {});
-            }
-          }
-        }
-      } catch (err) {
-        console.warn('Could not auto-fetch offer list items in import-rfi:', err);
-      }
-    }
-
-    if (itemsToProcess && Array.isArray(itemsToProcess) && itemsToProcess.length > 0) {
-      let itemIdx = 0;
-      for (const item of itemsToProcess) {
-        itemIdx++;
-        const itemData = buildInspectionItemData(item, inspectionId, itemIdx);
-        if (!itemData) continue;
-        const existing = inspection.items.find(i => i.tagNumber === itemData.tagNumber || (itemData.serialNumber && i.serialNumber === itemData.serialNumber));
-        if (!existing) {
-          const created = await prisma.inspectionItem.create({ data: itemData });
-          inspection.items.push(created);
-          itemsAdded++;
-        }
-      }
-    }
-
-    // 2. Add Activities (strictly as per RFI!)
-    const rawActs = extractedData.activities || extractedData.activities_requested || [];
-    const normalizedActivities = Array.isArray(rawActs)
-      ? rawActs
-          .map((a: any, idx: number) => {
-            const rawClause = (a.clauseNumber || a.clause || a.itp_step_no || a.step || a.clause_no || `Scope-${idx + 1}`).toString().replace(',', '.').trim();
-            let rawName = (a.activityName || a.activity || a.description || a.desc || a.name || '').toString().trim();
-            // Clean up rawName: remove trailing tabs, numbers, and dates
-            rawName = rawName.split('\t')[0].trim();
-            rawName = rawName.replace(/^P\.O\.\s*item\(s\):?\s*/i, '').trim();
-            return {
-              clauseNumber: rawClause,
-              activityName: rawName,
-              acceptanceCriteria: a.acceptanceCriteria || a.acceptance_criteria || 'Conform to approved ITP & project specifications',
-              interventionTPIA: a.interventionTPIA || a.interventionPoint || a.intervention || 'W',
-              isMandatoryInRFI: true,
-            };
-          })
-          .filter((a: any) => {
-            if (a.activityName.length < 3) return false;
-            if (a.clauseNumber === '3.2') return false;
-            if (/^\d{2}\.\d{4}$/.test(a.clauseNumber)) return false; // filters out dates like 02.2026
-            if (a.activityName.toLowerCase().startsWith('p.o. item')) return false;
-            return true;
-          })
-      : [];
-
-    if (normalizedActivities.length > 0) {
-      for (const act of normalizedActivities) {
-        const clause = act.clauseNumber;
-        const name = act.activityName || `Clause ${clause}`;
-        if (!clause) continue;
-
-        const existing = await prisma.inspectionActivity.findFirst({
-          where: {
-            inspectionId,
-            clauseNumber: clause,
-          },
-        });
-
-        if (!existing) {
-          await prisma.inspectionActivity.create({
-            data: {
-              inspectionId,
-              clauseNumber: clause,
-              activityName: name,
-              acceptanceCriteria: act.acceptanceCriteria || 'Conform to approved ITP & project specifications',
-              interventionTPIA: act.interventionTPIA || 'W',
-              status: 'PENDING',
-              isMandatoryInRFI: true,
-            },
-          });
-          activitiesAdded++;
-        } else {
-          await prisma.inspectionActivity.update({
-            where: { id: existing.id },
-            data: {
-              activityName: name || existing.activityName,
-              acceptanceCriteria: act.acceptanceCriteria || existing.acceptanceCriteria,
-              interventionTPIA: act.interventionTPIA || existing.interventionTPIA || 'W',
-              isMandatoryInRFI: true,
-            },
-          });
-          activitiesAdded++;
-        }
-      }
-
-      // If an ITP document is already linked, immediately enrich the RFI activities with criteria from the ITP!
-      if (inspection.itpDocumentId) {
-        try {
-          const itpDoc = await prisma.document.findUnique({
-            where: { id: inspection.itpDocumentId },
-            include: { extractions: true },
-          });
-          if (itpDoc && itpDoc.extractions && itpDoc.extractions.length > 0) {
-            const itpData = JSON.parse(itpDoc.extractions[0].extractedData);
-            const clauses = itpData.clauses || itpData.activities || [];
-            const currentActs = await prisma.inspectionActivity.findMany({ where: { inspectionId } });
-            for (const cAct of currentActs) {
-              const cNorm = (cAct.clauseNumber || '').replace(',', '.').trim();
-              const cName = (cAct.activityName || '').toLowerCase();
-              const match = clauses.find((c: any) => {
-                const num = (c.clauseNumber || '').replace(',', '.').trim();
-                const desc = (c.activityDescription || '').toLowerCase();
-                return num === cNorm || (cName.includes('visual') && (num === '19.9' || num === '19.5' || desc.includes('visual'))) || (cName.includes('pmi') && (num === '19.6' || num === '19.61' || desc.includes('pmi')));
-              });
-              if (match) {
-                await prisma.inspectionActivity.update({
-                  where: { id: cAct.id },
-                  data: {
-                    acceptanceCriteria: match.acceptanceCriteria || match.referenceDocument || cAct.acceptanceCriteria,
-                    interventionTPIA: match.interventionTPIA || cAct.interventionTPIA || 'W',
-                  },
-                });
-              }
-            }
-          }
-        } catch (e) {
-          console.warn('Could not auto-enrich RFI activities with ITP:', e);
-        }
-      }
-    }
-
-    // Determine effective report number and inspection start date
-    const shouldUpdateReportNum = extractedData.rfiNumber && (!inspection.reportNumber || inspection.reportNumber === '001' || inspection.reportNumber.startsWith('IR-001') || inspection.reportNumber.startsWith('001'));
-    let newStartDate = inspection.startDate;
-    const rawDate = extractedData.inspectionDates || extractedData.inspectionDate;
-    if (rawDate) {
-      const match = rawDate.match(/(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})/);
-      if (match) {
-        const d = parseInt(match[1], 10);
-        const m = parseInt(match[2], 10) - 1;
-        const y = parseInt(match[3], 10) < 100 ? 2000 + parseInt(match[3], 10) : parseInt(match[3], 10);
-        const parsed = new Date(y, m, d);
-        if (!isNaN(parsed.getTime())) {
-          newStartDate = parsed;
-        }
-      }
-    }
-
-    // Merge RFI number into notificationNo
-    let combinedNotificationNo = inspection.notificationNo || '';
-    if (extractedData.rfiNumber) {
-      const existing = (combinedNotificationNo || '').split(/[,&]/).map(s => s.trim().toLowerCase());
-      if (!existing.includes(extractedData.rfiNumber.trim().toLowerCase())) {
-        combinedNotificationNo = combinedNotificationNo ? `${combinedNotificationNo}, ${extractedData.rfiNumber.trim()}` : extractedData.rfiNumber.trim();
-      }
-    }
-
-    // Ensure document is linked to this inspection
-    await prisma.document.update({
-      where: { id: document.id },
-      data: { inspectionId },
-    }).catch(() => {});
-
-    // Link RFI document and update Inspection metadata
-    await prisma.inspection.update({
-      where: { id: inspectionId },
-      data: {
-        ...(inspection.rfiDocumentId ? {} : { rfiDocumentId: document.id }),
-        location: extractedData.inspectionLocation || inspection.location,
-        ...(shouldUpdateReportNum && { reportNumber: extractedData.rfiNumber }),
-        notificationNo: combinedNotificationNo,
-        ...(newStartDate && { startDate: newStartDate }),
-        ...(extractedData.inspectionDates && { inspectionDates: extractedData.inspectionDates }),
-        ...(extractedData.itpReference && { itpNumber: extractedData.itpReference }),
-        ...(extractedData.itpRevision && { itpRevision: extractedData.itpRevision }),
-        ...(extractedData.materialDescription && { materialDescription: extractedData.materialDescription }),
-      },
-    });
-
-    // Update parent Project details from RFI
-    if (extractedData.projectName || extractedData.projectNumber || extractedData.poNumber || extractedData.supplierName || extractedData.clientName || extractedData.customerName || extractedData.contractorName || extractedData.contactPerson) {
-      try {
-        await prisma.project.update({
-          where: { id: inspection.projectId },
-          data: {
-            ...(extractedData.projectName && { projectName: extractedData.projectName }),
-            ...(extractedData.projectNumber && { projectNumber: extractedData.projectNumber }),
-            ...(extractedData.poNumber && { poNumber: extractedData.poNumber }),
-            ...((extractedData.clientName || extractedData.customerName) && { customerName: extractedData.clientName || extractedData.customerName }),
-            ...((extractedData.contractorName || extractedData.epcContractor) && { epcContractor: extractedData.contractorName || extractedData.epcContractor }),
-            ...((extractedData.supplierName || extractedData.vendorName) && { supplierName: extractedData.supplierName || extractedData.vendorName }),
-            ...(extractedData.contactPerson && { contactPerson: extractedData.contactPerson }),
-            ...(extractedData.inspectionLocation && { supplierAddress: extractedData.inspectionLocation }),
-          },
-        });
-      } catch (e) {
-        console.warn('Could not update project details:', e);
-      }
-    }
-
-    await refreshAutoSummaryNarrative(inspectionId).catch(() => {});
-
-    const updated = await prisma.inspection.findUnique({
-      where: { id: inspectionId },
-      include: {
-        project: true,
-        items: true,
-        activities: true,
-        results: { include: { item: true, activity: true } },
-        attendees: true,
-        photos: true,
-      },
-    });
+    const { itemsAdded, activitiesAdded, inspection } = await syncRfiToInspection(inspectionId, documentId);
 
     res.json({
       success: true,
-      message: `Successfully imported ${activitiesAdded} activities and ${itemsAdded} items from RFI.`,
+      message: activitiesAdded > 0 || itemsAdded > 0
+        ? `Successfully imported ${activitiesAdded} activities and ${itemsAdded} items from RFI.`
+        : 'RFI linked and metadata updated. Note: no distinct activity lines were detected inside this RFI PDF.',
       itemsAdded,
       activitiesAdded,
-      inspection: updated,
+      inspection,
     });
   } catch (err: any) {
     console.error('Import RFI error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(err instanceof SyncHttpError ? err.statusCode : 500).json({ error: err.message });
   }
 });
 
@@ -843,252 +473,23 @@ router.post('/:id/import-itp', async (req, res) => {
   try {
     const { documentId } = req.body;
     const inspectionId = req.params.id;
-
-    const inspection = await prisma.inspection.findUnique({
-      where: { id: inspectionId },
-      include: { activities: true },
-    });
-    if (!inspection) return res.status(404).json({ error: 'Inspection not found' });
-
-    const document = await prisma.document.findUnique({
-      where: { id: documentId },
-      include: { extractions: true },
-    });
-    if (!document) return res.status(404).json({ error: 'ITP Document not found' });
-
-    let extractedData: any = {};
-    if (document.extractions && document.extractions.length > 0) {
-      try {
-        extractedData = JSON.parse(document.extractions[0].extractedData);
-      } catch {
-        extractedData = {};
-      }
-    }
-
-    if (!extractedData.clauses || extractedData.clauses.length === 0) {
-      const docSvc = new DocumentService();
-      const result = await docSvc.processDocument(document.id, path.resolve(document.storageKey), 'ITP');
-      extractedData = result.extractedData;
-    }
-
-    // Helper to find matching ITP clause for an activity
-    const findMatchingClause = (act: any, clauses: any[]) => {
-      const actClause = (act.clauseNumber || '').replace(',', '.').trim();
-      const actName = (act.activityName || '').toLowerCase().trim();
-
-      // Exact clause match
-      let found = clauses.find((c: any) => (c.clauseNumber || '').replace(',', '.').trim() === actClause);
-      if (found) return found;
-
-      // Match by keyword for standard inspection disciplines
-      if (actName.includes('visual') || actName.includes('dimension')) {
-        found = clauses.find((c: any) => {
-          const num = (c.clauseNumber || '').replace(',', '.').trim();
-          const desc = (c.activityDescription || '').toLowerCase();
-          return num === '19.9' || num === '19.5' || desc.includes('visual') || desc.includes('dimensional');
-        });
-        if (found) return found;
-      }
-
-      if (actName.includes('pmi') || actName.includes('positive material')) {
-        found = clauses.find((c: any) => {
-          const num = (c.clauseNumber || '').replace(',', '.').trim();
-          const desc = (c.activityDescription || '').toLowerCase();
-          return num === '19.6' || num === '19.61' || desc.includes('pmi') || desc.includes('positive material');
-        });
-        if (found) return found;
-      }
-
-      // Residual magnetism check
-      if (actName.includes('magnetism') || actName.includes('residual')) {
-        found = clauses.find((c: any) => {
-          const desc = (c.activityDescription || c.activityName || '').toLowerCase();
-          return desc.includes('magnetism') || desc.includes('residual');
-        });
-        if (found) return found;
-      }
-
-      // Ferrite check
-      if (actName.includes('ferrite')) {
-        found = clauses.find((c: any) => {
-          const desc = (c.activityDescription || c.activityName || '').toLowerCase();
-          return desc.includes('ferrite');
-        });
-        if (found) return found;
-      }
-
-      // Hardness test
-      if (actName.includes('hardness')) {
-        found = clauses.find((c: any) => {
-          const desc = (c.activityDescription || c.activityName || '').toLowerCase();
-          return desc.includes('hardness');
-        });
-        if (found) return found;
-      }
-
-      // Dynamic Balancing
-      if (actName.includes('balanc')) {
-        found = clauses.find((c: any) => {
-          const desc = (c.activityDescription || c.activityName || '').toLowerCase();
-          return desc.includes('balanc');
-        });
-        if (found) return found;
-      }
-
-      // Overspeed test
-      if (actName.includes('overspeed') || actName.includes('over speed')) {
-        found = clauses.find((c: any) => {
-          const desc = (c.activityDescription || c.activityName || '').toLowerCase();
-          return desc.includes('overspeed') || desc.includes('over speed');
-        });
-        if (found) return found;
-      }
-
-      // Hydrostatic / Pressure test
-      if (actName.includes('hydro') || actName.includes('pressure test')) {
-        found = clauses.find((c: any) => {
-          const desc = (c.activityDescription || c.activityName || '').toLowerCase();
-          return desc.includes('hydro') || desc.includes('pressure test');
-        });
-        if (found) return found;
-      }
-
-      // Painting / Coating / DFT
-      if (actName.includes('paint') || actName.includes('coating') || actName.includes('dft')) {
-        found = clauses.find((c: any) => {
-          const desc = (c.activityDescription || c.activityName || '').toLowerCase();
-          return desc.includes('paint') || desc.includes('coating') || desc.includes('dft');
-        });
-        if (found) return found;
-      }
-
-      // General word overlap match
-      const actWords = actName.split(/[\s,/-]+/).filter((w: string) => w.length > 3 && !['test', 'inspection', 'check', 'clause'].includes(w));
-      if (actWords.length > 0) {
-        let bestMatch: any = null;
-        let maxOverlap = 0;
-        for (const c of clauses) {
-          const cText = `${c.activityDescription || ''} ${c.activityName || ''}`.toLowerCase();
-          const overlap = actWords.filter((w: string) => cText.includes(w)).length;
-          if (overlap > maxOverlap) {
-            maxOverlap = overlap;
-            bestMatch = c;
-          }
-        }
-        if (maxOverlap >= 1 && bestMatch) {
-          return bestMatch;
-        }
-      }
-
-      return null;
-    };
-
-    let enrichedCount = 0;
-    let activitiesAdded = 0;
-    const itpClauses = extractedData.clauses || extractedData.activities || [];
-
-    // CRITICAL USER CLAUSE:
-    // "The activites should be picked from RFI and other details like the sope, documents used all this info should be from ITP bacuse ITP will have all the activites. Engineers would need only the activites as per RFI"
-    if (inspection.activities && inspection.activities.length > 0) {
-      // Enrich ONLY the existing RFI activities with ITP reference documents, acceptance criteria, and intervention points!
-      for (const act of inspection.activities) {
-        const match = findMatchingClause(act, itpClauses);
-        if (match) {
-          const matchClause = (match.clauseNumber || match.clause || '').toString().trim();
-          const shouldUpdateClause = matchClause && (
-            act.clauseNumber.startsWith('Scope-') ||
-            act.clauseNumber.startsWith('Act-') ||
-            act.clauseNumber === '001' ||
-            /^\d{2}\.\d{4}$/.test(act.clauseNumber)
-          );
-          await prisma.inspectionActivity.update({
-            where: { id: act.id },
-            data: {
-              ...(shouldUpdateClause && { clauseNumber: matchClause }),
-              acceptanceCriteria: match.acceptanceCriteria || match.referenceDocument || act.acceptanceCriteria,
-              interventionTPIA: match.interventionTPIA || act.interventionTPIA || 'W',
-            },
-          });
-          enrichedCount++;
-        }
-      }
-    } else {
-      // If inspection had NO activities at all, import from ITP
-      if (Array.isArray(itpClauses)) {
-        for (const c of itpClauses) {
-          const clauseNum = (c.clauseNumber || c.clause || '').replace(',', '.').trim();
-          const name = c.activityDescription || c.activityName || c.name || '';
-          if (!clauseNum) continue;
-
-          await prisma.inspectionActivity.create({
-            data: {
-              inspectionId,
-              clauseNumber: clauseNum,
-              activityName: name || `Clause ${clauseNum}`,
-              acceptanceCriteria: c.acceptanceCriteria || 'Conform to approved ITP & project specifications',
-              interventionTPIA: c.interventionTPIA || 'W',
-              status: 'PENDING',
-            },
-          });
-          activitiesAdded++;
-        }
-      }
-    }
-
-    // Link ITP document, update itpNumber, and store applicable standards/drawings
-    const stdsJson = extractedData.standards && extractedData.standards.length > 0 ? JSON.stringify(extractedData.standards) : undefined;
-    const dwgsJson = extractedData.drawings && extractedData.drawings.length > 0 ? JSON.stringify(extractedData.drawings) : undefined;
-
-    await prisma.document.update({
-      where: { id: document.id },
-      data: { inspectionId },
-    }).catch(() => {});
-
-    await prisma.inspection.update({
-      where: { id: inspectionId },
-      data: {
-        itpDocumentId: document.id,
-        ...(extractedData.itpNumber && { itpNumber: extractedData.itpNumber }),
-        ...(extractedData.revision && { itpRevision: extractedData.revision }),
-        ...(stdsJson && { applicableStandards: stdsJson }),
-        ...(dwgsJson && { applicableDrawings: dwgsJson }),
-      },
-    });
-
-    if (extractedData.clientName || extractedData.customerName || extractedData.contractorName || extractedData.supplier) {
-      await prisma.project.update({
-        where: { id: inspection.projectId },
-        data: {
-          ...((extractedData.clientName || extractedData.customerName) && { customerName: extractedData.clientName || extractedData.customerName }),
-          ...((extractedData.contractorName || extractedData.epcContractor) && { epcContractor: extractedData.contractorName || extractedData.epcContractor }),
-          ...((extractedData.supplier || extractedData.supplierName) && { supplierName: extractedData.supplier || extractedData.supplierName }),
-        },
-      }).catch(() => {});
-    }
-
-    await refreshAutoSummaryNarrative(inspectionId).catch(() => {});
-
-    const updated = await prisma.inspection.findUnique({
-      where: { id: inspectionId },
-      include: {
-        activities: true,
-        itpDocument: true,
-      },
-    });
+    const { activitiesAdded, enrichedCount, itpNumber, inspection } = await syncItpToInspection(inspectionId, documentId);
 
     res.json({
       success: true,
       message: enrichedCount > 0
         ? `Successfully enriched ${enrichedCount} RFI activities with ITP reference documents, acceptance criteria, and intervention points. (Only RFI activities retained as per inspection scope).`
-        : `Successfully imported ${activitiesAdded} activities from ITP.`,
+        : activitiesAdded > 0
+          ? `Successfully imported ${activitiesAdded} activities from ITP.`
+          : 'ITP linked and metadata updated, but no activity clauses were extracted from this file.',
       activitiesAdded,
       enrichedCount,
-      itpNumber: extractedData.itpNumber || inspection.itpNumber,
-      inspection: updated,
+      itpNumber,
+      inspection,
     });
   } catch (err: any) {
     console.error('Import ITP error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(err instanceof SyncHttpError ? err.statusCode : 500).json({ error: err.message });
   }
 });
 
@@ -1129,108 +530,24 @@ router.post('/:id/upload-doc', upload.single('file'), async (req, res) => {
       },
     });
 
-    const docService = new DocumentService();
-    const extractionResult = await docService.processDocument(document.id, path.resolve(document.storageKey), document.documentType);
-    await prisma.document.update({ where: { id: document.id }, data: { isVerified: true } });
-
-    // If RFI, automatically trigger import
+    let extractionResult: any = null;
     if (documentType === 'RFI') {
-      const extractedData = extractionResult.extractedData || {};
-      let itemsToProcess = extractedData.items || [];
-      if (itemsToProcess && Array.isArray(itemsToProcess) && itemsToProcess.length > 0) {
-        let itemIdx = 0;
-        for (const item of itemsToProcess) {
-          itemIdx++;
-          const itemData = buildInspectionItemData(item, inspection.id, itemIdx);
-          if (!itemData) continue;
-          const existingItem = await prisma.inspectionItem.findFirst({
-            where: {
-              inspectionId: inspection.id,
-              OR: [{ tagNumber: itemData.tagNumber }, ...(itemData.serialNumber ? [{ serialNumber: itemData.serialNumber }] : [])],
-            },
-          });
-          if (!existingItem) {
-            await prisma.inspectionItem.create({ data: itemData });
-          }
-        }
-      }
-
-      // Add activities
-      const rawActs = extractedData.activities || extractedData.activities_requested || [];
-      if (Array.isArray(rawActs) && rawActs.length > 0) {
-        for (let idx = 0; idx < rawActs.length; idx++) {
-          const a = rawActs[idx];
-          const rawClause = (a.clauseNumber || a.clause || a.itp_step_no || a.step || a.clause_no || `Scope-${idx + 1}`).toString().replace(',', '.').trim();
-          let rawName = (a.activityName || a.activity || a.description || a.desc || a.name || '').toString().trim();
-          rawName = rawName.split('\t')[0].trim();
-          rawName = rawName.replace(/^P\.O\.\s*item\(s\):?\s*/i, '').trim();
-          if (!rawClause || rawName.length < 3 || rawClause === '3.2' || /^\d{2}\.\d{4}$/.test(rawClause)) continue;
-
-          const existingAct = await prisma.inspectionActivity.findFirst({
-            where: { inspectionId: inspection.id, clauseNumber: rawClause },
-          });
-          if (!existingAct) {
-            await prisma.inspectionActivity.create({
-              data: {
-                inspectionId: inspection.id,
-                clauseNumber: rawClause,
-                activityName: rawName,
-                acceptanceCriteria: a.acceptanceCriteria || a.acceptance_criteria || 'Conform to approved ITP & project specifications',
-                interventionTPIA: a.interventionTPIA || 'W',
-                status: 'PENDING',
-                isMandatoryInRFI: true,
-              },
-            });
-          }
-        }
-      }
-
-      // Update RFI numbers into notificationNo
-      let combinedNotice = inspection.notificationNo || '';
-      if (extractedData.rfiNumber) {
-        const existingNotices = (combinedNotice || '').split(/[,&]/).map(s => s.trim().toLowerCase());
-        if (!existingNotices.includes(extractedData.rfiNumber.trim().toLowerCase())) {
-          combinedNotice = combinedNotice ? `${combinedNotice}, ${extractedData.rfiNumber.trim()}` : extractedData.rfiNumber.trim();
-        }
-      }
-
-      await prisma.inspection.update({
-        where: { id: inspection.id },
-        data: {
-          ...(inspection.rfiDocumentId ? {} : { rfiDocumentId: document.id }),
-          location: extractedData.inspectionLocation || inspection.location,
-          notificationNo: combinedNotice,
-          ...(extractedData.materialDescription && { materialDescription: extractedData.materialDescription }),
-        },
-      });
+      const synced = await syncRfiToInspection(inspection.id, document.id);
+      extractionResult = { activitiesAdded: synced.activitiesAdded, itemsAdded: synced.itemsAdded };
     } else if (documentType === 'ITP') {
-      const extractedData = extractionResult.extractedData || {};
-      const clauses = extractedData.clauses || [];
-      if (Array.isArray(clauses) && clauses.length > 0) {
-        const currentActivities = await prisma.inspectionActivity.findMany({ where: { inspectionId: inspection.id } });
-        for (const cAct of currentActivities) {
-          const cNorm = (cAct.clauseNumber || '').replace(',', '.').trim();
-          const match = clauses.find((c: any) => (c.clauseNumber || '').replace(',', '.').trim() === cNorm);
-          if (match) {
-            await prisma.inspectionActivity.update({
-              where: { id: cAct.id },
-              data: {
-                acceptanceCriteria: match.acceptanceCriteria || match.referenceDocument || cAct.acceptanceCriteria,
-                interventionTPIA: match.interventionTPIA || cAct.interventionTPIA || 'W',
-              },
-            });
-          }
-        }
+      const synced = await syncItpToInspection(inspection.id, document.id);
+      extractionResult = { activitiesAdded: synced.activitiesAdded, enrichedCount: synced.enrichedCount };
+    } else {
+      const docService = new DocumentService();
+      extractionResult = await docService.processDocument(document.id, docService.resolveDocumentPath(document.storageKey), document.documentType);
+      if (extractionResult?.extractedData?.error) {
+        return res.status(422).json({
+          error: `Extraction failed for "${req.file.originalname}": ${extractionResult.extractedData.error}`,
+          document,
+          extraction: extractionResult,
+        });
       }
-
-      await prisma.inspection.update({
-        where: { id: inspection.id },
-        data: {
-          itpDocumentId: document.id,
-          ...(extractedData.itpNumber && { itpNumber: extractedData.itpNumber }),
-          ...(extractedData.revision && { itpRevision: extractedData.revision }),
-        },
-      });
+      await prisma.document.update({ where: { id: document.id }, data: { isVerified: true } });
     }
 
     const refreshed = await prisma.inspection.findUnique({
@@ -1239,7 +556,7 @@ router.post('/:id/upload-doc', upload.single('file'), async (req, res) => {
         project: true,
         items: true,
         activities: true,
-        documents: { include: { extractions: true }, orderBy: { uploadedAt: 'desc' } },
+        documents: { include: { extractions: { orderBy: { extractedAt: 'desc' } } }, orderBy: { uploadedAt: 'desc' } },
         photos: true,
       },
     });
@@ -1252,7 +569,7 @@ router.post('/:id/upload-doc', upload.single('file'), async (req, res) => {
     });
   } catch (err: any) {
     console.error('Upload inspection doc error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(err instanceof SyncHttpError ? err.statusCode : 500).json({ error: err.message });
   }
 });
 
@@ -1281,8 +598,11 @@ router.post('/:id/recall-rfi', async (req, res) => {
 
     // Always re-process with latest parser to guarantee fresh, clean extraction
     const docSvc = new DocumentService();
-    const result = await docSvc.processDocument(document.id, path.resolve(document.storageKey), 'RFI');
+    const result = await docSvc.processDocument(document.id, docSvc.resolveDocumentPath(document.storageKey), 'RFI');
     const extractedData = result.extractedData;
+    if (extractedData?.error) {
+      return res.status(422).json({ error: `RFI extraction failed: ${extractedData.error}` });
+    }
 
     let rfiItems = extractedData.items || [];
     const rfiHasNoDetails = extractedData.rfiHasNoDetails || rfiItems.length === 0 || rfiItems.some((i: any) => i.isPlaceholder);
@@ -1305,7 +625,7 @@ router.post('/:id/recall-rfi', async (req, res) => {
       try {
         const offerDoc = await prisma.document.findUnique({ where: { id: linkedOfferDocId } });
         if (offerDoc) {
-          const offerExt = await docSvc.extractTextFromFile(path.resolve(offerDoc.storageKey));
+          const offerExt = await docSvc.extractTextFromFile(docSvc.resolveDocumentPath(offerDoc.storageKey));
           const parsedOffer = docSvc.parseOfferList(offerExt.rawText, [], [], offerExt.tables || []);
           if (parsedOffer.newItems && parsedOffer.newItems.length > 0) {
             rfiItems = parsedOffer.newItems;
@@ -1385,11 +705,12 @@ router.post('/:id/recall-rfi', async (req, res) => {
 
     // Also sync activities from RFI if present
     const rawRecallActs = extractedData.activities || extractedData.activities_requested || [];
-    if (Array.isArray(rawRecallActs) && rawRecallActs.length > 0) {
-      for (const act of rawRecallActs) {
-        const clause = (act.clauseNumber || act.clause || act.itp_step_no || act.step || '').toString().replace(',', '.').trim();
-        const name = (act.activityName || act.activity || act.description || act.desc || act.name || `Clause ${clause}`).toString().trim();
-        if (!clause || clause === '3.2') continue;
+    const normRecallActs = Array.isArray(rawRecallActs) ? docSvc.normalizeActivityList(rawRecallActs) : [];
+    if (normRecallActs.length > 0) {
+      for (const act of normRecallActs) {
+        const clause = act.clauseNumber;
+        const name = act.activityName || `Clause ${clause}`;
+        if (!clause) continue;
 
         const existing = await prisma.inspectionActivity.findFirst({
           where: { inspectionId, clauseNumber: clause },
@@ -1402,7 +723,7 @@ router.post('/:id/recall-rfi', async (req, res) => {
               clauseNumber: clause,
               activityName: name,
               acceptanceCriteria: act.acceptanceCriteria || 'Conform to approved ITP & project specifications',
-              interventionTPIA: act.interventionTPIA || act.interventionPoint || 'W',
+              interventionTPIA: act.interventionTPIA || 'W',
               status: 'PENDING',
               isMandatoryInRFI: true,
             },
@@ -1679,7 +1000,7 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
       // User picked an existing document
       const doc = await prisma.document.findUnique({ where: { id: documentId } });
       if (!doc) return res.status(404).json({ error: 'Document not found' });
-      filePathToScan = path.resolve(doc.storageKey);
+      filePathToScan = docService.resolveDocumentPath(doc.storageKey);
       const extracted = await docService.extractTextFromFile(filePathToScan);
       rawText = String(extracted?.rawText || '');
       tables = extracted?.tables || [];
@@ -2043,10 +1364,7 @@ router.post('/:id/extract-evidence', upload.single('file'), async (req, res) => 
     });
     if (!inspection) return res.status(404).json({ error: 'Inspection not found' });
 
-    if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
-      return res.status(400).json({ error: 'GEMINI_API_KEY is required to analyze scanned or unstructured test report PDFs.' });
-    }
-
+    const docService = new DocumentService();
     let filePath = '';
     let documentId = req.body.documentId;
     if (req.file) {
@@ -2063,24 +1381,57 @@ router.post('/:id/extract-evidence', upload.single('file'), async (req, res) => 
         },
       });
       documentId = doc.id;
-      filePath = path.resolve(req.file.path);
+      filePath = docService.resolveDocumentPath(req.file.path);
     } else if (documentId) {
       const doc = await prisma.document.findUnique({ where: { id: documentId } });
       if (!doc) return res.status(404).json({ error: 'Document not found' });
-      filePath = path.resolve(doc.storageKey);
+      filePath = docService.resolveDocumentPath(doc.storageKey);
     } else {
       return res.status(400).json({ error: 'Please upload or select a Test Report / Dossier file.' });
     }
 
-    const docService = new DocumentService();
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({
+        error: `File "${path.basename(filePath)}" was not found on server storage (server may have restarted — please re-upload).`,
+      });
+    }
+
     let rawText = '';
     try {
       const ext = await docService.extractTextFromFile(filePath);
       rawText = String(ext?.rawText || '');
-    } catch { /* fallback to multimodal */ }
+    } catch (textErr: any) {
+      console.warn('[extract-evidence] Text extraction fallback:', textErr?.message);
+    }
 
-    const aiService = new AIService();
-    const extracted = await aiService.extractTestEvidenceFromFile(filePath, rawText);
+    const hasAiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+    const hasUsableText = rawText.trim().length >= 50;
+    let extracted: any = null;
+
+    if (hasAiKey) {
+      const aiService = new AIService();
+      try {
+        extracted = await aiService.extractTestEvidenceFromFile(filePath, rawText);
+      } catch (aiErr: any) {
+        console.warn('[extract-evidence] AI extraction failed:', aiErr?.message);
+        if (hasUsableText) {
+          extracted = docService.parseTestEvidenceText(rawText);
+          extracted.summaryNotes = `${extracted.summaryNotes} (AI unavailable: ${aiErr?.message}; used deterministic parser)`;
+        } else {
+          throw aiErr;
+        }
+      }
+    } else if (hasUsableText) {
+      extracted = docService.parseTestEvidenceText(rawText);
+    } else {
+      return res.status(400).json({
+        error: 'This file appears to be a scanned PDF or image with no embedded text. Configure GEMINI_API_KEY on the server to analyze scanned test reports.',
+      });
+    }
+
+    if (documentId && extracted) {
+      await prisma.document.update({ where: { id: documentId }, data: { isVerified: true } }).catch(() => {});
+    }
 
     res.json({
       success: true,

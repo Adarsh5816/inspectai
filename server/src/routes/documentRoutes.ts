@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import prisma from '../db/prisma';
 import { DocumentService } from '../services/documentService';
+import { syncItpToInspection, syncRfiToInspection } from '../services/inspectionSyncService';
 
 const router = Router();
 const storageDir = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
@@ -59,63 +60,60 @@ router.post('/upload', upload.single('file'), async (req, res) => {
       },
     });
 
-    // If uploaded directly for an inspection, auto-process and auto-link
+    // If uploaded directly for an inspection, auto-process, auto-link, and sync activities/items
+    let syncSummary: any = null;
     if (inspectionId) {
       try {
         const docService = new DocumentService();
-        await docService.processDocument(document.id, path.resolve(document.storageKey), document.documentType);
-        await prisma.document.update({ where: { id: document.id }, data: { isVerified: true } });
-
         if (documentType === 'RFI') {
-          const insp = await prisma.inspection.findUnique({ where: { id: inspectionId } });
-          if (insp && !insp.rfiDocumentId) {
-            await prisma.inspection.update({
-              where: { id: inspectionId },
-              data: { rfiDocumentId: document.id },
-            });
-          }
+          const synced = await syncRfiToInspection(inspectionId, document.id);
+          syncSummary = { activitiesAdded: synced.activitiesAdded, itemsAdded: synced.itemsAdded };
         } else if (documentType === 'ITP') {
-          const insp = await prisma.inspection.findUnique({ where: { id: inspectionId } });
-          if (insp && !insp.itpDocumentId) {
-            await prisma.inspection.update({
-              where: { id: inspectionId },
-              data: { itpDocumentId: document.id },
-            });
+          const synced = await syncItpToInspection(inspectionId, document.id);
+          syncSummary = { activitiesAdded: synced.activitiesAdded, enrichedCount: synced.enrichedCount };
+        } else {
+          const resolvedDocPath = docService.resolveDocumentPath(document.storageKey);
+          const proc = await docService.processDocument(document.id, resolvedDocPath, document.documentType);
+          if (!proc?.extractedData?.error) {
+            await prisma.document.update({ where: { id: document.id }, data: { isVerified: true } });
           }
-        } else if (documentType === 'INSPECTION_REPORT' || (req.file.originalname.toLowerCase().includes('format') && (req.file.originalname.toLowerCase().endsWith('.docx') || req.file.originalname.toLowerCase().endsWith('.doc')))) {
-          // Format template uploaded for inspection: register in report templates and set as active format
-          try {
-            const templatesDir = process.env.TEMPLATES_DIR || path.resolve(__dirname, '../../../templates');
-            const dest = path.join(templatesDir, req.file.originalname);
-            fs.copyFileSync(path.resolve(document.storageKey), dest);
-            let finalName = req.file.originalname;
-            if (finalName.toLowerCase().endsWith('.doc')) {
-              const docxName = finalName.replace(/\.doc$/i, '.docx');
-              const buf = fs.readFileSync(dest);
-              if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
-                fs.copyFileSync(dest, path.join(templatesDir, docxName));
-                finalName = docxName;
+
+          if (documentType === 'INSPECTION_REPORT' || (req.file.originalname.toLowerCase().includes('format') && (req.file.originalname.toLowerCase().endsWith('.docx') || req.file.originalname.toLowerCase().endsWith('.doc')))) {
+            // Format template uploaded for inspection: register in report templates and set as active format
+            try {
+              const templatesDir = process.env.TEMPLATES_DIR || path.resolve(__dirname, '../../../templates');
+              const dest = path.join(templatesDir, req.file.originalname);
+              fs.copyFileSync(docService.resolveDocumentPath(document.storageKey), dest);
+              let finalName = req.file.originalname;
+              if (finalName.toLowerCase().endsWith('.doc')) {
+                const docxName = finalName.replace(/\.doc$/i, '.docx');
+                const buf = fs.readFileSync(dest);
+                if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
+                  fs.copyFileSync(dest, path.join(templatesDir, docxName));
+                  finalName = docxName;
+                }
               }
+              const isFR = finalName.toLowerCase().includes('fr') || finalName.toLowerCase().includes('flash');
+              await prisma.inspection.update({
+                where: { id: inspectionId },
+                data: {
+                  selectedTemplate: finalName,
+                  reportFormatType: isFR ? 'FR' : 'IR',
+                },
+              });
+              console.log(`[DocumentRoutes] Automatically linked uploaded format "${finalName}" to inspection ${inspectionId}`);
+            } catch (tplErr) {
+              console.warn('[DocumentRoutes] Could not auto-register uploaded format template:', tplErr);
             }
-            const isFR = finalName.toLowerCase().includes('fr') || finalName.toLowerCase().includes('flash');
-            await prisma.inspection.update({
-              where: { id: inspectionId },
-              data: {
-                selectedTemplate: finalName,
-                reportFormatType: isFR ? 'FR' : 'IR',
-              },
-            });
-            console.log(`[DocumentRoutes] Automatically linked uploaded format "${finalName}" to inspection ${inspectionId}`);
-          } catch (tplErr) {
-            console.warn('[DocumentRoutes] Could not auto-register uploaded format template:', tplErr);
           }
         }
-      } catch (procErr) {
-        console.warn('Auto-processing error for uploaded inspection document:', procErr);
+      } catch (procErr: any) {
+        console.warn('Auto-processing error for uploaded inspection document:', procErr?.message || procErr);
+        syncSummary = { error: procErr?.message || 'Auto-extraction failed' };
       }
     }
 
-    res.json(document);
+    res.json(syncSummary ? { ...document, syncSummary } : document);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -128,9 +126,16 @@ router.post('/:id/process', async (req, res) => {
     if (!doc) return res.status(404).json({ error: 'Document not found' });
 
     const docService = new DocumentService();
-    const extraction = await docService.processDocument(doc.id, path.resolve(doc.storageKey), doc.documentType);
+    const resolvedPath = docService.resolveDocumentPath(doc.storageKey);
+    const extraction = await docService.processDocument(doc.id, resolvedPath, doc.documentType);
 
-    // Mark as verified
+    const errMsg = extraction?.extractedData?.error;
+    if (errMsg) {
+      await prisma.document.update({ where: { id: doc.id }, data: { isVerified: false } }).catch(() => {});
+      return res.status(422).json({ error: `Data extraction failed: ${errMsg}`, document: doc, extraction });
+    }
+
+    // Mark as verified only when extraction succeeded
     await prisma.document.update({ where: { id: doc.id }, data: { isVerified: true } });
 
     res.json({ document: doc, extraction });
@@ -145,7 +150,7 @@ router.get('/:id', async (req, res) => {
   try {
     const doc = await prisma.document.findUnique({
       where: { id: req.params.id },
-      include: { extractions: true },
+      include: { extractions: { orderBy: { extractedAt: 'desc' } } },
     });
     if (!doc) return res.status(404).json({ error: 'Document not found' });
     res.json(doc);
@@ -162,7 +167,7 @@ router.get('/', async (req, res) => {
     if (req.query.inspectionId) where.inspectionId = String(req.query.inspectionId);
     const docs = await prisma.document.findMany({
       where,
-      include: { extractions: true },
+      include: { extractions: { orderBy: { extractedAt: 'desc' } } },
       orderBy: { uploadedAt: 'desc' },
     });
     res.json(docs);
@@ -176,7 +181,12 @@ router.get('/:id/download', async (req, res) => {
   try {
     const doc = await prisma.document.findUnique({ where: { id: req.params.id } });
     if (!doc) return res.status(404).json({ error: 'Document not found' });
-    res.download(path.resolve(doc.storageKey), doc.originalFilename);
+    const docService = new DocumentService();
+    const resolvedPath = docService.resolveDocumentPath(doc.storageKey);
+    if (!fs.existsSync(resolvedPath)) {
+      return res.status(404).json({ error: `File "${doc.originalFilename}" is not present on server storage — please re-upload.` });
+    }
+    res.download(resolvedPath, doc.originalFilename);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -200,8 +210,12 @@ router.delete('/:id', async (req, res) => {
 
     // Remove file from disk
     try {
-      if (doc.storageKey && fs.existsSync(doc.storageKey)) {
-        fs.unlinkSync(doc.storageKey);
+      if (doc.storageKey) {
+        const docService = new DocumentService();
+        const resolvedPath = docService.resolveDocumentPath(doc.storageKey);
+        if (fs.existsSync(resolvedPath)) {
+          fs.unlinkSync(resolvedPath);
+        }
       }
     } catch (fErr) {
       console.warn('Could not remove file on disk:', fErr);

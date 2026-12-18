@@ -6,16 +6,49 @@ import { AIService } from './aiService';
 
 export class DocumentService {
   /**
+   * Resolve a stored document path across working directory / STORAGE_DIR fallbacks
+   */
+  public resolveDocumentPath(filePath: string): string {
+    if (!filePath || !String(filePath).trim()) {
+      throw new Error('No file path specified for document.');
+    }
+    const baseName = path.basename(filePath);
+    const storageRoot = process.env.STORAGE_DIR
+      ? path.resolve(process.env.STORAGE_DIR)
+      : path.resolve(__dirname, '../../storage');
+
+    const candidates = Array.from(new Set([
+      path.resolve(filePath),
+      path.join(storageRoot, 'documents', baseName),
+      path.join(process.cwd(), 'storage', 'documents', baseName),
+      path.join(process.cwd(), '..', 'storage', 'documents', baseName),
+      path.join('/app/storage/documents', baseName),
+    ]));
+
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+
+    return path.resolve(filePath);
+  }
+
+  /**
    * Extract raw text and metadata (page/sheet count) from various file formats:
    * .pdf, .docx, .doc, .xlsx, .xls, .csv
    */
   public async extractTextFromFile(filePath: string): Promise<{ rawText: string; pageCount: number; tables?: string[][][] }> {
-    const absPath = path.resolve(filePath);
+    const absPath = this.resolveDocumentPath(filePath);
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`File "${path.basename(absPath)}" was not found on server storage (the server may have restarted on ephemeral storage — please re-upload the document).`);
+    }
     const ext = path.extname(absPath).toLowerCase();
 
     if (ext === '.pdf') {
       const { PDFParse } = require('pdf-parse');
-      const p = new PDFParse({ url: absPath });
+      const pdfBytes = new Uint8Array(fs.readFileSync(absPath));
+      const p = new PDFParse({ data: pdfBytes });
       try {
         let pageCount = 1;
         try {
@@ -116,7 +149,7 @@ export class DocumentService {
     let rawText = '';
     let confidence = 0.85;
 
-    const absPath = path.resolve(filePath);
+    const absPath = this.resolveDocumentPath(filePath);
 
     try {
       const extractResult = await this.extractTextFromFile(absPath);
@@ -215,7 +248,8 @@ export class DocumentService {
   }
 
   public async extractDataFromFile(filePath: string, documentType: string): Promise<any> {
-    const { rawText, tables } = await this.extractTextFromFile(filePath);
+    const absPath = this.resolveDocumentPath(filePath);
+    const { rawText, tables } = await this.extractTextFromFile(absPath);
     let parsed: any = {};
     if (documentType === 'RFI') parsed = this.parseRFI(rawText);
     else if (documentType === 'ITP') parsed = this.parseITP(rawText);
@@ -234,8 +268,8 @@ export class DocumentService {
 
         if (!isSparseText && rawText.length > 50) {
           aiExtracted = await aiService.extractFromText(rawText, documentType);
-        } else if (fs.existsSync(filePath)) {
-          aiExtracted = await aiService.extractFromDocumentFile(filePath, documentType);
+        } else if (fs.existsSync(absPath)) {
+          aiExtracted = await aiService.extractFromDocumentFile(absPath, documentType);
         }
 
         if (aiExtracted && Object.keys(aiExtracted).length > 0) {
@@ -253,6 +287,39 @@ export class DocumentService {
     return parsed;
   }
 
+  private isGarbageActivityText(name: string, clause = ''): boolean {
+    const clean = String(name || '').trim();
+    if (clean.length < 3) return true;
+    const lower = clean.toLowerCase();
+
+    // Filter out dates / month fragments / ordinals / time / phone / metadata headings
+    if (/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)(?:uary|ruary|ch|il|e|y|ust|tember|ober|ember)?[-\s'\d,]*$/i.test(clean)) return true;
+    if (/^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[-\s']\d{2,4}\b/i.test(clean)) return true;
+    if (/^(?:th|st|nd|rd)\b[\s,&0-9thndrstd]*/i.test(clean)) return true;
+    if (/^\d{1,2}(?:st|nd|rd|th)?\s*[,&\-\/]/i.test(clean)) return true;
+    if (/^\d{2}\.\d{4}$/.test(clause)) return true; // dates like 02.2026
+    if (lower.includes('am (ist)') || lower.includes('pm (ist)') || /^man-days\b/i.test(lower)) return true;
+    if (/^(?:inspection\s+location|vendor\s+location|sub\s*vendor\s+location|rfi\s+no|itp\s+ref|page\s+\d+)\s*:?$/i.test(clean)) return true;
+    if (/^tpi\s*(?:arco|adnoc|inspection)/i.test(lower)) return true;
+    if (/^(?:inspection\s+location|vendor\s+location|sub\s*vendor|mr\.|ms\.|tel\.|mob\.)/i.test(lower)) return true;
+    if (/^(?:and\s+(?:was|also|all)\b|as\s+per\s+approved\b|one\s+(?:sample|per)\b|per\s+type\b|on\s+sample\b)/i.test(lower)) return true;
+    if (clause === '3.2' && /^(?:tpi|tpi\s*certification|certification|arco|adnoc)/i.test(lower)) return true;
+    return false;
+  }
+
+  private cleanActivityDescription(raw: string): string {
+    return String(raw || '')
+      .replace(/\s+/g, ' ')
+      // Strip trailing RFI dates like "13th ,14th , 15th , 16th & 17th July 2026"
+      .replace(/\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*[,&\/\-]\s*\d{1,2}(?:st|nd|rd|th)?)*\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\s',]*\d{2,4}.*$/i, '')
+      // Strip trailing intervention columns like "W 10% W 10% W 10%" or "W W W" or "R R R"
+      .replace(/\s+(?:[WHR](?:\s+\d+%)?\s+){1,4}[WHR](?:\s+\d+%)?.*$/i, '')
+      .replace(/\s+[WHR](?:\s+[WHR\w%]+)*$/i, '')
+      .replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*|Specialised Coating.*/gi, '')
+      .replace(/[\s\-:;,]+$/g, '')
+      .trim();
+  }
+
   /**
    * Normalize an array of activities to standard InspectAI format
    */
@@ -262,29 +329,34 @@ export class DocumentService {
     const result: any[] = [];
 
     for (const a of activities) {
-      let clauseNumber = (a.clauseNumber || a.clause || a.itp_step_no || a.step || a.clause_no || '').toString().replace(',', '.').trim();
-      const activityName = (a.activityName || a.activity || a.description || a.desc || a.name || (clauseNumber ? `Clause ${clauseNumber}` : '')).toString().trim();
-      
-      if (!activityName || activityName.length < 3) continue;
-      if (clauseNumber === '3.2' || (clauseNumber.startsWith('3.2') && !clauseNumber.includes('('))) continue;
+      let clauseNumber = (a.clauseNumber || a.clause || a.itp_step_no || a.step || a.clause_no || '').toString()
+        .replace(/©/g, '(c)')
+        .replace(',', '.')
+        .replace(/\s+/g, '')
+        .trim();
+      const rawName = (a.activityName || a.activityDescription || a.activity || a.description || a.desc || a.name || (clauseNumber ? `Clause ${clauseNumber}` : '')).toString();
+      const activityName = this.cleanActivityDescription(rawName);
+
+      if (this.isGarbageActivityText(activityName, clauseNumber)) continue;
 
       // If clauseNumber is missing, auto-assign sequential scope number
       if (!clauseNumber) {
         clauseNumber = `Scope-${result.length + 1}`;
       }
 
-      // Deduplicate by clause or exact activity name
+      // Deduplicate by clause (or exact name when both are non-placeholder)
       const nameKey = activityName.toLowerCase();
-      if (seen.has(clauseNumber) || seenNames.has(nameKey)) continue;
+      const isPlaceholderName = /^clause\s+/i.test(nameKey);
+      if (seen.has(clauseNumber) || (!isPlaceholderName && seenNames.has(nameKey))) continue;
       seen.add(clauseNumber);
-      seenNames.add(nameKey);
+      if (!isPlaceholderName) seenNames.add(nameKey);
 
       result.push({
         clauseNumber,
         activityName,
         acceptanceCriteria: a.acceptanceCriteria || a.acceptance_criteria || 'Conform to approved ITP & project specifications',
         interventionTPIA: a.interventionTPIA || a.interventionPoint || a.intervention || 'W',
-        isMandatoryInRFI: true,
+        isMandatoryInRFI: a.isMandatoryInRFI !== undefined ? Boolean(a.isMandatoryInRFI) : true,
       });
     }
 
@@ -297,8 +369,8 @@ export class DocumentService {
   public mergeAndNormalizeAiData(extractedData: any, aiExtracted: any, documentType: string): any {
     const merged = { ...extractedData, ...aiExtracted };
 
-    // 1. Normalize activities
-    const rawActs = aiExtracted.activities || aiExtracted.activities_requested || aiExtracted.scopes || [];
+    // 1. Normalize activities (supporting either `activities` or `clauses` returned by AI)
+    const rawActs = aiExtracted.activities || aiExtracted.activities_requested || aiExtracted.clauses || aiExtracted.scopes || [];
     if (Array.isArray(rawActs) && rawActs.length > 0) {
       const normActs = this.normalizeActivityList(rawActs);
       if (normActs.length > 0) {
@@ -308,20 +380,57 @@ export class DocumentService {
           // Merge unique clauses and unique activity names so specific checks (e.g. Residual magnetism) are preserved
           const existingClauses = new Set<string>();
           const existingNames = new Set<string>();
-          for (const a of extractedData.activities) {
+          const baseList = this.normalizeActivityList(extractedData.activities);
+          for (const a of baseList) {
             const num = (a.clauseNumber || a.clause || '').replace(',', '.').trim();
             if (num) existingClauses.add(num);
-            if (a.activityName) existingNames.add(a.activityName.toLowerCase());
+            if (a.activityName && !/^clause\s+/i.test(a.activityName)) existingNames.add(a.activityName.toLowerCase());
           }
           for (const a of normActs) {
-            if (!existingClauses.has(a.clauseNumber) && !existingNames.has(a.activityName.toLowerCase())) {
-              extractedData.activities.push(a);
+            const existingIdx = baseList.findIndex(b => b.clauseNumber === a.clauseNumber);
+            if (existingIdx !== -1) {
+              // Upgrade placeholder name ("Clause 6.1") with full AI name & criteria
+              if (/^clause\s+/i.test(baseList[existingIdx].activityName) && !/^clause\s+/i.test(a.activityName)) {
+                baseList[existingIdx].activityName = a.activityName;
+              }
+              if (a.acceptanceCriteria && baseList[existingIdx].acceptanceCriteria?.startsWith('Conform to approved')) {
+                baseList[existingIdx].acceptanceCriteria = a.acceptanceCriteria;
+              }
+              continue;
+            }
+            const nameKey = a.activityName.toLowerCase();
+            if (!existingClauses.has(a.clauseNumber) && (!existingNames.has(nameKey) || /^clause\s+/i.test(nameKey))) {
+              baseList.push(a);
               existingClauses.add(a.clauseNumber);
-              existingNames.add(a.activityName.toLowerCase());
+              if (!/^clause\s+/i.test(nameKey)) existingNames.add(nameKey);
             }
           }
-          merged.activities = extractedData.activities;
+          merged.activities = baseList;
         }
+      }
+    }
+
+    // For ITP documents, keep `clauses` and `activities` synchronized so both importers work seamlessly
+    if (documentType === 'ITP') {
+      const existingClauses: any[] = Array.isArray(extractedData.clauses) ? extractedData.clauses : [];
+      const actSource: any[] = Array.isArray(merged.activities) && merged.activities.length > 0
+        ? merged.activities
+        : existingClauses;
+      merged.clauses = actSource.map((a: any) => {
+        const num = (a.clauseNumber || a.clause || '').toString().replace(',', '.').trim();
+        const prev = existingClauses.find((c: any) => (c.clauseNumber || '').replace(',', '.').trim() === num);
+        return {
+          clauseNumber: num,
+          activityDescription: a.activityName || a.activityDescription || prev?.activityDescription || `Clause ${num}`,
+          activityName: a.activityName || a.activityDescription || prev?.activityDescription || `Clause ${num}`,
+          referenceDocument: prev?.referenceDocument || a.referenceDocument || '',
+          verifyingRecord: prev?.verifyingRecord || a.verifyingRecord || '',
+          acceptanceCriteria: a.acceptanceCriteria || prev?.acceptanceCriteria || `Conform to approved ITP & project specifications (Clause ${num})`,
+          interventionTPIA: a.interventionTPIA || prev?.interventionTPIA || 'W',
+        };
+      });
+      if (!merged.activities || merged.activities.length === 0) {
+        merged.activities = this.normalizeActivityList(merged.clauses);
       }
     }
 
@@ -559,55 +668,94 @@ export class DocumentService {
     }
 
     // 12. Activities - Extract strictly as per RFI / Notification of Inspection
+    const rfiNormalizedText = cleanText.replace(/(\d+(?:\.\d+)*)\s*©/g, '$1 (c)');
+    // Stitch wrapped clause descriptions where PDF line-wraps split a single activity onto continuation lines
+    const rawRfiLines = rfiNormalizedText.split(/\r?\n/);
+    const stitchedRfiLines: string[] = [];
+    const clauseLineStartRe = /^\s*(?:Clause\s+)?\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-zA-Z0-9]+\))?(?:\s|$|[-–:])|^\s*\d{1,2}\s*\([a-zA-Z0-9]+\)/i;
+    const stopContinuationRe = /^\s*(?:\d{1,2}(?:st|nd|rd|th)\b|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)|Inspection\s+Location|Inspection\s+Class|Vendor\s+Location|Sub\s*Vendor|Specialised|Witness\s*[-:]|Review\s*[-:]|Hold\s*[-:]|And\s+all|Activities\b|Remarks|Date\b|Phone|Tel|Mob|Mr\.|Ms\.|E-mail|---\s*PAGE)/i;
+
+    for (const ln of rawRfiLines) {
+      const trimmed = ln.trim();
+      if (!trimmed) {
+        stitchedRfiLines.push('');
+        continue;
+      }
+      if (
+        stitchedRfiLines.length > 0 &&
+        clauseLineStartRe.test(stitchedRfiLines[stitchedRfiLines.length - 1]) &&
+        !clauseLineStartRe.test(trimmed) &&
+        !stopContinuationRe.test(trimmed) &&
+        stitchedRfiLines[stitchedRfiLines.length - 1].length < 220
+      ) {
+        stitchedRfiLines[stitchedRfiLines.length - 1] += ' ' + trimmed;
+      } else {
+        stitchedRfiLines.push(trimmed);
+      }
+    }
+    const stitchedText = stitchedRfiLines.join('\n');
     const activities: any[] = [];
 
-    // Format A: Activities with clause numbers (e.g. "4.1 (a) - Assembled Valve - Body mount Leakage test", "19.5 Visual & Dimension (Trims) W RW RW RW")
-    const stepRegex = /(?:^|\n)\s*(\d{1,2}(?:[\.,]\d{1,2})?(?:\s*\([a-zA-Z0-9]+\))?)\s*[-:]?\s*([A-Za-z][^\n\r]+?)(?=(?:\s*\(Vendor|\s*\(Sub|\s*Vendor:|\s*CPECC|\s*ADNOC|\s*3\.2\s*TPI|\s+[WHR]\s+[A-Za-z0-9\s]+|\r|\n|$))/gi;
+    const addRfiActivity = (rawClause: string, rawDesc: string, tpi = 'W') => {
+      const clause = rawClause.replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
+      if (!clause || clause === '10.00' || clause.includes(':')) return;
+      const cleaned = this.cleanActivityDescription(rawDesc);
+      if (this.isGarbageActivityText(cleaned, clause)) return;
+
+      const existingIdx = activities.findIndex(a => a.clauseNumber === clause);
+      if (existingIdx !== -1) {
+        if (/^clause\s+/i.test(activities[existingIdx].activityName) || cleaned.length > activities[existingIdx].activityName.length) {
+          activities[existingIdx].activityName = cleaned;
+        }
+        return;
+      }
+      activities.push({
+        clauseNumber: clause,
+        activityName: cleaned,
+        acceptanceCriteria: 'Conform to approved ITP & project specifications',
+        interventionTPIA: tpi,
+        isMandatoryInRFI: true,
+      });
+    };
+
+    // Format A: Multi-level clauses (e.g. "5.2.2", "6.1(a)", "6.3(c)", "19.5", "4.1(a) - Assembled Valve...")
+    const stepRegex = /(?:^|\n)\s*(?:Clause\s+)?(\d{1,2}(?:[.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]+)/gi;
     let sm;
-    while ((sm = stepRegex.exec(cleanText)) !== null) {
-      const clause = sm[1].replace(',', '.').replace(/\s+/g, '').trim();
-      if (clause === '3.2' || (clause.startsWith('3.2') && !clause.includes('(')) || clause === '10.00' || clause.includes(':')) continue;
-      
-      let actName = sm[2].replace(/\s+/g, ' ').trim();
-      actName = actName.replace(/\s+[WHR](?:\s+[WHR\w]+)*$/i, '').trim();
-      actName = actName.replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*|Specialised Coating.*/gi, '').trim();
-      
-      if (actName.toLowerCase().includes('am (ist)') || actName.toLowerCase().includes('pm (ist)')) continue;
-      if (actName.length >= 3 && !activities.some(a => a.clauseNumber === clause)) {
-        activities.push({
-          clauseNumber: clause,
-          activityName: actName,
-          acceptanceCriteria: 'Conform to approved ITP & project specifications',
-          interventionTPIA: 'W',
-          isMandatoryInRFI: true,
-        });
+    while ((sm = stepRegex.exec(stitchedText)) !== null) {
+      addRfiActivity(sm[1], sm[2], 'W');
+    }
+
+    // Format B: Fallback inline search for decimal/subclause patterns anywhere in text
+    const activityRegex = /(?:Clause\s+)?(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)\s*[-–:]\s*([A-Za-z][^\n,]{3,140})/gi;
+    let am;
+    while ((am = activityRegex.exec(stitchedText)) !== null) {
+      if (!am[2].includes('mm/y')) {
+        addRfiActivity(am[1], am[2], 'W');
       }
     }
 
-    // Format B: Fallback regex if Format A did not find any
-    if (activities.length === 0) {
-      const activityRegex = /(\d+\.\d+(?:\s*\([a-z0-9]+\))?)\s*[-–,\t]?\s*([A-Za-z][^\n,]{3,90})/g;
-      let match;
-      while ((match = activityRegex.exec(text)) !== null) {
-        const clause = match[1].replace(/\s+/g, '').trim();
-        if (clause === '3.2' || (clause.startsWith('3.2') && !clause.includes('('))) continue;
-        const rawDesc = match[2]
-          .replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*|Specialised Coating.*/gi, '')
-          .trim();
-        if (rawDesc && !activities.some(a => a.clauseNumber === clause) && !rawDesc.includes('mm/y')) {
-          activities.push({
-            clauseNumber: clause,
-            activityName: rawDesc,
-            acceptanceCriteria: 'Conform to approved ITP & project specifications',
-            interventionTPIA: 'W',
-            isMandatoryInRFI: true,
-          });
+    // Format C: Explicit Witness / Review / Hold clause lists (e.g. "Witness- 6.1, 6.2(b), 6.3(c), 8.7" or "Review- 6.4(d), 8.1")
+    const wrRegex = /(Witness|Hold|Review)\s*[-–:]\s*([\d.,()\s©a-zA-Z/\r\n]{2,260}?)(?=\b(?:Review|Witness|Hold|Inspection|Remarks|And\s+all|Vendor|Place)\b|\n\s*\n|$)/gi;
+    let wrMatch;
+    while ((wrMatch = wrRegex.exec(rfiNormalizedText)) !== null) {
+      const label = wrMatch[1].toLowerCase();
+      const tpi = label.startsWith('h') ? 'H' : (label.startsWith('r') ? 'R' : 'W');
+      const listChunk = wrMatch[2];
+      const clauseTokenRe = /(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)/gi;
+      let tok;
+      while ((tok = clauseTokenRe.exec(listChunk)) !== null) {
+        const cNum = tok[1].replace(/\s+/g, '').trim();
+        if (!activities.some(a => a.clauseNumber === cNum)) {
+          addRfiActivity(cNum, `Clause ${cNum}`, tpi);
+        } else {
+          const found = activities.find(a => a.clauseNumber === cNum);
+          if (found) found.interventionTPIA = tpi;
         }
       }
     }
 
-    // Format C: Scope of Inspection block (catches bullets, dashes, unnumbered lines, and specific tests like "Residual magnetism check")
-    const scopeMatch = cleanText.match(/(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)[\s\S]*?(?=\b(?:Attachments|Attendees|Signatures|Place\s*of\s*Witness|Witness|Review|Hold|Inspection\s*Notification|Note:|Remarks:|$))/i);
+    // Format D: Scope of Inspection block (catches bullets, dashes, unnumbered lines, and specific tests like "Residual magnetism check")
+    const scopeMatch = rfiNormalizedText.match(/(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)[\s\S]*?(?=\b(?:Attachments|Attendees|Signatures|Place\s*of\s*Witness|Inspection\s*Notification|Note:|Remarks:|$))/i);
     if (scopeMatch) {
       const scopeLines = scopeMatch[0]
         .split(/\r?\n/)
@@ -619,25 +767,16 @@ export class DocumentService {
         if (/^(?:Contractor|Vendor|Manufacturer|Place of|Date|PO No|Job No|Project|Client|Notification|RFI)/i.test(line)) continue;
         if (/^(?:Please find|We request|Kindly|This is to|Dear Sir)/i.test(line)) continue;
 
-        const cleanName = line.replace(/^[\s\-•*▪►\d+.)([\]]+/, '').replace(/\s+[WHR]\s*$/i, '').trim();
-        if (cleanName.length < 4 || cleanName.toLowerCase().includes('confidential') || cleanName.toLowerCase().includes('page ')) continue;
+        const cleanName = line.replace(/^[\s\-•*▪►\d+.)([\]]+/, '').trim();
+        if (cleanName.toLowerCase().includes('confidential') || cleanName.toLowerCase().includes('page ')) continue;
 
-        const clauseMatch = line.match(/^(\d{1,2}(?:\.\d{1,2})?(?:\s*\([a-z0-9]+\))?|[a-z]\))/i);
-        const clause = clauseMatch ? clauseMatch[1].replace(/\s+/g, '') : `Scope-${activities.length + 1}`;
-
-        if (!activities.some(a => a.activityName.toLowerCase() === cleanName.toLowerCase() || (clauseMatch && a.clauseNumber === clause))) {
-          activities.push({
-            clauseNumber: clause,
-            activityName: cleanName,
-            acceptanceCriteria: 'Conform to approved ITP & project specifications',
-            interventionTPIA: 'W',
-            isMandatoryInRFI: true,
-          });
-        }
+        const clauseM = line.match(/^(\d{1,2}(?:\.\d{1,2}){0,3}(?:\s*\([a-z0-9]+\))?|[a-z]\))/i);
+        const clause = clauseM ? clauseM[1].replace(/\s+/g, '') : `Scope-${activities.length + 1}`;
+        addRfiActivity(clause, cleanName, 'W');
       }
     }
 
-    if (activities.length > 0) result.activities = activities;
+    if (activities.length > 0) result.activities = this.normalizeActivityList(activities);
 
     // 11. Items extraction supporting multiple RFI styles:
     const months = /(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i;
@@ -1006,31 +1145,68 @@ export class DocumentService {
       '19.13': { ref: 'Sundyne supplier documentation', record: 'Final inspection clearance report' },
     };
 
-    // Extract clause activities (supporting subclauses and decimal notation: 4.1(a), 4.1, 19.5, 19.6, etc.)
+    // Extract clause activities (supporting 2-4 level clauses: 3.1, 5.2.2, 6.1(a), 19.5, plus tabular rows)
+    const itpNormalizedText = cleanText.replace(/(\d+(?:\.\d+)*)\s*©/g, '$1 (c)');
     const clauses: any[] = [];
-    const clauseRegex = /(?:^|\n)\s*(\d{1,2}(?:[\.,]\d{1,2})?(?:\s*\([a-zA-Z0-9]+\))?)\s*[-:]?\s*([A-Za-z][^\n\r]{5,140})/gi;
-    let match;
-    while ((match = clauseRegex.exec(cleanText)) !== null) {
-      const clauseNum = match[1].replace(',', '.').replace(/\s+/g, '').trim();
-      let desc = match[2].trim().replace(/\s+/g, ' ');
-      desc = desc.replace(/\s+[WHR]\s+[WHR\s]+$/i, '').trim();
-      desc = desc.replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*/gi, '').trim();
+    const isCommentNoise = (s: string) =>
+      /^(?:kindly\s+note|please\s+note|incorporated|same\s+is|and\s+(?:same|was|also)|have\s+already|not\s+applicable|as\s+per\s+ages|as\s+per\s+approved|one\s+(?:sample|per)\b|per\s+type\b|on\s+sample\b|specified\s+in\s+clause|page\s+\d+)/i.test(s.trim()) ||
+      s.trim().length < 4;
 
+    const pushItpClause = (rawClause: string, rawDesc: string, tpi = 'W') => {
+      const clauseNum = rawClause.replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
+      if (!clauseNum || /^\d{2}\.\d{4}$/.test(clauseNum)) return;
+      const desc = this.cleanActivityDescription(rawDesc);
+      if (!desc || isCommentNoise(desc) || this.isGarbageActivityText(desc, clauseNum)) return;
       const std = standardCriteriaMap[clauseNum];
       const criteriaStr = std ? `${std.ref}. Verifying record: ${std.record}` : `Conform to approved ITP & project specifications (Clause ${clauseNum})`;
-
       if (!clauses.some(c => c.clauseNumber === clauseNum)) {
         clauses.push({
           clauseNumber: clauseNum,
           activityDescription: desc,
+          activityName: desc,
           referenceDocument: std ? std.ref : '',
           verifyingRecord: std ? std.record : '',
           acceptanceCriteria: criteriaStr,
-          interventionTPIA: 'W',
+          interventionTPIA: tpi,
         });
       }
+    };
+
+    // Pass 1: Standard inline "5.2.2 - Activity Description" or "19.5 Visual & Dimensional..."
+    const clauseRegex = /(?:^|\n)\s*(\d{1,2}(?:[\.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]{4,160})/gi;
+    let match;
+    while ((match = clauseRegex.exec(itpNormalizedText)) !== null) {
+      pushItpClause(match[1], match[2], 'W');
     }
+
+    // Pass 2: Tabular ITP rows where clause appears with percentage / intervention marker (e.g. "3.1 100% W" or "6.1(a) 100% H W R")
+    const itpLines = itpNormalizedText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    for (let i = 0; i < itpLines.length; i++) {
+      const m = itpLines[i].match(/^(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)\s+(?:\d{1,3}%\s*)?([HWRM])(?:\s+[HWRM\-\/NA]+)*$/i);
+      if (m) {
+        const cNum = m[1].replace(/\s+/g, '');
+        if (clauses.some(c => c.clauseNumber === cNum)) continue;
+        // Collect following short descriptive lines before next clause or page break
+        const descParts: string[] = [];
+        for (let j = i + 1; j < Math.min(i + 6, itpLines.length); j++) {
+          const nxt = itpLines[j];
+          if (/^(\d{1,2}(?:\.\d{1,2}){1,3}|Page\s+\d+\s+of)/i.test(nxt)) break;
+          if (/^(?:[HWRM]\s+){2,}/i.test(nxt)) break;
+          if (nxt.length >= 4 && !/^\d{1,3}%$/.test(nxt)) {
+            descParts.push(nxt);
+            if (descParts.join(' ').length >= 80) break;
+          }
+        }
+        if (descParts.length > 0) {
+          pushItpClause(cNum, descParts.join(' ').slice(0, 150), m[2].toUpperCase());
+        }
+      }
+    }
+
     result.clauses = clauses;
+    if (clauses.length > 0) {
+      result.activities = this.normalizeActivityList(clauses.map(c => ({ ...c, isMandatoryInRFI: false })));
+    }
 
     return result;
   }
@@ -1587,5 +1763,114 @@ export class DocumentService {
     }
 
     return result;
+  }
+
+  /**
+   * Deterministic parser for text-based Hydrostatic, NDE (LPI/RT/PMI), and Calibration Test Reports.
+   * Used when GEMINI_API_KEY is absent or as a structured baseline alongside AI extraction.
+   */
+  public parseTestEvidenceText(rawText: string): any {
+    const text = String(rawText || '').replace(/\r/g, '');
+    const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+
+    const projectMatch = text.match(/(?:Project\s*(?:No\.?|Number)?|Proj\.?)\s*[:\-]?\s*([A-Z]{1,4}-?\d{3,6})/i);
+    const clauseMatch = text.match(/(?:ITP|QAP)\s*(?:Clause|Sl\.?\s*No\.?)?\s*[:\-]?\s*(\d+(?:\.\d+)+)/i);
+    const drawingMatch = text.match(/(?:Drawing|Drg|Dwg)\.?\s*(?:No\.?|Number)?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-\/]+(?:\s+R\d+|Rev\.?\s*[A-Z0-9]+)?)/i);
+    const stdMatch = text.match(/(?:Testing\s*(?:Standard|Procedure)|Procedure\s*No\.?|Standard)\s*[:\-]?\s*([A-Z0-9\/\-\.]+\s*(?:R\d+|Rev\.?\s*\d+)?)/i);
+    const tagMatch = text.match(/(?:Equipment\s*Tag|Turbine\s*Tag|Tag\s*No\.?)\s*[:\-]?\s*([A-Z0-9\-\(\)\/]{4,})/i);
+
+    const reportMatches = new Set<string>();
+    const reportRe = /(?:(?:Test|Inspection|Hydro(?:static)?|NDE)\s*Report\s*(?:No\.?|Number|#)|Report\s*(?:No\.?|Number|#)|Cert(?:ificate)?\s*(?:No\.?|#))\s*[:\-]?\s*([A-Z0-9][A-Z0-9\/\-\.]{1,30})/gi;
+    let rm: RegExpExecArray | null;
+    while ((rm = reportRe.exec(text)) !== null) {
+      const val = rm[1].trim().replace(/^[.\-:]+|[.\-:]+$/g, '');
+      if (val && val.length >= 2 && /\d/.test(val) && !/^(no|nos|number|date|page|id|ref)$/i.test(val)) {
+        reportMatches.add(val);
+      }
+    }
+
+    const pressureMatches: Array<{ value: number; unit: string }> = [];
+    const pressureRe = /(\d+(?:\.\d+)?)\s*(BAR\s*G|kg\/cm[²2]?|kgf\/cm[²2]?|bar|psi|MPa)\b/gi;
+    let pm: RegExpExecArray | null;
+    while ((pm = pressureRe.exec(text)) !== null) {
+      const val = parseFloat(pm[1]);
+      if (!isNaN(val) && val > 0) {
+        pressureMatches.push({ value: val, unit: pm[2].trim() });
+      }
+    }
+
+    const holdMatch = text.match(/(?:Hold(?:ing)?\s*Time|Duration)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(min(?:ute)?s?|hrs?|hours?)/i);
+    let holdingTimeMin = 0;
+    if (holdMatch) {
+      const rawHold = parseFloat(holdMatch[1]);
+      holdingTimeMin = /hr|hour/i.test(holdMatch[2]) ? Math.round(rawHold * 60) : Math.round(rawHold);
+    }
+
+    const mediumMatch = text.match(/(?:Test\s*Medium|Medium|Fluid)\s*[:\-]?\s*(Water|DM\s*Water|Air|Nitrogen|Oil|N2)/i);
+    const gaugeMatches: Array<{ serialNumber: string; expiryDate: string }> = [];
+    const gaugeRe = /(?:(?:Pressure\s*Gauge|Gauge)\s*(?:No\.?|ID|Serial(?:\s*No\.?)?|Sr\.?\s*No\.?)?)\s*[:\-]?\s*([A-Z0-9\-\/]{2,25})/gi;
+    let gm: RegExpExecArray | null;
+    while ((gm = gaugeRe.exec(text)) !== null) {
+      const serial = gm[1].trim().replace(/^[.\-:]+|[.\-:]+$/g, '');
+      if (serial && /\d/.test(serial) && !/^(no|id|serial|sr|range)$/i.test(serial) && !gaugeMatches.some(g => g.serialNumber === serial)) {
+        const after = text.slice(gm.index, gm.index + 160);
+        const dueM = after.match(/(?:Cal(?:ibration)?\s*Due(?:\s*Date)?|Due\s*Date|Valid\s*Upto)\s*[:\-]?\s*(\d{2,4}[-\/.]\d{1,2}[-\/.]\d{2,4})/i);
+        gaugeMatches.push({ serialNumber: serial, expiryDate: dueM ? dueM[1] : '' });
+      }
+    }
+
+    const testType = /hydro/i.test(text) ? 'Hydrostatic Test'
+      : /lpi|liquid\s*penetrant|dpt/i.test(text) ? 'LPI'
+      : /radiograph|\brt\b/i.test(text) ? 'RT'
+      : /\bpmi\b|positive\s*material/i.test(text) ? 'PMI'
+      : /calibrat/i.test(text) ? 'Calibration'
+      : 'Inspection Test';
+
+    const reportNumbers = Array.from(reportMatches);
+    const primaryPressure = pressureMatches[0] || null;
+    const testReports = (reportNumbers.length > 0 ? reportNumbers : ['Extracted-Report-1']).map((repNo, idx) => {
+      const pr = pressureMatches[idx] || primaryPressure;
+      const g = gaugeMatches[idx] || gaugeMatches[0];
+      return {
+        reportNumber: repNo,
+        testType,
+        itemDescription: lines.find(l => /spool|piping|valve|flange|turbine|vessel|skid/i.test(l))?.slice(0, 140) || '',
+        projectNo: projectMatch?.[1] || '',
+        tagNumber: tagMatch?.[1] || '',
+        drawingNo: drawingMatch?.[1]?.trim() || '',
+        testMedium: mediumMatch?.[1] || (/hydro/i.test(testType) ? 'Water' : ''),
+        testPressure: pr ? pr.value : null,
+        pressureUnit: pr ? pr.unit : '',
+        holdingTimeMin: holdingTimeMin || null,
+        leakageObserved: /no\s*(?:visible\s*)?leakage/i.test(text) ? 'No visible leakage and pressure drop observed' : '',
+        status: 'ACCEPTABLE',
+        testDate: '',
+        testingStandard: stdMatch?.[1]?.trim() || '',
+        gaugeSerialNumber: g?.serialNumber || '',
+        gaugeCalDueDate: g?.expiryDate || '',
+        materialGrade: '',
+        heatNumber: '',
+        remarks: '',
+      };
+    });
+
+    const instruments = gaugeMatches.map(g => ({
+      instrumentName: 'Pressure Gauge',
+      serialNumber: g.serialNumber,
+      certificateNo: '',
+      calibratedDate: '',
+      expiryDate: g.expiryDate,
+    }));
+
+    return {
+      itpClause: clauseMatch?.[1] || '',
+      projectNumber: projectMatch?.[1] || '',
+      turbineTag: tagMatch?.[1] || '',
+      drawingNumber: drawingMatch?.[1]?.trim() || '',
+      testingStandard: stdMatch?.[1]?.trim() || '',
+      summaryNotes: `Extracted ${testReports.length} ${testType} record(s) from embedded document text.${primaryPressure ? ` Test Pressure: ${primaryPressure.value} ${primaryPressure.unit}.` : ''}${holdingTimeMin ? ` Holding Time: ${holdingTimeMin} min.` : ''}`,
+      testReports,
+      instruments,
+    };
   }
 }

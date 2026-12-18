@@ -559,7 +559,7 @@ function ProjectDetailPage({ currentUser }: { currentUser?: any }) {
     try {
       await API.uploadDocument(fd);
       load();
-    } catch (err) { alert('Upload failed'); }
+    } catch (err: any) { alert(err?.response?.data?.error || err?.message || 'Upload failed'); }
     setUploading(false);
     e.target.value = '';
   };
@@ -568,9 +568,17 @@ function ProjectDetailPage({ currentUser }: { currentUser?: any }) {
     setProcessing(docId);
     try {
       const r = await API.processDocument(docId);
-      alert(`Document processed! Type: ${r.data.extraction?.documentType || 'Unknown'}`);
+      const exErr = r.data?.extraction?.extractedData?.error;
+      if (exErr) {
+        alert(`Data extraction failed: ${exErr}`);
+      } else {
+        alert(`Document processed! Type: ${r.data?.document?.documentType || r.data?.extraction?.documentType || 'Extracted'}`);
+      }
       load();
-    } catch { alert('Processing failed'); }
+    } catch (err: any) {
+      alert(err?.response?.data?.error || err?.message || 'Data extraction failed');
+      load();
+    }
     setProcessing(null);
   };
 
@@ -756,18 +764,40 @@ function ProjectDetailPage({ currentUser }: { currentUser?: any }) {
           <table className="w-full text-sm">
             <thead className="bg-slate-50"><tr><th className="text-left p-3 font-medium text-slate-600">File</th><th className="text-left p-3 font-medium text-slate-600">Type</th><th className="text-left p-3 font-medium text-slate-600">Doc No.</th><th className="text-left p-3 font-medium text-slate-600">Status</th><th className="text-right p-3 font-medium text-slate-600">Actions</th></tr></thead>
             <tbody>
-              {documents.map((doc: any) => (
+              {documents.map((doc: any) => {
+                const latestEx = doc.extractions?.[0];
+                let exError = '';
+                if (latestEx?.extractedData) {
+                  try {
+                    const parsed = typeof latestEx.extractedData === 'string'
+                      ? JSON.parse(latestEx.extractedData)
+                      : latestEx.extractedData;
+                    if (parsed?.error) exError = String(parsed.error);
+                  } catch { /* ignore JSON parse errors */ }
+                }
+                const hasFailed = Boolean(exError) || (latestEx && latestEx.confidence === 0 && !doc.isVerified);
+                return (
                 <tr key={doc.id} className="border-t border-slate-100">
                   <td className="p-3 font-medium text-slate-800">{doc.originalFilename}</td>
                   <td className="p-3"><span className="px-2 py-1 rounded-full text-xs font-medium bg-blue-100 text-blue-800">{doc.documentType}</span></td>
                   <td className="p-3 text-slate-600">{doc.documentNumber || '—'}</td>
-                  <td className="p-3">{doc.isVerified ? <span className="text-green-600">✅ Processed</span> : <span className="text-orange-500">⏳ Pending</span>}</td>
+                  <td className="p-3">
+                    {doc.isVerified && !hasFailed ? (
+                      <span className="text-green-600">✅ Processed</span>
+                    ) : hasFailed ? (
+                      <span className="text-red-600 font-medium" title={exError || 'Data extraction failed'}>
+                        ❌ Extraction Failed
+                      </span>
+                    ) : (
+                      <span className="text-orange-500">⏳ Pending</span>
+                    )}
+                  </td>
                   <td className="p-3 text-right">
                     <div className="flex items-center justify-end gap-2">
-                      {!doc.isVerified && (
+                      {(!doc.isVerified || hasFailed) && (
                         <button onClick={() => handleProcess(doc.id)} disabled={processing === doc.id}
                           className="text-blue-600 hover:text-blue-800 text-sm font-medium disabled:opacity-50">
-                          {processing === doc.id ? 'Processing...' : '🔍 Extract Data'}
+                          {processing === doc.id ? 'Processing...' : (hasFailed ? '🔄 Retry Extract' : '🔍 Extract Data')}
                         </button>
                       )}
                       <button
@@ -780,7 +810,8 @@ function ProjectDetailPage({ currentUser }: { currentUser?: any }) {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         )}
@@ -1648,8 +1679,8 @@ function InspectionWorkspacePage() {
     try {
       const uploadRes = await API.uploadDocument(fd);
       await handleImportRfi(uploadRes.data.id);
-    } catch {
-      alert('Failed to upload RFI');
+    } catch (err: any) {
+      alert(err?.response?.data?.error || err?.message || 'Failed to upload RFI');
     }
     setUploadingRfi(false);
     e.target.value = '';
@@ -1679,8 +1710,8 @@ function InspectionWorkspacePage() {
     try {
       const uploadRes = await API.uploadDocument(fd);
       await handleImportItp(uploadRes.data.id);
-    } catch {
-      alert('Failed to upload ITP');
+    } catch (err: any) {
+      alert(err?.response?.data?.error || err?.message || 'Failed to upload ITP');
     }
     setUploadingItp(false);
     e.target.value = '';
@@ -3319,6 +3350,8 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
     const files = e.target.files;
     if (!files || files.length === 0) return;
     setUploadingType(docType);
+    const syncNotes: string[] = [];
+    const syncErrors: string[] = [];
     try {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
@@ -3327,9 +3360,24 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
         fd.append('documentType', docType);
         fd.append('inspectionId', inspection.id);
         if (inspection.projectId) fd.append('projectId', inspection.projectId);
-        await API.uploadInspectionDocument(inspection.id, fd);
+        const res = await API.uploadInspectionDocument(inspection.id, fd);
+        const s = res.data?.syncSummary;
+        if (s?.error) {
+          syncErrors.push(`${file.name}: ${s.error}`);
+        } else if (s && (s.activitiesAdded || s.itemsAdded || s.enrichedCount)) {
+          const parts: string[] = [];
+          if (s.activitiesAdded) parts.push(`${s.activitiesAdded} activities`);
+          if (s.enrichedCount) parts.push(`${s.enrichedCount} enriched`);
+          if (s.itemsAdded) parts.push(`${s.itemsAdded} materials`);
+          syncNotes.push(`${file.name}: ${parts.join(', ')}`);
+        }
       }
       onReload();
+      if (syncErrors.length > 0) {
+        alert(`Upload succeeded with extraction error(s):\n${syncErrors.join('\n')}`);
+      } else if (syncNotes.length > 0) {
+        alert(`Uploaded & synced:\n${syncNotes.join('\n')}`);
+      }
     } catch (err: any) {
       alert(err.response?.data?.error || `Failed to upload ${docType}`);
     } finally {
@@ -3478,6 +3526,16 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
               const isFormatDoc = doc.documentType === 'INSPECTION_REPORT' || doc.originalFilename.toLowerCase().endsWith('.docx') || doc.originalFilename.toLowerCase().endsWith('.doc');
               const isCurrentTemplate = inspection.selectedTemplate === doc.originalFilename || inspection.selectedTemplate === doc.originalFilename.replace(/\.doc$/i, '.docx');
               const extraction = doc.extractions?.[0];
+              let parsedEx: any = null;
+              if (extraction?.extractedData) {
+                try {
+                  parsedEx = typeof extraction.extractedData === 'string'
+                    ? JSON.parse(extraction.extractedData)
+                    : extraction.extractedData;
+                } catch { parsedEx = null; }
+              }
+              const actList = parsedEx ? (parsedEx.activities || parsedEx.clauses || []) : [];
+              const itemList = parsedEx ? (parsedEx.items || []) : [];
 
               return (
                 <div key={doc.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/80 transition">
@@ -3522,12 +3580,20 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
                         <span>{(doc.fileSizeBytes / 1024).toFixed(0)} KB</span>
                         <span>•</span>
                         <span>Uploaded: {new Date(doc.uploadedAt).toLocaleString()}</span>
-                        {extraction?.extractedData && (
+                        {parsedEx && !parsedEx.error && (
                           <>
                             <span>•</span>
                             <span className="text-slate-600 font-medium">
-                              {Array.isArray(extraction.extractedData.items) ? `${extraction.extractedData.items.length} materials` : ''}
-                              {Array.isArray(extraction.extractedData.activities) ? ` • ${extraction.extractedData.activities.length} activities` : ''}
+                              {Array.isArray(itemList) ? `${itemList.length} materials` : '0 materials'}
+                              {Array.isArray(actList) ? ` • ${actList.length} activities` : ''}
+                            </span>
+                          </>
+                        )}
+                        {parsedEx?.error && (
+                          <>
+                            <span>•</span>
+                            <span className="text-red-600 font-medium" title={parsedEx.error}>
+                              ❌ Extraction error
                             </span>
                           </>
                         )}
