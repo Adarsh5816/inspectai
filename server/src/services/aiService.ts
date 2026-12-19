@@ -91,6 +91,40 @@ export class AIService {
   }
 
   /**
+   * Robustly extract and parse JSON from Gemini responses (handles markdown fences,
+   * preamble/postscript prose, and multi-part responses).
+   */
+  public parseJsonSafe(rawText: string): any {
+    const raw = String(rawText || '').trim();
+    if (!raw) throw new Error('Gemini returned empty JSON text.');
+
+    const stripped = raw
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+
+    try {
+      return JSON.parse(stripped);
+    } catch { /* fall through to balanced brace extraction */ }
+
+    const startObj = stripped.indexOf('{');
+    const endObj = stripped.lastIndexOf('}');
+    if (startObj !== -1 && endObj > startObj) {
+      try {
+        return JSON.parse(stripped.slice(startObj, endObj + 1));
+      } catch { /* continue */ }
+    }
+
+    const startArr = stripped.indexOf('[');
+    const endArr = stripped.lastIndexOf(']');
+    if (startArr !== -1 && endArr > startArr) {
+      return JSON.parse(stripped.slice(startArr, endArr + 1));
+    }
+
+    return JSON.parse(stripped);
+  }
+
+  /**
    * Raw call to Google Gemini GenerateContent API
    */
   public async callGemini(contents: any[], systemInstruction?: string, responseSchema?: any): Promise<any> {
@@ -108,8 +142,6 @@ export class AIService {
       'gemini-2.0-flash',
       'gemini-flash-latest',
       'gemini-2.5-flash-lite',
-      'gemini-1.5-flash',
-      'gemini-3-flash-preview',
       'gemma-4-26b-a4b-it',
       'gemma-4-31b-it',
     ].filter(Boolean)));
@@ -134,7 +166,14 @@ export class AIService {
             ...contents.slice(1),
           ];
         }
-        const generationConfig: any = { temperature: 0.1 };
+        const generationConfig: any = {
+          temperature: 0.1,
+          maxOutputTokens: 8192,
+        };
+        if (/gemini-2\.5-/i.test(modelToTry) && responseSchema) {
+          // Disable hidden thinking overhead on structured JSON extraction to prevent timeouts and token truncation
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
         if (responseSchema && responseSchema.properties && !isGemma) {
           generationConfig.responseMimeType = 'application/json';
           generationConfig.responseSchema = responseSchema;
@@ -146,7 +185,8 @@ export class AIService {
         const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: typeof AbortSignal !== 'undefined' && (AbortSignal as any).timeout ? (AbortSignal as any).timeout(55000) : undefined,
         });
 
         if (!res.ok) {
@@ -161,9 +201,13 @@ export class AIService {
 
         const data: any = await res.json();
         const candidate = data.candidates?.[0];
-        const text = candidate?.content?.parts?.[0]?.text;
+        const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+        const text = parts
+          .filter((p: any) => !p?.thought && typeof p?.text === 'string')
+          .map((p: any) => p.text)
+          .join('') || parts[0]?.text;
         if (!text) {
-          lastError = new Error(`Gemini API (${modelToTry}) returned empty response.`);
+          lastError = new Error(`Gemini API (${modelToTry}) returned empty response (${candidate?.finishReason || 'unknown'}).`);
           continue;
         }
         return text;
@@ -279,12 +323,7 @@ ${cleanSample}`;
       { type: 'OBJECT' }
     );
 
-    try {
-      const cleanJson = jsonText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-      return JSON.parse(cleanJson);
-    } catch {
-      return JSON.parse(jsonText);
-    }
+    return this.parseJsonSafe(jsonText);
   }
 
   private async callGeminiWithFile(filePath: string, prompt: string, systemInstruction: string): Promise<any> {
@@ -292,13 +331,24 @@ ${cleanSample}`;
       throw new Error(`File not found: ${filePath}`);
     }
 
-    const buffer = fs.readFileSync(filePath);
     const ext = path.extname(filePath).toLowerCase();
-    const mimeType =
-      ext === '.pdf' ? 'application/pdf'
-        : ext === '.png' ? 'image/png'
-        : ext === '.webp' ? 'image/webp'
-        : 'image/jpeg';
+    const supportedMimes: Record<string, string> = {
+      '.pdf': 'application/pdf',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+    };
+    const mimeType = supportedMimes[ext];
+    if (!mimeType) {
+      throw new Error(`Unsupported file format "${ext}" for multimodal binary vision; extract text first.`);
+    }
+
+    const buffer = fs.readFileSync(filePath);
+    if (buffer.length > 18 * 1024 * 1024) {
+      throw new Error(`File "${path.basename(filePath)}" exceeds 18 MB multimodal inline limit.`);
+    }
     const base64Data = buffer.toString('base64');
 
     const jsonText = await this.callGemini(
@@ -307,12 +357,7 @@ ${cleanSample}`;
       { type: 'OBJECT' }
     );
 
-    try {
-      const cleanJson = jsonText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-      return JSON.parse(cleanJson);
-    } catch {
-      return JSON.parse(jsonText);
-    }
+    return this.parseJsonSafe(jsonText);
   }
 
   /**
@@ -478,14 +523,17 @@ RULES:
 - Extract every test report page verbatim (do NOT invent pressure, holding time, gauge serials, or due dates; leave null/"" if not shown).
 - Capture exact Pressure Gauge numbers and Calibration Due Dates shown on each test report.`;
 
-    if (rawTextFallback && rawTextFallback.trim().length >= 300) {
+    const hasSubstantiveTestText =
+      rawTextFallback.trim().length >= 500 ||
+      (rawTextFallback.trim().length >= 150 && /\b(?:bar\s*g|kg\/cm|psi|mpa|hydro|gauge|report\s*no|holding\s*time|lpi|dpt|pmi)\b/i.test(rawTextFallback));
+
+    if (hasSubstantiveTestText) {
       const jsonText = await this.callGemini(
         [{ role: 'user', parts: [{ text: `${prompt}\n\nDOCUMENT TEXT:\n${rawTextFallback.substring(0, 18000)}` }] }],
         'You are a specialized QA/QC test evidence extraction agent. Return pure JSON only.',
         { type: 'OBJECT' }
       );
-      const cleanJson = jsonText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-      return JSON.parse(cleanJson);
+      return this.parseJsonSafe(jsonText);
     }
 
     return this.callGeminiWithFile(
@@ -579,8 +627,7 @@ Return a structured JSON mapping plan mapping each tableIndex to its correct sem
     );
 
     try {
-      const cleanJson = jsonText.replace(/^```json\s*/, '').replace(/```\s*$/, '').trim();
-      return JSON.parse(cleanJson);
+      return this.parseJsonSafe(jsonText);
     } catch {
       return JSON.parse(jsonText);
     }
@@ -667,8 +714,7 @@ RULES:
       'You are a Principal QA/QC TPIA document extraction specialist. Return valid JSON only.',
       { type: 'OBJECT' }
     );
-    const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    return JSON.parse(cleanJson);
+    return this.parseJsonSafe(jsonText);
   }
 
   /**
@@ -687,6 +733,7 @@ RULES:
     observations: any[];
     photos: any[];
     documents: Array<{ id: string; documentType: string; originalFilename: string; extractedSummary: any; rawExcerpt: string }>;
+    scannedFiles?: Array<{ filename: string; mimeType: string; dataBase64: string }>;
   }): Promise<any> {
     const prompt = `You are a Principal Lead QA/QC Third-Party Inspection (TPIA) Engineer writing an audit-ready, crystal-clear inspection dossier & Flash/Inspection Report (ADNOC / Wood / NMDC / KTI / OCA Global standard).
 
@@ -832,13 +879,22 @@ Return PURE JSON ONLY matching:
   "validationWarnings": ["string"]
 }`;
 
+    const parts: any[] = [];
+    if (Array.isArray(context.scannedFiles)) {
+      for (const sf of context.scannedFiles) {
+        if (sf?.dataBase64 && sf?.mimeType) {
+          parts.push({ inlineData: { mimeType: sf.mimeType, data: sf.dataBase64 } });
+        }
+      }
+    }
+    parts.push({ text: prompt });
+
     const jsonText = await this.callGemini(
-      [{ role: 'user', parts: [{ text: prompt }] }],
+      [{ role: 'user', parts }],
       'You are a Principal Lead QA/QC Third-Party Inspection Engineer. Return pure JSON only.',
       { type: 'OBJECT' }
     );
-    const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    return JSON.parse(cleanJson);
+    return this.parseJsonSafe(jsonText);
   }
 
   /**
@@ -880,8 +936,7 @@ REQUIREMENTS:
       { type: 'OBJECT' }
     );
 
-    const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    return JSON.parse(cleanJson);
+    return this.parseJsonSafe(jsonText);
   }
 
   /**
@@ -918,8 +973,7 @@ Inspect the photograph and return PURE JSON ONLY:
       { type: 'OBJECT' }
     );
 
-    const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    return JSON.parse(cleanJson);
+    return this.parseJsonSafe(jsonText);
   }
 }
 

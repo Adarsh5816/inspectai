@@ -62,9 +62,13 @@ export interface TimesheetData {
   includePhotos?: boolean;
 }
 
+function stripInvalidXmlChars(text: string): string {
+  return String(text || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
+}
+
 function escapeXml(unsafe: string): string {
   if (!unsafe) return '';
-  return String(unsafe)
+  return stripInvalidXmlChars(unsafe)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -676,10 +680,10 @@ export class ReportService {
         dateFormatted
       );
 
+      docXml = stripInvalidXmlChars(docXml);
       const xmlValidation = XMLValidator.validate(docXml);
       if (xmlValidation !== true) {
         console.error('XML Validation Error in OCA Flash Report:', xmlValidation.err);
-        fs.writeFileSync('debug_docXml.xml', docXml);
         throw new Error(`Generated document XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
       }
       zip.file(docXmlPath, docXml);
@@ -1758,11 +1762,13 @@ export class ReportService {
       docXml = this.setCellValueAfterLabel(docXml, 'Date', dateStr);
     }
 
+    // Strip any illegal XML 1.0 control characters copied from source documents before saving
+    docXml = stripInvalidXmlChars(docXml);
+
     // Validate XML integrity to ensure generated document is not corrupted
     const xmlValidation = XMLValidator.validate(docXml);
     if (xmlValidation !== true) {
       console.error('XML Validation Error in generated report:', xmlValidation.err);
-      fs.writeFileSync('debug_docXml.xml', docXml);
       throw new Error(`Generated document XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
     }
 
@@ -4115,7 +4121,7 @@ ${rowsXml}
           content = this.updateFooterXml(content, dateStr, inspection.inspector?.fullName || '');
         }
 
-        zip.file(file, content);
+        zip.file(file, stripInvalidXmlChars(content));
       } catch (err) {
         console.error(`Error updating header/footer ${file}:`, err);
       }
@@ -4809,6 +4815,7 @@ ${rowsXml}
       }
     }
 
+    docXml = stripInvalidXmlChars(docXml);
     const xmlValidation = XMLValidator.validate(docXml);
     if (xmlValidation !== true) {
       throw new Error(`Generated timesheet XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
@@ -4817,7 +4824,7 @@ ${rowsXml}
     // Normalize any KTI floating/RTL VML header shapes so Preview, Word, and PDF render identically
     for (const hdrFile of Object.keys(zip.files).filter(f => f.includes('header') && f.endsWith('.xml'))) {
       const hdrXml = await zip.files[hdrFile].async('text');
-      const normalizedHdr = this.normalizeKtiFloatingHeader(hdrXml);
+      const normalizedHdr = stripInvalidXmlChars(this.normalizeKtiFloatingHeader(hdrXml));
       if (normalizedHdr !== hdrXml) {
         zip.file(hdrFile, normalizedHdr);
       }
@@ -5176,7 +5183,7 @@ ${rowsXml}
       ftrXml = ftrXml
         .replace(/Inspector[’']s name/g, escapeXml(inspectorName || 'Inspector'))
         .replace(/DD\/MM\/YYYY/g, escapeXml(dateFormatted));
-      zip.file('word/footer1.xml', ftrXml);
+      zip.file('word/footer1.xml', stripInvalidXmlChars(ftrXml));
     }
 
     return updatedDoc;

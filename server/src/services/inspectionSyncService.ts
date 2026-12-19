@@ -632,40 +632,63 @@ export async function synthesizeInspectionWithAI(
 
   const allDocs = [...inspection.documents, ...projDocs];
   const docSvc = new DocumentService();
+  const aiService = new AIService();
 
-  // Process any unprocessed docs still present on disk before synthesizing
+  // Process any unprocessed docs (or docs lacking AI enrichment) still on disk, and gather scanned PDFs/images
   const preparedDocs: Array<{ id: string; documentType: string; originalFilename: string; extractedSummary: any; rawExcerpt: string }> = [];
+  const scannedFiles: Array<{ filename: string; mimeType: string; dataBase64: string }> = [];
+
   for (const doc of allDocs) {
+    if (doc.documentType === 'INSPECTION_REPORT') continue;
     let parsedEx = parseStoredExtraction(doc);
     let rawText = doc.extractions?.[0]?.rawText || '';
+    const resolvedPath = docSvc.resolveDocumentPath(doc.storageKey);
+    const hasFile = fs.existsSync(resolvedPath);
+    const needsReprocess =
+      !parsedEx ||
+      Boolean(parsedEx.error) ||
+      (aiService.isEnabled() && !parsedEx.aiEnhanced && !['RFI', 'ITP', 'OFFER_LIST', 'OFFER_LETTER'].includes(doc.documentType));
 
-    if ((!parsedEx || parsedEx.error) && doc.documentType !== 'INSPECTION_REPORT') {
-      const resolvedPath = docSvc.resolveDocumentPath(doc.storageKey);
-      if (fs.existsSync(resolvedPath)) {
-        try {
-          const proc = await docSvc.processDocument(doc.id, resolvedPath, doc.documentType);
-          parsedEx = proc.extractedData;
-          rawText = proc.rawText || rawText;
-          if (!parsedEx?.error) {
-            await prisma.document.update({ where: { id: doc.id }, data: { isVerified: true } }).catch(() => {});
-          }
-        } catch (err: any) {
-          console.warn(`[ai-synthesize] Skipped re-extract for ${doc.originalFilename}:`, err?.message);
+    if (needsReprocess && hasFile) {
+      try {
+        const proc = await docSvc.processDocument(doc.id, resolvedPath, doc.documentType);
+        parsedEx = proc.extractedData;
+        rawText = proc.rawText || rawText;
+        if (!parsedEx?.error) {
+          await prisma.document.update({ where: { id: doc.id }, data: { isVerified: true } }).catch(() => {});
         }
+      } catch (err: any) {
+        console.warn(`[ai-synthesize] Skipped re-extract for ${doc.originalFilename}:`, err?.message);
       }
     }
 
-    if (doc.documentType === 'INSPECTION_REPORT') continue;
+    if (rawText.trim().length < 150 && hasFile && scannedFiles.length < 3) {
+      const ext = doc.originalFilename.toLowerCase().split('.').pop() || '';
+      const mimeMap: Record<string, string> = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+      const mime = mimeMap[ext];
+      if (mime) {
+        try {
+          const stat = fs.statSync(resolvedPath);
+          if (stat.size <= 8 * 1024 * 1024) {
+            scannedFiles.push({
+              filename: doc.originalFilename,
+              mimeType: mime,
+              dataBase64: fs.readFileSync(resolvedPath).toString('base64'),
+            });
+          }
+        } catch { /* ignore unreadable file */ }
+      }
+    }
+
     preparedDocs.push({
       id: doc.id,
       documentType: doc.documentType,
       originalFilename: doc.originalFilename,
       extractedSummary: parsedEx && !parsedEx.error ? parsedEx : {},
-      rawExcerpt: String(rawText || '').slice(0, 2500),
+      rawExcerpt: String(rawText || '').slice(0, 3500),
     });
   }
 
-  const aiService = new AIService();
   let aiPayload: any = null;
   let aiEnhanced = false;
   const counts = {
@@ -691,13 +714,58 @@ export async function synthesizeInspectionWithAI(
         observations: inspection.observations || [],
         photos: inspection.photos || [],
         documents: preparedDocs,
+        scannedFiles,
       });
       aiEnhanced = Boolean(aiPayload && typeof aiPayload === 'object');
     } catch (aiErr: any) {
       validationWarnings.push(`AI synthesis fallback notice: ${aiErr?.message || 'Gemini unavailable'}; used deterministic synthesis.`);
     }
   } else {
-    validationWarnings.push('GEMINI_API_KEY is not configured; using deterministic multi-document extraction.');
+    validationWarnings.push('GEMINI_API_KEY is not configured on the server; used deterministic multi-document extraction.');
+  }
+
+  if (!aiPayload) {
+    // Build deterministic fallback payload from preparedDocs so metadata, gauges, and test results still populate cleanly
+    const detMeta: any = {};
+    const detResults: any[] = [];
+    const detInstruments: any[] = [];
+
+    for (const d of preparedDocs) {
+      const ex = d.extractedSummary || {};
+      if (!detMeta.customerName && (ex.customerName || ex.clientName || ex.client)) detMeta.customerName = ex.customerName || ex.clientName || ex.client;
+      if (!detMeta.epcContractor && (ex.contractorName || ex.epcContractor || ex.contractor)) detMeta.epcContractor = ex.contractorName || ex.epcContractor || ex.contractor;
+      if (!detMeta.supplierName && (ex.supplierName || ex.vendorName || ex.supplier || ex.vendor)) detMeta.supplierName = ex.supplierName || ex.vendorName || ex.supplier || ex.vendor;
+      if (!detMeta.poNumber && ex.poNumber) detMeta.poNumber = ex.poNumber;
+      if (!detMeta.notificationNo && ex.rfiNumber) detMeta.notificationNo = ex.rfiNumber;
+      if (!detMeta.itpNumber && (ex.itpNumber || ex.itpReference)) detMeta.itpNumber = ex.itpNumber || ex.itpReference;
+      if (!detMeta.itpRevision && (ex.itpRevision || ex.revision)) detMeta.itpRevision = ex.itpRevision || ex.revision;
+      if (!detMeta.location && ex.inspectionLocation) detMeta.location = ex.inspectionLocation;
+      if (!detMeta.materialDescription && (ex.materialDescription || ex.itemDescription)) detMeta.materialDescription = ex.materialDescription || ex.itemDescription;
+      if (!detMeta.inspectionDates && (ex.inspectionDates || ex.inspectionDate)) detMeta.inspectionDates = ex.inspectionDates || ex.inspectionDate;
+
+      if (Array.isArray(ex.testReports)) detResults.push(...ex.testReports);
+      if (Array.isArray(ex.instruments)) detInstruments.push(...ex.instruments);
+      if (ex.instrumentName && (ex.certificateNumber || ex.expiryDate)) {
+        detInstruments.push({
+          instrumentName: ex.instrumentName,
+          serialNumber: ex.certificateNumber || d.originalFilename,
+          certificateNo: ex.certificateNumber || '',
+          calibratedDate: ex.calibrationDate || '',
+          expiryDate: ex.expiryDate || '',
+        });
+      }
+    }
+
+    const rs = new ReportService();
+    aiPayload = {
+      metadata: detMeta,
+      summaryNarrative: rs.synthesizeInspectionSummary(inspection, inspection.project),
+      activityEnrichments: [],
+      testResults: detResults,
+      instruments: detInstruments,
+      attendees: [],
+      observations: [],
+    };
   }
 
   if (aiPayload) {
@@ -927,18 +995,6 @@ export async function synthesizeInspectionWithAI(
         if (w && !validationWarnings.includes(String(w))) validationWarnings.push(String(w));
       }
     }
-  } else {
-    // Deterministic fallback synthesis across extracted supporting docs when GEMINI_API_KEY is absent
-    const rs = new ReportService();
-    const shouldReplaceSummary =
-      Boolean(options?.forceOverwriteSummary) ||
-      !inspection.summaryNarrative ||
-      inspection.summaryNarrative.trim().length < 20 ||
-      rs.isAutoSynthesizedSummary(inspection.summaryNarrative);
-    if (shouldReplaceSummary) {
-      const synth = rs.synthesizeInspectionSummary(inspection, inspection.project);
-      await prisma.inspection.update({ where: { id: inspectionId }, data: { summaryNarrative: synth } }).catch(() => {});
-    }
   }
 
   const updated = await prisma.inspection.findUnique({
@@ -984,7 +1040,7 @@ export async function synthesizeInspectionWithAI(
     aiEnhanced,
     summary: aiEnhanced
       ? `AI synthesized full inspection across ${preparedDocs.length} document(s): enriched ${counts.activitiesEnriched} activities, added ${counts.resultsAdded} test result(s), ${counts.instrumentsAdded} gauge(s), ${counts.attendeesAdded} attendee(s), ${counts.observationsAdded} observation(s).`
-      : `Deterministic synthesis completed across ${preparedDocs.length} document(s).`,
+      : `Extracted from ${preparedDocs.length} document(s) (deterministic mode): added ${counts.resultsAdded} test result(s), ${counts.instrumentsAdded} gauge(s), filled ${counts.metadataFilled} metadata field(s).`,
     counts,
     validationWarnings,
     inspection: updated,

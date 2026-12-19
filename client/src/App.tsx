@@ -1545,10 +1545,12 @@ function InspectionWorkspacePage() {
       } else {
         await load();
       }
-      setAiWarnings(Array.isArray(res.data?.validationWarnings) ? res.data.validationWarnings : []);
-      alert(res.data?.summary || 'AI synthesis completed!');
+      const warnings: string[] = Array.isArray(res.data?.validationWarnings) ? res.data.validationWarnings : [];
+      setAiWarnings(warnings);
+      const summaryText = res.data?.summary || 'AI synthesis completed!';
+      alert(!res.data?.aiEnhanced && warnings.length > 0 ? `${summaryText}\n\nNote: ${warnings[0]}` : summaryText);
     } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to synthesize inspection with AI');
+      alert(err?.response?.data?.error || err?.message || 'Failed to synthesize inspection with AI');
     } finally {
       setAiSynthesizing(false);
     }
@@ -6357,11 +6359,24 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
   } | null>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
 
-  // Render docx Blob into DOM
+  // Render docx Blob into DOM with ZIP magic-byte verification
   const renderDocxBlob = async (blob: Blob) => {
     if (!previewContainerRef.current) return;
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+    if (!isZip) {
+      const txt = new TextDecoder().decode(bytes.slice(0, 1000)).trim();
+      try {
+        const parsed = JSON.parse(txt);
+        if (parsed?.error) throw new Error(parsed.error);
+      } catch (e: any) {
+        if (e?.message && !e.message.includes('JSON')) throw e;
+      }
+      throw new Error(txt && txt.length < 300 ? txt : 'Server did not return a valid Word (.docx) file for preview.');
+    }
     previewContainerRef.current.innerHTML = '';
-    await renderAsync(blob, previewContainerRef.current, undefined, {
+    await renderAsync(buf, previewContainerRef.current, undefined, {
       inWrapper: true,
       breakPages: true,
       renderHeaders: true,
@@ -6447,7 +6462,14 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
         setSelectedTemplate(filtered[0].name);
       }
       loadPreview(chosen);
-    }).catch(() => {});
+    }).catch((err: any) => {
+      if (cancelled) return;
+      const fallbackChosen = inspection.selectedTemplate || 'master-template.docx';
+      setSelectedTemplate(fallbackChosen);
+      loadPreview(fallbackChosen).catch(() => {
+        setPreviewError(err?.response?.data?.error || err?.message || 'Failed to load templates for preview.');
+      });
+    });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inspection.id]);
@@ -7211,8 +7233,13 @@ function TimesheetTab({ inspection }: { inspection: any; onReload?: () => void }
       const blob = res.data;
       setPreviewBlob(blob);
       if (tsPreviewRef.current) {
+        const buf = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+          throw new Error('Server did not return a valid Word (.docx) file for Timesheet preview.');
+        }
         tsPreviewRef.current.innerHTML = '';
-        await renderAsync(blob, tsPreviewRef.current, undefined, {
+        await renderAsync(buf, tsPreviewRef.current, undefined, {
           inWrapper: true,
           breakPages: true,
           renderHeaders: true,
@@ -7221,7 +7248,14 @@ function TimesheetTab({ inspection }: { inspection: any; onReload?: () => void }
         });
       }
     } catch (err: any) {
-      setPreviewError(err.response?.data?.error || err.message || 'Failed to preview KTI Timesheet');
+      if (err?.response?.data instanceof Blob) {
+        try {
+          const parsed = JSON.parse(await err.response.data.text());
+          setPreviewError(parsed?.error || 'Failed to preview KTI Timesheet');
+          return;
+        } catch { /* fall through */ }
+      }
+      setPreviewError(err?.response?.data?.error || err?.message || 'Failed to preview KTI Timesheet');
     } finally {
       setPreviewLoading(false);
     }
