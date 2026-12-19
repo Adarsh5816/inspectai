@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { XMLValidator } from 'fast-xml-parser';
 import prisma from '../db/prisma';
+import { buildCleanPhotoCaption } from './aiService';
 
 const TEMPLATES_DIR = process.env.TEMPLATES_DIR || path.resolve(__dirname, '../../../templates');
 const STORAGE_DIR = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
@@ -3957,7 +3958,13 @@ ${rowsXml}
 
           photoCards.push({
             rId,
-            caption: p.caption || p.category || `Inspection Photo ${i + 1}`,
+            caption: buildCleanPhotoCaption({
+              rawCaption: p.caption,
+              originalFilename: p.originalFilename,
+              category: p.aiSuggestedCategory || p.category,
+              index: i,
+              total: photos.length,
+            }),
             widthPt,
             heightPt,
           });

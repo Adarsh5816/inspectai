@@ -7,6 +7,7 @@ import { ReportService } from '../services/reportService';
 import { AccessControlService } from '../services/accessControlService';
 import prisma from '../db/prisma';
 import { CleanupService } from '../services/cleanupService';
+import { buildCleanPhotoCaption } from '../services/aiService';
 
 const router = Router();
 const reportService = new ReportService();
@@ -449,8 +450,17 @@ router.get('/export-package/:inspectionId', async (req, res) => {
       }
       if (photoBuf) {
         const cat = safeName(p.category || 'Photo');
-        const fname = p.originalFilename || `${p.id}.jpg`;
-        addToFolder('06_Inspection_Photos', `${String(i + 1).padStart(2, '0')}_${cat}_${fname}`, photoBuf);
+        const cleanBase = safeName(
+          buildCleanPhotoCaption({
+            rawCaption: p.caption,
+            originalFilename: p.originalFilename,
+            category: p.category,
+            index: i,
+            total: (inspection.photos || []).length,
+          })
+        );
+        const ext = path.extname(p.originalFilename || p.storageKey || '.jpg') || '.jpg';
+        addToFolder('06_Inspection_Photos', `${String(i + 1).padStart(2, '0')}_${cat}_${cleanBase}${ext}`, photoBuf);
       }
     }
 

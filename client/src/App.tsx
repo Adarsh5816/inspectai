@@ -5723,6 +5723,9 @@ function PhotosTab({ inspection, onReload }: any) {
   const [batchCategory, setBatchCategory] = useState('');
   const [batchItemId, setBatchItemId] = useState('');
   const [batchProcessing, setBatchProcessing] = useState(false);
+  const [autoCaptioning, setAutoCaptioning] = useState(false);
+  const [editingPhotoId, setEditingPhotoId] = useState<string | null>(null);
+  const [editCaptionText, setEditCaptionText] = useState('');
 
   const photos = inspection.photos || [];
   const allSelected = photos.length > 0 && selectedPhotoIds.length === photos.length;
@@ -5820,6 +5823,32 @@ function PhotosTab({ inspection, onReload }: any) {
     }
   };
 
+  const handleAutoCaptionAll = async () => {
+    setAutoCaptioning(true);
+    try {
+      const hasGeneric = photos.some((p: any) => !p.caption || /whatsapp|img[-_]\d+|pxl_|dsc/i.test(p.caption));
+      const res = await API.autoCaptionPhotos(inspection.id, !hasGeneric);
+      alert(res.data?.message || 'Photo captions updated!');
+      onReload();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to auto-rename photos');
+    } finally {
+      setAutoCaptioning(false);
+    }
+  };
+
+  const handleSaveCaption = async (photoId: string) => {
+    const trimmed = editCaptionText.trim();
+    if (!trimmed) return;
+    try {
+      await API.updatePhoto(photoId, { caption: trimmed });
+      setEditingPhotoId(null);
+      onReload();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to update caption');
+    }
+  };
+
   return (
     <div>
       <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
@@ -5833,7 +5862,17 @@ function PhotosTab({ inspection, onReload }: any) {
           <p className="text-xs text-slate-500 mt-0.5">Select multiple photos to batch delete, re-categorize, or link to items</p>
         </div>
         {photos.length > 0 && (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={handleAutoCaptionAll}
+              disabled={autoCaptioning}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white transition flex items-center gap-1.5 shadow-sm disabled:opacity-50"
+              title="Replace WhatsApp/IMG filenames with clean AI engineering captions"
+            >
+              <span>✨</span>
+              <span>{autoCaptioning ? 'Renaming...' : 'Clean / AI Rename Photos'}</span>
+            </button>
             <button
               onClick={handleSelectAll}
               className="text-xs font-medium px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 transition flex items-center gap-1.5 shadow-sm"
@@ -5994,9 +6033,46 @@ function PhotosTab({ inspection, onReload }: any) {
               </div>
 
               <div className="p-2.5">
-                <p className="text-xs font-semibold text-slate-800 truncate" title={p.caption || 'No caption'}>
-                  {p.caption || 'Inspection Photo'}
-                </p>
+                {editingPhotoId === p.id ? (
+                  <div onClick={e => e.stopPropagation()} className="flex items-center gap-1 mb-1">
+                    <input
+                      type="text"
+                      value={editCaptionText}
+                      onChange={e => setEditCaptionText(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') handleSaveCaption(p.id);
+                        if (e.key === 'Escape') setEditingPhotoId(null);
+                      }}
+                      className="flex-1 min-w-0 px-2 py-1 text-xs border border-blue-400 rounded focus:outline-none"
+                      autoFocus
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleSaveCaption(p.id)}
+                      className="px-2 py-1 text-[11px] bg-blue-600 text-white rounded font-semibold"
+                    >
+                      Save
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-start justify-between gap-1">
+                    <p className="text-xs font-semibold text-slate-800 truncate flex-1" title={p.caption || 'No caption'}>
+                      {p.caption || 'Inspection Photo'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingPhotoId(p.id);
+                        setEditCaptionText(p.caption || '');
+                      }}
+                      className="text-slate-400 hover:text-blue-600 text-xs px-1 shrink-0"
+                      title="Rename photo caption"
+                    >
+                      ✏️
+                    </button>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                   <span className="px-2 py-0.5 rounded-full text-xs bg-blue-100 text-blue-700 font-medium">
                     {p.category}

@@ -883,4 +883,107 @@ REQUIREMENTS:
     const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
     return JSON.parse(cleanJson);
   }
+
+  /**
+   * Multimodal vision analyzer for inspection photos (handles WhatsApp / phone camera images cleanly).
+   */
+  public async analyzeInspectionPhoto(
+    imageBuffer: Buffer,
+    mimeType: string,
+    context?: { itemTag?: string; category?: string; activityName?: string; materialDescription?: string }
+  ): Promise<{ caption: string; suggestedCategory: string; ocrText: string }> {
+    const prompt = `You are a QA/QC Third-Party Inspection Engineer labeling an inspection photograph for a formal client report.
+CONTEXT:
+- Material / Equipment: ${context?.materialDescription || 'Industrial Equipment / Piping / Valves'}
+- Tag / Item: ${context?.itemTag || 'N/A'}
+- Activity: ${context?.activityName || 'N/A'}
+- Hint Category: ${context?.category || 'Other'}
+
+Inspect the photograph and return PURE JSON ONLY:
+{
+  "caption": "string (Concise 4-10 word engineering caption describing what is visibly shown, e.g. 'Hydrostatic Test Gauge Dial Reading 162 BAR G', 'Valve Nameplate and Tag No. Verification', 'PMI Examination on Steam Spool Flange'. NEVER mention filenames, WhatsApp, IMG, dates, or camera IDs.)",
+  "suggestedCategory": "Name Plate | Tag Verification | Body | Bonnet | Actuator | Calibration | Leak Test | FE Test | Stroke Test | Dimension | Painting | Other",
+  "ocrText": "string (Any clearly readable text, serial numbers, gauge range/reading, or tag markings visible in the image, else empty string)"
+}`;
+
+    const jsonText = await this.callGemini(
+      [{
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType: mimeType || 'image/jpeg', data: imageBuffer.toString('base64') } },
+          { text: prompt },
+        ],
+      }],
+      'You are an expert QA/QC inspection photo classifier. Return pure JSON only.',
+      { type: 'OBJECT' }
+    );
+
+    const cleanJson = String(jsonText || '').replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+    return JSON.parse(cleanJson);
+  }
+}
+
+const GENERIC_PHOTO_NAME_RE = /^(?:whatsapp[\s_-]*image(?:\s+at)?[\s\d.\-_:a-z]*|img[-_\s]*[\d_-]+(?:wa\d+)?(?:[-_\s]*hdr)?|pxl[-_\s]*[\d_-]+|dscn?[-_\s]*[\d_-]+|dcim[-_\s\d_]*|photo[-_\s]*[\d_-]+|pic[-_\s]*[\d_-]+|screenshot[-_\s\d_-]*|image(?:\s*\(\d+\))?|\d{6,})(?:\.[a-z0-9]{2,5})?$/i;
+
+/**
+ * Returns true when a photo name/caption is just a raw camera, WhatsApp, or generic image filename.
+ */
+export function isGenericPhotoFilename(value?: string | null): boolean {
+  const s = String(value || '').trim();
+  if (!s) return true;
+  if (/^whatsapp[\s_-]*image/i.test(s)) return true;
+  if (/^img[-_]\d{8}[-_]wa\d+/i.test(s)) return true;
+  if (GENERIC_PHOTO_NAME_RE.test(s)) return true;
+  // Also catch multi-photo suffixes like "WhatsApp Image ... (1)"
+  const stripped = s.replace(/\s*\(\d+\)\s*$/, '').trim();
+  if (/^whatsapp[\s_-]*image/i.test(stripped) || GENERIC_PHOTO_NAME_RE.test(stripped)) return true;
+  return false;
+}
+
+/**
+ * Build a clean engineering photo caption when no user caption exists or the filename is WhatsApp/camera gibberish.
+ */
+export function buildCleanPhotoCaption(opts: {
+  rawCaption?: string | null;
+  originalFilename?: string | null;
+  category?: string | null;
+  itemTag?: string | null;
+  activityName?: string | null;
+  clauseNumber?: string | null;
+  index?: number;
+  total?: number;
+}): string {
+  const raw = String(opts.rawCaption || '').trim();
+  if (raw && !isGenericPhotoFilename(raw)) {
+    // Strip trailing file extension if user left e.g. "Hydro_Gauge.jpg"
+    return raw.replace(/\.(?:jpe?g|png|gif|webp|bmp|tiff)$/i, '').trim() || 'Inspection Photo';
+  }
+
+  const origClean = String(opts.originalFilename || '')
+    .replace(/\.(?:jpe?g|png|gif|webp|bmp|tiff)$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  if (origClean && !isGenericPhotoFilename(opts.originalFilename)) {
+    return origClean;
+  }
+
+  const parts: string[] = [];
+  if (opts.clauseNumber && opts.activityName) {
+    parts.push(`Clause ${opts.clauseNumber} - ${opts.activityName}`);
+  } else if (opts.activityName) {
+    parts.push(opts.activityName);
+  }
+  if (opts.category && opts.category !== 'Other' && !parts.join(' ').toLowerCase().includes(opts.category.toLowerCase())) {
+    parts.push(opts.category);
+  }
+  if (opts.itemTag && !parts.join(' ').toLowerCase().includes(opts.itemTag.toLowerCase())) {
+    parts.push(opts.itemTag);
+  }
+
+  const base = parts.length > 0 ? parts.join(' – ') : 'Inspection Photograph';
+  const idx = opts.index !== undefined ? opts.index + 1 : 0;
+  if (idx > 0 && ((opts.total && opts.total > 1) || parts.length === 0)) {
+    return `${base} #${idx}`;
+  }
+  return base;
 }

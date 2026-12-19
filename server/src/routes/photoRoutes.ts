@@ -3,6 +3,7 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import prisma from '../db/prisma';
+import { AIService, buildCleanPhotoCaption, isGenericPhotoFilename } from '../services/aiService';
 
 const router = Router();
 const storageDir = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
@@ -33,22 +34,73 @@ router.post('/upload', upload.any(), async (req, res) => {
     const { inspectionId, category, caption, itemId, activityId, resultId } = req.body;
     if (!inspectionId) return res.status(400).json({ error: 'inspectionId is required' });
 
+    const [inspectionMeta, itemMeta, actMeta, existingPhotoCount] = await Promise.all([
+      prisma.inspection.findUnique({ where: { id: inspectionId }, select: { materialDescription: true } }).catch(() => null),
+      itemId ? prisma.inspectionItem.findUnique({ where: { id: String(itemId) }, select: { tagNumber: true } }).catch(() => null) : Promise.resolve(null),
+      activityId ? prisma.inspectionActivity.findUnique({ where: { id: String(activityId) }, select: { clauseNumber: true, activityName: true } }).catch(() => null) : Promise.resolve(null),
+      prisma.photo.count({ where: { inspectionId } }).catch(() => 0),
+    ]);
+
+    const aiService = new AIService();
+    const canAiAnalyze = aiService.isEnabled() && (!caption || isGenericPhotoFilename(caption)) && rawFiles.length <= 6;
+
     const createdPhotos = [];
     for (let i = 0; i < rawFiles.length; i++) {
       const file = rawFiles[i];
-      let photoCaption = caption ? caption.trim() : file.originalname;
-      if (rawFiles.length > 1 && caption) {
-        photoCaption = `${caption} (${i + 1})`;
-      }
-
+      let fileBuf: Buffer | null = null;
       let base64Data: string | null = null;
       try {
         if (file.buffer) {
+          fileBuf = file.buffer;
           base64Data = file.buffer.toString('base64');
         } else if (file.path && fs.existsSync(file.path)) {
-          base64Data = fs.readFileSync(file.path).toString('base64');
+          fileBuf = fs.readFileSync(file.path);
+          base64Data = fileBuf.toString('base64');
         }
       } catch {}
+
+      let effectiveCategory = category || 'Other';
+      let ocrExtractedText: string | undefined;
+      let aiSuggestedCategory: string | undefined;
+      let photoCaption = '';
+
+      if (caption && !isGenericPhotoFilename(caption)) {
+        photoCaption = rawFiles.length > 1 ? `${caption.trim()} (${i + 1})` : caption.trim();
+      } else {
+        if (canAiAnalyze && fileBuf && fileBuf.length <= 6 * 1024 * 1024) {
+          try {
+            const aiPhoto = await aiService.analyzeInspectionPhoto(fileBuf, file.mimetype || 'image/jpeg', {
+              itemTag: itemMeta?.tagNumber || undefined,
+              category: effectiveCategory,
+              activityName: actMeta ? `${actMeta.clauseNumber} - ${actMeta.activityName}` : undefined,
+              materialDescription: inspectionMeta?.materialDescription || undefined,
+            });
+            if (aiPhoto?.caption && !isGenericPhotoFilename(aiPhoto.caption)) {
+              photoCaption = aiPhoto.caption.trim();
+            }
+            if (aiPhoto?.suggestedCategory) {
+              aiSuggestedCategory = aiPhoto.suggestedCategory.trim();
+              if (!category || category === 'Other') effectiveCategory = aiSuggestedCategory;
+            }
+            if (aiPhoto?.ocrText) ocrExtractedText = aiPhoto.ocrText.trim();
+          } catch (aiErr: any) {
+            console.warn('[photoRoutes/upload] AI caption notice (using clean fallback):', aiErr?.message);
+          }
+        }
+
+        if (!photoCaption) {
+          photoCaption = buildCleanPhotoCaption({
+            rawCaption: caption,
+            originalFilename: file.originalname,
+            category: effectiveCategory,
+            itemTag: itemMeta?.tagNumber,
+            activityName: actMeta?.activityName,
+            clauseNumber: actMeta?.clauseNumber,
+            index: existingPhotoCount + i,
+            total: existingPhotoCount + rawFiles.length,
+          });
+        }
+      }
 
       const photo = await prisma.photo.create({
         data: {
@@ -56,8 +108,10 @@ router.post('/upload', upload.any(), async (req, res) => {
           storageKey: file.path,
           fileData: base64Data,
           originalFilename: file.originalname,
-          category: category || 'Other',
+          category: effectiveCategory,
           caption: photoCaption,
+          ...(aiSuggestedCategory ? { aiSuggestedCategory } : {}),
+          ...(ocrExtractedText ? { ocrExtractedText } : {}),
           itemId: itemId || undefined,
           activityId: activityId || undefined,
           resultId: resultId || undefined,
@@ -141,6 +195,133 @@ router.get('/file/:id', async (req, res) => {
       return res.status(404).json({ error: 'File not found' });
     }
     res.sendFile(filePath);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Update single photo (caption, category, itemId, activityId)
+router.put('/:id', async (req, res) => {
+  try {
+    const { caption, category, itemId, activityId } = req.body || {};
+    const data: any = {};
+    if (caption !== undefined) data.caption = String(caption).trim();
+    if (category !== undefined) data.category = String(category).trim() || 'Other';
+    if (itemId !== undefined) data.itemId = itemId || null;
+    if (activityId !== undefined) data.activityId = activityId || null;
+    const updated = await prisma.photo.update({
+      where: { id: req.params.id },
+      data,
+    });
+    res.json(updated);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Clean & AI-caption WhatsApp / camera-named photos for an inspection
+router.post('/auto-caption/:inspectionId', async (req, res) => {
+  try {
+    const inspectionId = req.params.inspectionId;
+    const forceAll = Boolean(req.body?.forceAll);
+    const inspection = await prisma.inspection.findUnique({
+      where: { id: inspectionId },
+      include: {
+        items: true,
+        activities: true,
+        photos: { orderBy: { sortOrder: 'asc' } },
+      },
+    });
+    if (!inspection) return res.status(404).json({ error: 'Inspection not found' });
+
+    const aiService = new AIService();
+    let updatedCount = 0;
+    let aiCount = 0;
+
+    for (let i = 0; i < (inspection.photos || []).length; i++) {
+      const p = inspection.photos[i];
+      if (!forceAll && p.caption && !isGenericPhotoFilename(p.caption)) continue;
+
+      const linkedItem = (inspection.items || []).find(it => it.id === p.itemId);
+      const linkedAct = (inspection.activities || []).find(a => a.id === p.activityId);
+
+      let buf: Buffer | null = null;
+      const diskPaths = [
+        p.storageKey ? path.resolve(p.storageKey) : '',
+        p.storageKey ? path.join(photosDir, path.basename(p.storageKey)) : '',
+      ].filter(Boolean);
+      for (const dp of diskPaths) {
+        if (fs.existsSync(dp)) {
+          buf = fs.readFileSync(dp);
+          break;
+        }
+      }
+      if (!buf && p.fileData) {
+        buf = Buffer.from(p.fileData, 'base64');
+      }
+
+      let newCaption = '';
+      let newCategory = p.category || 'Other';
+      let aiSuggestedCategory: string | undefined;
+      let ocrExtractedText: string | undefined;
+
+      if (aiService.isEnabled() && buf && buf.length <= 6 * 1024 * 1024) {
+        try {
+          const ext = path.extname(p.originalFilename || p.storageKey || '').toLowerCase();
+          const mime = ext === '.png' ? 'image/png' : 'image/jpeg';
+          const aiPhoto = await aiService.analyzeInspectionPhoto(buf, mime, {
+            itemTag: linkedItem?.tagNumber,
+            category: newCategory,
+            activityName: linkedAct ? `${linkedAct.clauseNumber} - ${linkedAct.activityName}` : undefined,
+            materialDescription: inspection.materialDescription || undefined,
+          });
+          if (aiPhoto?.caption && !isGenericPhotoFilename(aiPhoto.caption)) {
+            newCaption = aiPhoto.caption.trim();
+            aiCount++;
+          }
+          if (aiPhoto?.suggestedCategory) {
+            aiSuggestedCategory = aiPhoto.suggestedCategory.trim();
+            if (!newCategory || newCategory === 'Other') newCategory = aiSuggestedCategory;
+          }
+          if (aiPhoto?.ocrText) ocrExtractedText = aiPhoto.ocrText.trim();
+        } catch (aiErr: any) {
+          console.warn(`[auto-caption] AI notice for photo ${p.id}:`, aiErr?.message);
+        }
+      }
+
+      if (!newCaption) {
+        newCaption = buildCleanPhotoCaption({
+          rawCaption: p.caption,
+          originalFilename: p.originalFilename,
+          category: newCategory,
+          itemTag: linkedItem?.tagNumber,
+          activityName: linkedAct?.activityName,
+          clauseNumber: linkedAct?.clauseNumber,
+          index: i,
+          total: inspection.photos.length,
+        });
+      }
+
+      await prisma.photo.update({
+        where: { id: p.id },
+        data: {
+          caption: newCaption,
+          category: newCategory,
+          ...(aiSuggestedCategory ? { aiSuggestedCategory } : {}),
+          ...(ocrExtractedText ? { ocrExtractedText } : {}),
+        },
+      });
+      updatedCount++;
+    }
+
+    res.json({
+      success: true,
+      updatedCount,
+      aiCount,
+      message: updatedCount > 0
+        ? `Renamed ${updatedCount} photo caption(s)${aiCount > 0 ? ` (${aiCount} analyzed with AI vision)` : ''}.`
+        : 'All photos already have clean captions.',
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

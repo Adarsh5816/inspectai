@@ -103,6 +103,10 @@ export const deletePhotosBatch = (photoIds: string[]) =>
   api.post('/photos/delete-batch', { photoIds });
 export const updatePhotosBatch = (data: { photoIds: string[]; category?: string; itemId?: string }) =>
   api.post('/photos/update-batch', data);
+export const updatePhoto = (id: string, data: { caption?: string; category?: string; itemId?: string | null }) =>
+  api.put(`/photos/${id}`, data);
+export const autoCaptionPhotos = (inspectionId: string, forceAll = false) =>
+  api.post(`/photos/auto-caption/${inspectionId}`, { forceAll });
 
 // Attendees
 export const addAttendee = (data: any) => api.post('/inspections/attendees', data);
