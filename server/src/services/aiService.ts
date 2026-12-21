@@ -127,10 +127,18 @@ export class AIService {
   /**
    * Raw call to Google Gemini GenerateContent API
    */
-  public async callGemini(contents: any[], systemInstruction?: string, responseSchema?: any): Promise<any> {
+  public async callGemini(
+    contents: any[],
+    systemInstruction?: string,
+    responseSchema?: any,
+    callOpts?: { timeoutMs?: number; maxModels?: number }
+  ): Promise<any> {
     if (!this.isEnabled()) {
       throw new Error('GEMINI_API_KEY is not configured.');
     }
+
+    const timeoutMs = callOpts?.timeoutMs ?? 45000;
+    const maxModels = callOpts?.maxModels ?? 3;
 
     const hasBinaryInput = Array.isArray(contents) && contents.some((c: any) =>
       Array.isArray(c?.parts) && c.parts.some((p: any) => Boolean(p?.inlineData))
@@ -147,9 +155,10 @@ export class AIService {
     ].filter(Boolean)));
 
     // Gemma models do not reliably support multimodal PDF/binary inlineData or structured JSON schemas
-    const candidateModels = hasBinaryInput
+    const filteredModels = hasBinaryInput
       ? baseCandidates.filter(m => !m.toLowerCase().startsWith('gemma-'))
       : baseCandidates;
+    const candidateModels = filteredModels.slice(0, Math.max(1, maxModels));
 
     let lastError: Error | null = null;
 
@@ -186,7 +195,7 @@ export class AIService {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
-          signal: typeof AbortSignal !== 'undefined' && (AbortSignal as any).timeout ? (AbortSignal as any).timeout(55000) : undefined,
+          signal: typeof AbortSignal !== 'undefined' && (AbortSignal as any).timeout ? (AbortSignal as any).timeout(timeoutMs) : undefined,
         });
 
         if (!res.ok) {
@@ -320,7 +329,8 @@ ${cleanSample}`;
     const jsonText = await this.callGemini(
       [{ role: 'user', parts: [{ text: prompt }] }],
       'You are a specialized industrial QA/QC engineering document parsing agent. Always return pure JSON only.',
-      { type: 'OBJECT' }
+      { type: 'OBJECT' },
+      { timeoutMs: 12000, maxModels: 2 }
     );
 
     return this.parseJsonSafe(jsonText);
@@ -354,7 +364,8 @@ ${cleanSample}`;
     const jsonText = await this.callGemini(
       [{ role: 'user', parts: [{ inlineData: { mimeType, data: base64Data } }, { text: prompt }] }],
       systemInstruction,
-      { type: 'OBJECT' }
+      { type: 'OBJECT' },
+      { timeoutMs: 18000, maxModels: 2 }
     );
 
     return this.parseJsonSafe(jsonText);
@@ -712,7 +723,8 @@ RULES:
     const jsonText = await this.callGemini(
       [{ role: 'user', parts: [{ text: `${prompt}\n\nDOCUMENT CONTENT:\n${String(rawTextOrFilePath || '').substring(0, 18000)}` }] }],
       'You are a Principal QA/QC TPIA document extraction specialist. Return valid JSON only.',
-      { type: 'OBJECT' }
+      { type: 'OBJECT' },
+      { timeoutMs: 12000, maxModels: 2 }
     );
     return this.parseJsonSafe(jsonText);
   }
@@ -970,7 +982,8 @@ Inspect the photograph and return PURE JSON ONLY:
         ],
       }],
       'You are an expert QA/QC inspection photo classifier. Return pure JSON only.',
-      { type: 'OBJECT' }
+      { type: 'OBJECT' },
+      { timeoutMs: 10000, maxModels: 2 }
     );
 
     return this.parseJsonSafe(jsonText);

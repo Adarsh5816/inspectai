@@ -133,8 +133,15 @@ export const validateInspection = (inspectionId: string) =>
   api.get(`/validation/${inspectionId}`);
 
 // Reports
-export const generateReport = (inspectionId: string, templateName?: string, format: 'docx' | 'pdf' = 'docx') =>
-  api.post(`/reports/generate/${inspectionId}`, { templateName, format }, { responseType: 'blob' });
+export const generateReport = (
+  inspectionId: string,
+  templateName?: string,
+  format: 'docx' | 'pdf' = 'docx',
+  options?: { preview?: boolean }
+) =>
+  api.post(`/reports/generate/${inspectionId}`, { templateName, format, ...(options?.preview ? { preview: true } : {}) }, { responseType: 'blob' });
+export const markReportExported = (inspectionId: string) =>
+  api.post(`/reports/mark-exported/${inspectionId}`);
 export const getTemplates = (type?: 'IR' | 'FR' | 'TS') => api.get('/reports/templates', { params: type ? { type } : {} });
 export const getTimesheet = (inspectionId: string) => api.get(`/inspections/${inspectionId}/timesheet`);
 export const saveTimesheet = (inspectionId: string, data: any) => api.put(`/inspections/${inspectionId}/timesheet`, data);

@@ -42,9 +42,11 @@ router.post('/upload', upload.any(), async (req, res) => {
     ]);
 
     const aiService = new AIService();
-    const canAiAnalyze = aiService.isEnabled() && (!caption || isGenericPhotoFilename(caption)) && rawFiles.length <= 6;
+    const canAiAnalyze = aiService.isEnabled() && (!caption || isGenericPhotoFilename(caption)) && rawFiles.length <= 10;
 
     const createdPhotos = [];
+    const pendingAiTasks: Array<{ photoId: string; fileBuf: Buffer; mimeType: string; effectiveCategory: string }> = [];
+
     for (let i = 0; i < rawFiles.length; i++) {
       const file = rawFiles[i];
       let fileBuf: Buffer | null = null;
@@ -60,46 +62,21 @@ router.post('/upload', upload.any(), async (req, res) => {
       } catch {}
 
       let effectiveCategory = category || 'Other';
-      let ocrExtractedText: string | undefined;
-      let aiSuggestedCategory: string | undefined;
       let photoCaption = '';
 
       if (caption && !isGenericPhotoFilename(caption)) {
         photoCaption = rawFiles.length > 1 ? `${caption.trim()} (${i + 1})` : caption.trim();
       } else {
-        if (canAiAnalyze && fileBuf && fileBuf.length <= 6 * 1024 * 1024) {
-          try {
-            const aiPhoto = await aiService.analyzeInspectionPhoto(fileBuf, file.mimetype || 'image/jpeg', {
-              itemTag: itemMeta?.tagNumber || undefined,
-              category: effectiveCategory,
-              activityName: actMeta ? `${actMeta.clauseNumber} - ${actMeta.activityName}` : undefined,
-              materialDescription: inspectionMeta?.materialDescription || undefined,
-            });
-            if (aiPhoto?.caption && !isGenericPhotoFilename(aiPhoto.caption)) {
-              photoCaption = aiPhoto.caption.trim();
-            }
-            if (aiPhoto?.suggestedCategory) {
-              aiSuggestedCategory = aiPhoto.suggestedCategory.trim();
-              if (!category || category === 'Other') effectiveCategory = aiSuggestedCategory;
-            }
-            if (aiPhoto?.ocrText) ocrExtractedText = aiPhoto.ocrText.trim();
-          } catch (aiErr: any) {
-            console.warn('[photoRoutes/upload] AI caption notice (using clean fallback):', aiErr?.message);
-          }
-        }
-
-        if (!photoCaption) {
-          photoCaption = buildCleanPhotoCaption({
-            rawCaption: caption,
-            originalFilename: file.originalname,
-            category: effectiveCategory,
-            itemTag: itemMeta?.tagNumber,
-            activityName: actMeta?.activityName,
-            clauseNumber: actMeta?.clauseNumber,
-            index: existingPhotoCount + i,
-            total: existingPhotoCount + rawFiles.length,
-          });
-        }
+        photoCaption = buildCleanPhotoCaption({
+          rawCaption: caption,
+          originalFilename: file.originalname,
+          category: effectiveCategory,
+          itemTag: itemMeta?.tagNumber,
+          activityName: actMeta?.activityName,
+          clauseNumber: actMeta?.clauseNumber,
+          index: existingPhotoCount + i,
+          total: existingPhotoCount + rawFiles.length,
+        });
       }
 
       const photo = await prisma.photo.create({
@@ -110,14 +87,59 @@ router.post('/upload', upload.any(), async (req, res) => {
           originalFilename: file.originalname,
           category: effectiveCategory,
           caption: photoCaption,
-          ...(aiSuggestedCategory ? { aiSuggestedCategory } : {}),
-          ...(ocrExtractedText ? { ocrExtractedText } : {}),
           itemId: itemId || undefined,
           activityId: activityId || undefined,
           resultId: resultId || undefined,
         },
       });
       createdPhotos.push(photo);
+
+      if ((!caption || isGenericPhotoFilename(caption)) && canAiAnalyze && fileBuf && fileBuf.length <= 6 * 1024 * 1024) {
+        pendingAiTasks.push({
+          photoId: photo.id,
+          fileBuf,
+          mimeType: file.mimetype || 'image/jpeg',
+          effectiveCategory,
+        });
+      }
+    }
+
+    // Return response immediately and refine captions via Gemini AI asynchronously in small concurrent batches
+    if (pendingAiTasks.length > 0) {
+      setImmediate(async () => {
+        const CONCURRENCY = 3;
+        for (let idx = 0; idx < pendingAiTasks.length; idx += CONCURRENCY) {
+          const chunk = pendingAiTasks.slice(idx, idx + CONCURRENCY);
+          await Promise.allSettled(
+            chunk.map(async (task) => {
+              try {
+                const aiPhoto = await aiService.analyzeInspectionPhoto(task.fileBuf, task.mimeType, {
+                  itemTag: itemMeta?.tagNumber || undefined,
+                  category: task.effectiveCategory,
+                  activityName: actMeta ? `${actMeta.clauseNumber} - ${actMeta.activityName}` : undefined,
+                  materialDescription: inspectionMeta?.materialDescription || undefined,
+                });
+                const updateData: any = {};
+                if (aiPhoto?.caption && !isGenericPhotoFilename(aiPhoto.caption)) {
+                  updateData.caption = aiPhoto.caption.trim();
+                }
+                if (aiPhoto?.suggestedCategory) {
+                  updateData.aiSuggestedCategory = aiPhoto.suggestedCategory.trim();
+                  if (!category || category === 'Other') updateData.category = updateData.aiSuggestedCategory;
+                }
+                if (aiPhoto?.ocrText) updateData.ocrText = undefined;
+                if (aiPhoto?.ocrText) updateData.ocrExtractedText = aiPhoto.ocrText.trim();
+                delete updateData.ocrText;
+                if (Object.keys(updateData).length > 0) {
+                  await prisma.photo.update({ where: { id: task.photoId }, data: updateData }).catch(() => {});
+                }
+              } catch (aiErr: any) {
+                console.warn('[photoRoutes/upload] Background AI caption notice:', aiErr?.message);
+              }
+            })
+          );
+        }
+      });
     }
 
     if (createdPhotos.length === 1) {

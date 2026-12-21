@@ -12,6 +12,24 @@ import { buildCleanPhotoCaption } from '../services/aiService';
 const router = Router();
 const reportService = new ReportService();
 
+async function recordExportAndClean(inspectionId: string, keepReportPath?: string): Promise<void> {
+  try {
+    const now = new Date();
+    const retentionExpiryDate = new Date(now.getTime() + 5 * 24 * 60 * 60 * 1000); // 5 days retention for supporting documents
+    await prisma.inspection.update({
+      where: { id: inspectionId },
+      data: {
+        exportedAt: now,
+        retentionExpiryDate,
+        isPurged: false,
+      },
+    });
+    await CleanupService.cleanOnExport(inspectionId, keepReportPath);
+  } catch (retErr) {
+    console.warn('Could not record export retention / cleanup:', retErr);
+  }
+}
+
 const TEMPLATES_DIR = process.env.TEMPLATES_DIR || path.resolve(__dirname, '../../../templates');
 if (!fs.existsSync(TEMPLATES_DIR)) fs.mkdirSync(TEMPLATES_DIR, { recursive: true });
 
@@ -37,7 +55,8 @@ router.post('/generate/:inspectionId', async (req, res) => {
       }
     }
 
-    const { templateName, format } = req.body;
+    const { templateName, format, preview } = req.body || {};
+    const isPreview = Boolean(preview || req.query.preview === 'true');
     const isPdf = format === 'pdf' || req.query.format === 'pdf';
     const docPath = await reportService.generateReport(req.params.inspectionId, templateName);
     const resolution = reportService.getLastResolution();
@@ -54,28 +73,11 @@ router.post('/generate/:inspectionId', async (req, res) => {
       res.setHeader('Access-Control-Expose-Headers', 'X-Template-Requested, X-Template-Resolved, X-Template-Fallback, X-Template-Fallback-Reason, X-Template-Resolution-Method');
     }
 
-    // If report creator/inspector has role REPORT_ONLY, activate the 5-day auto-purge retention timer
-    try {
-      const inspRecord = await prisma.inspection.findUnique({
-        where: { id: req.params.inspectionId },
-        include: { inspector: true },
-      });
-      if (inspRecord && (inspRecord.inspector?.role === 'REPORT_ONLY' || user?.role === 'REPORT_ONLY')) {
-        if (!inspRecord.exportedAt) {
-          const now = new Date();
-          const retentionExpiryDate = new Date(now.getTime() + 5 * 24 * 60 * 60 * 1000); // 5 days retention
-          await prisma.inspection.update({
-            where: { id: req.params.inspectionId },
-            data: {
-              exportedAt: now,
-              retentionExpiryDate,
-            },
-          });
-          console.log(`[ReportRoutes] 5-day retention timer activated for inspection ${inspRecord.id} (expires: ${retentionExpiryDate.toISOString()})`);
-        }
-      }
-    } catch (retErr) {
-      console.warn('Could not record export retention timestamp:', retErr);
+    // Always clean superseded report files on disk; activate 5-day post-export purge only on actual export/download (not preview)
+    if (isPreview) {
+      await CleanupService.cleanOnExport(req.params.inspectionId, docPath);
+    } else {
+      await recordExportAndClean(req.params.inspectionId, docPath);
     }
 
     if (isPdf) {
@@ -83,7 +85,11 @@ router.post('/generate/:inspectionId', async (req, res) => {
       const filename = path.basename(pdfPath);
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      return res.download(pdfPath, filename);
+      return res.download(pdfPath, filename, () => {
+        try {
+          if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath);
+        } catch {}
+      });
     }
 
     // Modern standard Word format (.docx) compatible with all devices
@@ -94,6 +100,23 @@ router.post('/generate/:inspectionId', async (req, res) => {
   } catch (error: any) {
     console.error('Report generation error:', error);
     res.status(500).json({ error: error.message || 'Failed to generate report' });
+  }
+});
+
+// Mark cached-preview export and trigger superseded file cleanup + 5-day retention
+router.post('/mark-exported/:inspectionId', async (req, res) => {
+  try {
+    const user = (req as any).user;
+    if (user) {
+      const canAccess = await AccessControlService.canAccessInspection(user, req.params.inspectionId);
+      if (!canAccess) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+    }
+    await recordExportAndClean(req.params.inspectionId);
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to record export' });
   }
 });
 
@@ -116,18 +139,28 @@ router.post('/generate-timesheet/:inspectionId', async (req, res) => {
     const isPdf = format === 'pdf' || req.query.format === 'pdf';
     const docPath = await reportService.generateTimesheet(req.params.inspectionId, { templateName, timesheetData });
 
+    await recordExportAndClean(req.params.inspectionId);
+
     if (isPdf) {
       const pdfPath = await reportService.convertToPdf(docPath);
       const filename = path.basename(pdfPath);
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      return res.download(pdfPath, filename);
+      return res.download(pdfPath, filename, () => {
+        try {
+          if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath);
+        } catch {}
+      });
     }
 
     const filename = path.basename(docPath);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.download(docPath, filename);
+    res.download(docPath, filename, () => {
+      try {
+        if (fs.existsSync(docPath)) fs.unlinkSync(docPath);
+      } catch {}
+    });
   } catch (error: any) {
     console.error('Timesheet generation error:', error);
     res.status(500).json({ error: error.message || 'Failed to generate KTI Timesheet' });
@@ -467,6 +500,7 @@ router.get('/export-package/:inspectionId', async (req, res) => {
     pkgZip.file('00_Package_Index.txt', manifestLines.join('\n'));
     const zipBuffer = await pkgZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
 
+    await recordExportAndClean(inspectionId);
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="Inspection_Package_${safeReportNo}.zip"`);
     res.send(zipBuffer);

@@ -38,7 +38,10 @@ export class DocumentService {
    * Extract raw text and metadata (page/sheet count) from various file formats:
    * .pdf, .docx, .doc, .xlsx, .xls, .csv
    */
-  public async extractTextFromFile(filePath: string): Promise<{
+  public async extractTextFromFile(
+    filePath: string,
+    options?: { includeLayout?: boolean }
+  ): Promise<{
     rawText: string;
     pageCount: number;
     tables?: string[][][];
@@ -83,33 +86,35 @@ export class DocumentService {
         } catch { /* table extraction optional */ }
 
         let layoutPages: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }> | undefined;
-        try {
-          const pdfjs = require('pdfjs-dist/legacy/build/pdf.mjs');
-          const pdfDoc = await pdfjs.getDocument({ data: new Uint8Array(rawPdfBuffer), verbosity: 0 }).promise;
-          const pages: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }> = [];
-          for (let pgNo = 1; pgNo <= (pdfDoc.numPages || 0); pgNo++) {
-            const page = await pdfDoc.getPage(pgNo);
-            const tc = await page.getTextContent();
-            const rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> = [];
-            for (const it of (tc.items || []) as any[]) {
-              if (!it?.str || !it.str.trim()) continue;
-              const x = Math.round(it.transform[4]);
-              const y = Math.round(it.transform[5]);
-              let row = rows.find(r => Math.abs(r.y - y) <= 4.5);
-              if (!row) {
-                row = { y, items: [] };
-                rows.push(row);
+        if (options?.includeLayout !== false) {
+          try {
+            const pdfjs = require('pdfjs-dist/legacy/build/pdf.mjs');
+            const pdfDoc = await pdfjs.getDocument({ data: new Uint8Array(rawPdfBuffer), verbosity: 0 }).promise;
+            const pages: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }> = [];
+            for (let pgNo = 1; pgNo <= (pdfDoc.numPages || 0); pgNo++) {
+              const page = await pdfDoc.getPage(pgNo);
+              const tc = await page.getTextContent();
+              const rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> = [];
+              for (const it of (tc.items || []) as any[]) {
+                if (!it?.str || !it.str.trim()) continue;
+                const x = Math.round(it.transform[4]);
+                const y = Math.round(it.transform[5]);
+                let row = rows.find(r => Math.abs(r.y - y) <= 4.5);
+                if (!row) {
+                  row = { y, items: [] };
+                  rows.push(row);
+                }
+                row.items.push({ x, str: it.str.trim() });
               }
-              row.items.push({ x, str: it.str.trim() });
+              rows.sort((a, b) => b.y - a.y);
+              for (const r of rows) {
+                r.items.sort((a, b) => a.x - b.x);
+              }
+              pages.push({ pageNumber: pgNo, rows });
             }
-            rows.sort((a, b) => b.y - a.y);
-            for (const r of rows) {
-              r.items.sort((a, b) => a.x - b.x);
-            }
-            pages.push({ pageNumber: pgNo, rows });
-          }
-          if (pages.length > 0) layoutPages = pages;
-        } catch { /* layout extraction optional */ }
+            if (pages.length > 0) layoutPages = pages;
+          } catch { /* layout extraction optional */ }
+        }
 
         return { rawText, pageCount, tables, layoutPages };
       } finally {
@@ -186,8 +191,12 @@ export class DocumentService {
 
     const absPath = this.resolveDocumentPath(filePath);
 
+    let deferSupportingAiEnrichment = false;
+
     try {
-      const extractResult = await this.extractTextFromFile(absPath);
+      const extractResult = await this.extractTextFromFile(absPath, {
+        includeLayout: documentType === 'ITP',
+      });
       rawText = extractResult.rawText;
       const pageCount = extractResult.pageCount;
 
@@ -219,10 +228,16 @@ export class DocumentService {
         };
       }
 
-      // Run AI document extraction across RFI, ITP, Offer Lists, Test Reports, Calibration Certs, and Company Supporting Docs
-      const enriched = await this.enrichWithAiIfAvailable(absPath, rawText, documentType, extractedData);
-      extractedData = enriched.extractedData;
-      if (enriched.confidence) confidence = enriched.confidence;
+      const isSupportingDoc = !['RFI', 'ITP', 'OFFER_LIST', 'OFFER_LETTER', 'INSPECTION_REPORT'].includes(documentType);
+      const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+      if (isSupportingDoc && hasApiKey && rawText.trim().length >= 120) {
+        // Keep upload response fast: persist deterministic parse now and enrich supporting doc via AI in background
+        deferSupportingAiEnrichment = true;
+      } else {
+        const enriched = await this.enrichWithAiIfAvailable(absPath, rawText, documentType, extractedData);
+        extractedData = enriched.extractedData;
+        if (enriched.confidence) confidence = enriched.confidence;
+      }
 
       // Ensure all activities have standardized format
       if (extractedData.activities && Array.isArray(extractedData.activities)) {
@@ -234,7 +249,7 @@ export class DocumentService {
       confidence = 0.0;
     }
 
-    // Save extraction
+    // Save extraction and remove superseded old extraction records for this document to prevent DB bloat
     const extraction = await prisma.documentExtraction.create({
       data: {
         documentId,
@@ -243,6 +258,33 @@ export class DocumentService {
         confidence,
       },
     });
+    try {
+      await prisma.documentExtraction.deleteMany({
+        where: {
+          documentId,
+          id: { not: extraction.id },
+        },
+      });
+    } catch { /* non-critical */ }
+
+    if (deferSupportingAiEnrichment) {
+      const baselineCopy = extractedData;
+      const rawCopy = rawText;
+      setImmediate(async () => {
+        try {
+          const enriched = await this.enrichWithAiIfAvailable(absPath, rawCopy, documentType, baselineCopy);
+          if (enriched?.extractedData) {
+            await prisma.documentExtraction.update({
+              where: { id: extraction.id },
+              data: {
+                extractedData: JSON.stringify(enriched.extractedData),
+                confidence: enriched.confidence ?? 0.95,
+              },
+            });
+          }
+        } catch { /* non-critical background enrichment */ }
+      });
+    }
 
     return { ...extraction, extractedData };
   }
@@ -330,7 +372,9 @@ export class DocumentService {
 
   public async extractDataFromFile(filePath: string, documentType: string): Promise<any> {
     const absPath = this.resolveDocumentPath(filePath);
-    const { rawText, tables, layoutPages } = await this.extractTextFromFile(absPath);
+    const { rawText, tables, layoutPages } = await this.extractTextFromFile(absPath, {
+      includeLayout: documentType === 'ITP',
+    });
     let parsed: any = {};
     if (documentType === 'RFI') parsed = this.parseRFI(rawText);
     else if (documentType === 'ITP') parsed = this.parseITP(rawText, layoutPages);

@@ -3396,29 +3396,45 @@ function InspectionDocumentsTab({ inspection, onReload, onAiSynthesize, aiSynthe
   };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>, docType: string) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+    const fileList = e.target.files ? Array.from(e.target.files) : [];
+    if (fileList.length === 0) return;
     setUploadingType(docType);
     const syncNotes: string[] = [];
     const syncErrors: string[] = [];
     try {
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const fd = new FormData();
-        fd.append('file', file);
-        fd.append('documentType', docType);
-        fd.append('inspectionId', inspection.id);
-        if (inspection.projectId) fd.append('projectId', inspection.projectId);
-        const res = await API.uploadInspectionDocument(inspection.id, fd);
-        const s = res.data?.syncSummary;
-        if (s?.error) {
-          syncErrors.push(`${file.name}: ${s.error}`);
-        } else if (s && (s.activitiesAdded || s.itemsAdded || s.enrichedCount)) {
-          const parts: string[] = [];
-          if (s.activitiesAdded) parts.push(`${s.activitiesAdded} activities`);
-          if (s.enrichedCount) parts.push(`${s.enrichedCount} enriched`);
-          if (s.itemsAdded) parts.push(`${s.itemsAdded} materials`);
-          syncNotes.push(`${file.name}: ${parts.join(', ')}`);
+      const CONCURRENCY = 3;
+      for (let start = 0; start < fileList.length; start += CONCURRENCY) {
+        const chunk = fileList.slice(start, start + CONCURRENCY);
+        const results = await Promise.all(
+          chunk.map(async (file) => {
+            try {
+              const fd = new FormData();
+              fd.append('file', file);
+              fd.append('documentType', docType);
+              fd.append('inspectionId', inspection.id);
+              if (inspection.projectId) fd.append('projectId', inspection.projectId);
+              const res = await API.uploadInspectionDocument(inspection.id, fd);
+              return { file, res, err: null as any };
+            } catch (err: any) {
+              return { file, res: null, err };
+            }
+          })
+        );
+        for (const item of results) {
+          if (item.err) {
+            syncErrors.push(`${item.file.name}: ${item.err?.response?.data?.error || item.err?.message || 'Upload failed'}`);
+            continue;
+          }
+          const s = item.res?.data?.syncSummary;
+          if (s?.error) {
+            syncErrors.push(`${item.file.name}: ${s.error}`);
+          } else if (s && (s.activitiesAdded || s.itemsAdded || s.enrichedCount)) {
+            const parts: string[] = [];
+            if (s.activitiesAdded) parts.push(`${s.activitiesAdded} activities`);
+            if (s.enrichedCount) parts.push(`${s.enrichedCount} enriched`);
+            if (s.itemsAdded) parts.push(`${s.itemsAdded} materials`);
+            syncNotes.push(`${item.file.name}: ${parts.join(', ')}`);
+          }
         }
       }
       onReload();
@@ -5751,17 +5767,21 @@ function PhotosTab({ inspection, onReload }: any) {
     if (!e.target.files?.length) return;
     const files = Array.from(e.target.files);
     setUploading(true);
-    setUploadProgress(`Uploading ${files.length} photo${files.length > 1 ? 's' : ''}...`);
     try {
-      const fd = new FormData();
-      fd.append('inspectionId', inspection.id);
-      fd.append('category', category);
-      if (caption) fd.append('caption', caption);
-      if (itemId) fd.append('itemId', itemId);
-      for (const file of files) {
-        fd.append('files', file);
+      const BATCH_SIZE = 5;
+      for (let start = 0; start < files.length; start += BATCH_SIZE) {
+        const batch = files.slice(start, start + BATCH_SIZE);
+        setUploadProgress(`Uploading photos ${start + 1}-${start + batch.length} of ${files.length}...`);
+        const fd = new FormData();
+        fd.append('inspectionId', inspection.id);
+        fd.append('category', category);
+        if (caption) fd.append('caption', caption);
+        if (itemId) fd.append('itemId', itemId);
+        for (const file of batch) {
+          fd.append('files', file);
+        }
+        await API.uploadPhoto(fd);
       }
-      await API.uploadPhoto(fd);
       onReload();
     } catch {
       alert(`Failed to upload ${files.length > 1 ? `${files.length} photos` : 'photo'}`);
@@ -6411,7 +6431,7 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
     setPreviewLoading(true);
     setPreviewError('');
     try {
-      const res = await API.generateReport(inspection.id, tmpl);
+      const res = await API.generateReport(inspection.id, tmpl, 'docx', { preview: true });
       const blob = res.data;
       setPreviewBlob(blob);
       await renderDocxBlob(blob);
@@ -6553,6 +6573,7 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       a.download = `${reportType}_Report_${inspection.reportNumber || 'draft'}.docx`;
       a.click();
       window.URL.revokeObjectURL(url);
+      API.markReportExported(inspection.id).then(() => onReload?.()).catch(() => {});
     } else {
       await handleGenerate();
     }
