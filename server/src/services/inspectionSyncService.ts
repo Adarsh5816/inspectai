@@ -184,8 +184,22 @@ export async function syncRfiToInspection(inspectionId: string, documentId: stri
     extractedData = result.extractedData;
   } else {
     const cached = parseStoredExtraction(document);
+    const cachedRaw = document.extractions?.[0]?.rawText;
     if (cached && !cached.error) {
-      extractedData = cached;
+      const hasLegacyBadActs = Array.isArray(cached.activities) && cached.activities.some((a: any) =>
+        /vendor\s*name|sub\s*supplier|tested\s+component|wood\s+cpy/i.test(a.activityName || '') ||
+        (/^(?:1|2|Scope-\d+)$/.test(String(a.clauseNumber || '')) && cachedRaw)
+      );
+      if (hasLegacyBadActs && cachedRaw) {
+        extractedData = docSvc.parseRFI(cachedRaw);
+      } else {
+        extractedData = cached;
+      }
+      if (Array.isArray(extractedData.activities)) {
+        extractedData.activities = docSvc.normalizeActivityList(extractedData.activities);
+      }
+    } else if (cachedRaw) {
+      extractedData = docSvc.parseRFI(cachedRaw);
     } else {
       throw new SyncHttpError(422, `RFI extraction failed: File "${document.originalFilename}" was not found on server storage — please re-upload.`);
     }
@@ -296,12 +310,11 @@ export async function syncRfiToInspection(inspectionId: string, documentId: stri
   if (normalizedActivities.length > 0) {
     const rfiClauses = normalizedActivities.map((a: any) => a.clauseNumber).filter(Boolean);
 
-    // Prune only untested pre-seeded ITP-only activities (isMandatoryInRFI: false) so RFI scope controls report
+    // Prune untested pre-seeded/stale RFI activities not in this RFI scope so importing an RFI replaces old misfetched rows cleanly
     if (rfiClauses.length > 0) {
       await prisma.inspectionActivity.deleteMany({
         where: {
           inspectionId,
-          isMandatoryInRFI: false,
           clauseNumber: { notIn: rfiClauses },
           results: { none: {} },
           photos: { none: {} },

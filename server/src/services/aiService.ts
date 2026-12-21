@@ -331,7 +331,7 @@ ${cleanSample}`;
       [{ role: 'user', parts: [{ text: prompt }] }],
       'You are a specialized industrial QA/QC engineering document parsing agent. Always return pure JSON only.',
       { type: 'OBJECT' },
-      { timeoutMs: 12000, maxModels: 2 }
+      { timeoutMs: 30000, maxModels: 3 }
     );
 
     return this.parseJsonSafe(jsonText);
@@ -366,7 +366,7 @@ ${cleanSample}`;
       [{ role: 'user', parts: [{ inlineData: { mimeType, data: base64Data } }, { text: prompt }] }],
       systemInstruction,
       { type: 'OBJECT' },
-      { timeoutMs: 18000, maxModels: 2 }
+      { timeoutMs: 30000, maxModels: 2 }
     );
 
     return this.parseJsonSafe(jsonText);

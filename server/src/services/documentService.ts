@@ -410,16 +410,18 @@ export class DocumentService {
     if (/^(?:and\s+(?:was|also|all)\b|as\s+per\s+approved\b|one\s+(?:sample|per)\b|per\s+type\b|on\s+sample\b)/i.test(lower)) return true;
     if (/^(?:static|telecom|electrical|rota(?:t)?ing\s+equip|instrument|pipe\/fitting\/?\s*plates?|welding\/ndt|painting|valve|others|accepted(?:\s+with\s+comments)?|rejected|cancelled|hold\s+list|definitions|document\s+review\s+sheet|comment\s+resolution\s+sheet|transmittal(?:\s*\(acknowledgment\))?|reviewed\s+by|approved\s+by|equipment\s+name\s+document\s+no|approve\s*\(a\)|hold\s*\(h\)|witness\s*\(w\)|implementation\s+contractor\/vendor|contact\s+name)/i.test(lower)) return true;
     if (/^(?:vendor\s*name(?:\s*&.*)?|sub[\s\-]*supplier(?:\s*&.*)?|sub[\s\-]*vendor(?:\s*&.*)?|supplier\s*name|client\s*name|customer\s*name|company\s*name|epc\s*contractor|project\s*name|project\s*no\.?|po\s*no\.?|purchase\s*order|notification\s*no\.?|itp\s*no\.?|itp\s*status|itp\s*pos\.?|scope\s+of\s+inspection|tested\s+component|applicable\s+documents|document\s+number|approval\s+status|qty|title|note|signature|verified\s+by|requested\s+by)$/i.test(lower)) return true;
+    if (/(?:^|\b)(?:tested\s+component\s+wood\s+cpy|itp\s+no\.?\s+itp\s+status\s+itp\s+pos|applicable\s+documents\s*\/\s*references)/i.test(lower)) return true;
     if (/(?:^|\s)(?:ph:|mob:|e-mail\s*:|@ksb\.com|doc\s+class\s*-|security\s+code\s*:|issued\s+for\s+(?:approval|review|construction)|this\s+document\s+is\s+intended\s+for\s+use)/i.test(lower)) return true;
-    if (clause === '3.2' && /^(?:tpi|tpi\s*certification|certification|arco|adnoc)/i.test(lower)) return true;
+    if (clause === '3.2' && /^(?:tpi|tpi\s*certification|certification|contractor\s*po|material\s*cert|arco|adnoc)/i.test(lower)) return true;
     return false;
   }
 
   private cleanActivityDescription(raw: string): string {
     return String(raw || '')
       .replace(/\s+/g, ' ')
-      // Strip trailing RFI dates like "13th ,14th , 15th , 16th & 17th July 2026"
+      // Strip trailing RFI dates like "13th ,14th , 15th , 16th & 17th July 2026" or partial "15th" before comma
       .replace(/\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*[,&\/\-]\s*\d{1,2}(?:st|nd|rd|th)?)*\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\s',]*\d{2,4}.*$/i, '')
+      .replace(/\s+\d{1,2}(?:st|nd|rd|th)$/i, '')
       // Strip trailing uppercase intervention columns like "W 10% W 10% W 10%" or "W W W" or "R R R" (case-sensitive!)
       .replace(/\s+(?:[WHRM]|RW|WR)(?:\s+\d{1,3}%)?(?:\s+(?:[WHRM]|RW|WR)(?:\s+\d{1,3}%)?){0,4}$/, '')
       .replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*|Specialised Coating.*/gi, '')
@@ -878,14 +880,22 @@ export class DocumentService {
 
     if (layoutPages && layoutPages.length > 0) {
       for (const page of layoutPages) {
-        const headerIdx = page.rows.findIndex(r => {
+        const headerIdx = page.rows.findIndex((r, ri) => {
           const rowTxt = r.items.map(i => i.str).join(' ');
-          return /(?:ITP\s*Pos\.?|ITP\s*Step|ITP\s*Act)/i.test(rowTxt) &&
-                 /(?:Scope\s*of\s*Inspection|Activity|Activities)/i.test(rowTxt);
+          const twoRowTxt = ri + 1 < page.rows.length
+            ? `${rowTxt} ${page.rows[ri + 1].items.map(i => i.str).join(' ')}`
+            : rowTxt;
+          return /(?:ITP\s*Pos\.?|ITP\s*Step|ITP\s*Act)/i.test(twoRowTxt) &&
+                 /(?:Scope\s*of\s*Inspection|Activity|Activities)/i.test(twoRowTxt);
         });
         if (headerIdx === -1) continue;
-        const headerItems = page.rows[headerIdx].items;
-        const findHdrX = (pat: RegExp, fb: number) => headerItems.find(it => pat.test(it.str))?.x ?? fb;
+        const headerBandItems = [
+          ...page.rows[headerIdx].items,
+          ...(headerIdx + 1 < page.rows.length && /Tested\s*Component|Component|CPY|WOOD|Status/i.test(page.rows[headerIdx + 1].items.map(i => i.str).join(' '))
+            ? page.rows[headerIdx + 1].items
+            : []),
+        ];
+        const findHdrX = (pat: RegExp, fb: number) => headerBandItems.find(it => pat.test(it.str))?.x ?? fb;
         const itpNoX = findHdrX(/ITP\s*no/i, 20);
         const itpStatusX = findHdrX(/ITP\s*Status|Status/i, itpNoX + 90);
         const itpPosX = findHdrX(/ITP\s*Pos|ITP\s*Step|Clause/i, itpStatusX + 35);
@@ -895,12 +905,14 @@ export class DocumentService {
         const compX = findHdrX(/Tested\s*Component|Component/i, dateX + 55);
         const tpiX = findHdrX(/^(?:WOOD|CPY|IA|TPIA|TPI)$/i, compX + 60);
 
-        const dataRows = page.rows.slice(headerIdx + 1).filter(r => {
+        const headerEndIdx = headerIdx + (headerBandItems.length > page.rows[headerIdx].items.length ? 1 : 0);
+        const headerBottomY = page.rows[headerEndIdx].y;
+        const dataRows = page.rows.slice(headerEndIdx + 1).filter(r => {
           const t = r.items.map(i => i.str).join(' ').trim();
           return t && !/^(?:APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER|Page\s+\d+\s+of)/i.test(t);
         });
-        const stopAtIdx = page.rows.findIndex((r, idx) => idx > headerIdx && /APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER/i.test(r.items.map(i => i.str).join(' ')));
-        const boundedRows = stopAtIdx !== -1 ? page.rows.slice(headerIdx + 1, stopAtIdx) : dataRows;
+        const stopAtIdx = page.rows.findIndex((r, idx) => idx > headerEndIdx && /APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER/i.test(r.items.map(i => i.str).join(' ')));
+        const boundedRows = stopAtIdx !== -1 ? page.rows.slice(headerEndIdx + 1, stopAtIdx) : dataRows;
 
         const clauseRe = /^\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-zA-Z0-9]+\))?$/;
         const anchors: Array<{ y: number; clause: string }> = [];
@@ -912,7 +924,7 @@ export class DocumentService {
         }
         for (let ai = 0; ai < anchors.length; ai++) {
           const a = anchors[ai];
-          const topY = ai > 0 ? (anchors[ai - 1].y + a.y) / 2 : a.y + 30;
+          const topY = ai > 0 ? (anchors[ai - 1].y + a.y) / 2 : Math.min(a.y + 20, headerBottomY - 1);
           const botY = ai + 1 < anchors.length ? (a.y + anchors[ai + 1].y) / 2 : a.y - 35;
           const band = boundedRows.filter(r => r.y <= topY && r.y >= botY);
           const itpParts: string[] = [];
@@ -980,6 +992,29 @@ export class DocumentService {
       }
     }
 
+    // Inline collapsed Wood/NOI table fallback (handles .doc/.docx or single-line PDF text extraction where cells are flattened with spaces/tabs)
+    if (activities.length === 0) {
+      const flatText = cleanText.replace(/\s+/g, ' ');
+      const woodRowRe = /\b((?:SDOC-[A-Za-z0-9_\-\/]+|[A-Z]{2,10}-[A-Za-z0-9_\-\/]{8,})(?:\s*\([^)\r\n]{4,60}\))?)\s+(?:Rev\.?\s*)?([A-Za-z0-9]{1,3})\s+(\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-z0-9]+\))?)\s+([A-Za-z][^\r\n]{4,180}?)(?=\s+\d+\s*(?:Set|Sets|Nos|No|Pcs|Pc|Ea|Unit|Units|Lot|Lots|Mtr|Kg|Item)\b|\s+\d{1,2}\/\d{1,2}\/\d{2,4}|\s+[WHRM](?:\s+[WHRM\-]){1,3}|$)/gi;
+      let wm;
+      while ((wm = woodRowRe.exec(flatText)) !== null) {
+        const tailChunk = flatText.slice(wm.index + wm[0].length, wm.index + wm[0].length + 120);
+        const dateInTail = tailChunk.match(/\b(\d{1,2}\/\d{1,2}\/\d{2,4})\b/);
+        const compInTail = tailChunk.match(/\b\d{1,2}\/\d{1,2}\/\d{2,4}\s+([A-Za-z][A-Za-z0-9\s\-]{2,40}?)(?=\s+[WHRM\-](?:\s+[WHRM\-]){1,3}|\s+SDOC-|$)/i);
+        const tpiInTail = tailChunk.match(/\s+(H|RW|WR|W|R)\s+(?:H|RW|WR|W|R|-)\b/i);
+        addTabularActivity(
+          wm[3],
+          wm[4],
+          tpiInTail ? tpiInTail[1] : 'W',
+          wm[1],
+          wm[2],
+          '',
+          dateInTail ? dateInTail[1] : '',
+          compInTail ? compInTail[1].trim() : ''
+        );
+      }
+    }
+
     if (tableDates.length > 0 && !result.inspectionDates) {
       result.inspectionDates = tableDates.join(', ');
     }
@@ -997,11 +1032,11 @@ export class DocumentService {
         addRfiActivity(sm[1], sm[2], detectTpiFromLine(sm[2], 'W'));
       }
 
-      // Format B: Fallback inline search for decimal/subclause patterns anywhere in text
-      const activityRegex = /(?:Clause\s+)?(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)\s*[-–:]\s*([A-Za-z][^\n,]{3,140})/gi;
+      // Format B: Fallback inline search for decimal/subclause patterns (same-line separator only; never cross newlines)
+      const activityRegex = /(?:Clause\s+)?(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)(?:[ \t]*[-–:][ \t]*|\t+|[ \t]+(?=[A-Z]))([A-Za-z][^\r\n,]{3,140}?)(?=[ \t]+\d+[ \t]*(?:Set|Nos|Pcs|Ea)\b|[ \t]+\d{1,2}\/\d{1,2}\/\d{2,4}|[ \t]+[WHRM](?:[ \t]+[WHRM\-]){1,3}|,|\r|\n|$)/gi;
       let am;
       while ((am = activityRegex.exec(stitchedText)) !== null) {
-        if (!am[2].includes('mm/y')) {
+        if (!am[2].includes('mm/y') && !/^(?:Witness|Review|Hold)\s*[-–:]/i.test(am[2])) {
           addRfiActivity(am[1], am[2], detectTpiFromLine(am[2], 'W'));
         }
       }
@@ -1041,7 +1076,7 @@ export class DocumentService {
           .filter(l => l.length > 3);
 
         for (const line of scopeLines) {
-          if (/^(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)/i.test(line)) continue;
+          if (/^(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection|Tested\s*Component|QTY\b|ITP\s*no|ITP\s*Status|ITP\s*Pos)/i.test(line)) continue;
           if (/^(?:Contractor|Vendor|Manufacturer|Sub[\s\-]*supplier|Place of|Date|PO No|Job No|Project|Client|Notification|RFI)/i.test(line)) continue;
           if (/^(?:Please find|We request|Kindly|This is to|Dear Sir)/i.test(line)) continue;
 
