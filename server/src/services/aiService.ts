@@ -276,9 +276,10 @@ Extract all structured data into a valid JSON object matching this schema:
 }
 
 CRITICAL INSTRUCTIONS FOR ACTIVITIES:
-- Extract EVERY SINGLE activity listed under "Scope of Inspection", "Inspection Activities", or "Stage of Inspection".
+- Extract EVERY SINGLE activity listed under "Scope of Inspection", "Inspection Activities", "ITP Pos.", or "Stage of Inspection" (e.g. Clause "3.9.5" -> "Skid Piping – Hydro test & Document review").
 - If multiple activities are mentioned (for example, "Positive Material Identification on casing, pipe material including welds" AND "Residual magnetism check"), extract EACH as a separate object in the activities array!
-- If an activity does not have a formal ITP clause number in the RFI, do NOT omit it. Provide sequential numbering (1, 2, 3...) or bullet identifiers.
+- NEVER extract form header/field labels (such as "Sub supplier", "Vendor Name &", "Customer Name", "Project Name", "Approval Status", "Document Number", "Tested Component", "Signatures") as inspection activities!
+- If an activity does not have a formal ITP clause number in the RFI, do NOT omit it. Provide sequential numbering (Scope-1, Scope-2...) rather than matching form row numbers like 1 or 2.
 
 DOCUMENT TEXT:
 ${cleanSample}`

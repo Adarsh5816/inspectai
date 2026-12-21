@@ -195,7 +195,7 @@ export class DocumentService {
 
     try {
       const extractResult = await this.extractTextFromFile(absPath, {
-        includeLayout: documentType === 'ITP',
+        includeLayout: documentType === 'ITP' || documentType === 'RFI',
       });
       rawText = extractResult.rawText;
       const pageCount = extractResult.pageCount;
@@ -207,7 +207,7 @@ export class DocumentService {
 
       // Parse based on document type
       if (documentType === 'RFI') {
-        extractedData = this.parseRFI(rawText);
+        extractedData = this.parseRFI(rawText, extractResult.layoutPages, extractResult.tables);
         confidence = 0.92;
       } else if (documentType === 'ITP') {
         extractedData = this.parseITP(rawText, extractResult.layoutPages);
@@ -373,10 +373,10 @@ export class DocumentService {
   public async extractDataFromFile(filePath: string, documentType: string): Promise<any> {
     const absPath = this.resolveDocumentPath(filePath);
     const { rawText, tables, layoutPages } = await this.extractTextFromFile(absPath, {
-      includeLayout: documentType === 'ITP',
+      includeLayout: documentType === 'ITP' || documentType === 'RFI',
     });
     let parsed: any = {};
-    if (documentType === 'RFI') parsed = this.parseRFI(rawText);
+    if (documentType === 'RFI') parsed = this.parseRFI(rawText, layoutPages, tables);
     else if (documentType === 'ITP') parsed = this.parseITP(rawText, layoutPages);
     else if (documentType === 'CALIBRATION_CERTIFICATE') parsed = this.parseCalibration(rawText);
     else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') parsed = this.parseOfferList(rawText, [], [], tables || []);
@@ -409,6 +409,7 @@ export class DocumentService {
     if (/^(?:inspection\s+location|vendor\s+location|sub\s*vendor|mr\.|ms\.|tel\.|mob\.)/i.test(lower)) return true;
     if (/^(?:and\s+(?:was|also|all)\b|as\s+per\s+approved\b|one\s+(?:sample|per)\b|per\s+type\b|on\s+sample\b)/i.test(lower)) return true;
     if (/^(?:static|telecom|electrical|rota(?:t)?ing\s+equip|instrument|pipe\/fitting\/?\s*plates?|welding\/ndt|painting|valve|others|accepted(?:\s+with\s+comments)?|rejected|cancelled|hold\s+list|definitions|document\s+review\s+sheet|comment\s+resolution\s+sheet|transmittal(?:\s*\(acknowledgment\))?|reviewed\s+by|approved\s+by|equipment\s+name\s+document\s+no|approve\s*\(a\)|hold\s*\(h\)|witness\s*\(w\)|implementation\s+contractor\/vendor|contact\s+name)/i.test(lower)) return true;
+    if (/^(?:vendor\s*name(?:\s*&.*)?|sub[\s\-]*supplier(?:\s*&.*)?|sub[\s\-]*vendor(?:\s*&.*)?|supplier\s*name|client\s*name|customer\s*name|company\s*name|epc\s*contractor|project\s*name|project\s*no\.?|po\s*no\.?|purchase\s*order|notification\s*no\.?|itp\s*no\.?|itp\s*status|itp\s*pos\.?|scope\s+of\s+inspection|tested\s+component|applicable\s+documents|document\s+number|approval\s+status|qty|title|note|signature|verified\s+by|requested\s+by)$/i.test(lower)) return true;
     if (/(?:^|\s)(?:ph:|mob:|e-mail\s*:|@ksb\.com|doc\s+class\s*-|security\s+code\s*:|issued\s+for\s+(?:approval|review|construction)|this\s+document\s+is\s+intended\s+for\s+use)/i.test(lower)) return true;
     if (clause === '3.2' && /^(?:tpi|tpi\s*certification|certification|arco|adnoc)/i.test(lower)) return true;
     return false;
@@ -474,6 +475,8 @@ export class DocumentService {
    */
   public mergeAndNormalizeAiData(extractedData: any, aiExtracted: any, documentType: string): any {
     const merged = { ...extractedData, ...aiExtracted };
+    // Never leave raw unfiltered AI activities on merged when normalizeActivityList rejects them
+    merged.activities = Array.isArray(extractedData.activities) ? this.normalizeActivityList(extractedData.activities) : [];
 
     // 1. Normalize activities (supporting either `activities` or `clauses` returned by AI)
     const rawActs = aiExtracted.activities || aiExtracted.activities_requested || aiExtracted.clauses || aiExtracted.scopes || [];
@@ -628,7 +631,11 @@ export class DocumentService {
   /**
    * Parse RFI document text to extract structured fields
    */
-  public parseRFI(text: string): any {
+  public parseRFI(
+    text: string,
+    layoutPages?: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }>,
+    tables?: string[][][]
+  ): any {
     const result: any = { documentType: 'RFI' };
 
     // Clean hyphenated word wraps like "P30339B-30-99-52-\n4607" -> "P30339B-30-99-52-4607"
@@ -689,12 +696,15 @@ export class DocumentService {
 
     // 7. Supplier / Vendor
     const supplierMatch = cleanText.match(/(?:STEELSTRONG\s*VALVES\s*(?:\(INDIA\)\s*PVT\.?\s*LTD\.?)?|KSB\s*MIL\s*CONTROLS\s*LIMITED|SUNDYNE\s*INTERNATIONAL)/i) ||
-                          cleanText.match(/Vendor\s*Name\s*[:\-\s]*([^\r\n,]+)/i) ||
-                          cleanText.match(/Manufacturer\s*&\s*Factory\s*[:\-\s]*([^\r\n,]+)/i) ||
-                          cleanText.match(/Supplier\s*[:,\s]+\s*([^\r\n,]+)/i);
+                          cleanText.match(/Vendor\s*Name(?:\s*&\s*Address)?\s*[:\-]+\s*([^\r\n,]+)/i) ||
+                          cleanText.match(/Manufacturer\s*&\s*Factory\s*[:\-]+\s*([^\r\n,]+)/i) ||
+                          cleanText.match(/Supplier\s*[:]+\s*([^\r\n,]+)/i);
     if (supplierMatch) {
-      result.supplierName = (supplierMatch[1] || supplierMatch[0]).trim();
-      result.vendorName = result.supplierName;
+      const candSupplier = (supplierMatch[1] || supplierMatch[0]).replace(/^[:\-&\s]+/, '').trim();
+      if (candSupplier.length >= 2 && /[A-Za-z]{2,}/.test(candSupplier)) {
+        result.supplierName = candSupplier;
+        result.vendorName = candSupplier;
+      }
     }
 
     // 8. Inspection dates (Strict date parser: must contain month or valid date separator; EXCLUDES valve tag numbers!)
@@ -717,11 +727,13 @@ export class DocumentService {
       if (locMatch) result.inspectionLocation = locMatch[1].trim();
     }
 
-    // 10. ITP Reference & Revision: e.g. "2745-73004AC-X002-005", "P30339B-30-99-52-4607", "P30350-12-99-97-4786"
+    // 10. ITP Reference & Revision: e.g. "2745-73004AC-X002-005", "P30339B-30-99-52-4607", "SDOC-30201_..."
     const itpFullDocMatch = cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+)(?:\s*(?:REV\.?\s*([A-Z0-9]+))?)/i);
-    const itpDocMatch = cleanText.match(/ITP\s*No[.:\s]*\s*([A-Za-z0-9\-_]+)/i) ||
+    const sdocMatch = cleanText.match(/\b(SDOC-[A-Za-z0-9_\-\/]+(?:\s*\([^)\r\n]+\))?)/i) ||
+                      cleanText.match(/\b([A-Z]{2,8}-QAP\/[A-Z0-9_\-\/]+)\b/i);
+    const itpDocMatch = cleanText.match(/ITP\s*No[.:\s]*\s*(?!Status\b|Pos\b|Activity\b)([A-Za-z0-9\-_\/]+)/i) ||
                         cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+)/) ||
-                        cleanText.match(/ITP\s*(?:Ref\.?|NO)[.:,\s]*\s*([A-Za-z0-9\-_ \/]+?)(?=\s+ITP Activity|\s+Activity|\s+Witness|\s+Review|\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
+                        cleanText.match(/ITP\s*(?:Ref\.?|NO)[.:,\s]*\s*(?!Status\b|Pos\b)([A-Za-z0-9\-_ \/]+?)(?=\s+ITP Activity|\s+Activity|\s+Witness|\s+Review|\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
     const itpQapMatch = cleanText.match(/([A-Z0-9]+-[A-Z0-9]+-[0-9]+(?:-[A-Z0-9]+)?\s*QAP\s*R\d+\/[A-Z0-9]+)/i);
 
     if (itpFullDocMatch) {
@@ -729,6 +741,8 @@ export class DocumentService {
       if (itpFullDocMatch[2] && !result.itpRevision) {
         result.itpRevision = itpFullDocMatch[2].trim();
       }
+    } else if (sdocMatch) {
+      result.itpReference = sdocMatch[1].replace(/\s+/g, ' ').trim();
     } else if (itpDocMatch) {
       result.itpReference = itpDocMatch[1].trim();
     } else if (itpQapMatch) {
@@ -844,19 +858,152 @@ export class DocumentService {
       });
     };
 
-    // Format A: Multi-level clauses (e.g. "5.2.2", "6.1(a)", "6.3(c)", "19.5", "4.1(a) - Assembled Valve...")
-    const stepRegex = /(?:^|\n)\s*(?:Clause\s+)?(\d{1,2}(?:[.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]+)/gi;
-    let sm;
-    while ((sm = stepRegex.exec(stitchedText)) !== null) {
-      addRfiActivity(sm[1], sm[2], detectTpiFromLine(sm[2], 'W'));
+    // Pass 0 (Tabular Wood/NOI RFI tables): e.g. columns "ITP no. | ITP Status | ITP Pos. | Scope of Inspection | QTY | Date | Tested Component | WOOD | CPY | IA"
+    const tableDates: string[] = [];
+    const tableComponents: string[] = [];
+    const addTabularActivity = (clauseRaw: string, scopeRaw: string, tpiRaw = 'W', extraItpNo = '', extraRev = '', qtyRaw = '', dateRaw = '', compRaw = '') => {
+      const clause = String(clauseRaw || '').replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
+      const scope = String(scopeRaw || '').replace(/\s+/g, ' ').trim();
+      if (!clause || !/^\d{1,2}(?:\.\d{1,3}){1,3}(?:\([a-z0-9]+\))?$/i.test(clause)) return;
+      if (!scope || this.isGarbageActivityText(scope, clause)) return;
+      if (extraItpNo && (!result.itpReference || /^(?:Status|Pos|ITP)$/i.test(result.itpReference))) {
+        result.itpReference = extraItpNo.replace(/\s+/g, ' ').trim();
+      }
+      if (extraRev && !result.itpRevision) result.itpRevision = extraRev.trim();
+      if (dateRaw && !tableDates.includes(dateRaw)) tableDates.push(dateRaw);
+      if (compRaw && !tableComponents.includes(compRaw)) tableComponents.push(compRaw);
+      const tpiNorm = /^(H|RW|WR|W|R|M|A)$/i.test(tpiRaw.trim()) ? (tpiRaw.trim().toUpperCase() === 'WR' ? 'RW' : tpiRaw.trim().toUpperCase()) : 'W';
+      addRfiActivity(clause, scope, tpiNorm);
+    };
+
+    if (layoutPages && layoutPages.length > 0) {
+      for (const page of layoutPages) {
+        const headerIdx = page.rows.findIndex(r => {
+          const rowTxt = r.items.map(i => i.str).join(' ');
+          return /(?:ITP\s*Pos\.?|ITP\s*Step|ITP\s*Act)/i.test(rowTxt) &&
+                 /(?:Scope\s*of\s*Inspection|Activity|Activities)/i.test(rowTxt);
+        });
+        if (headerIdx === -1) continue;
+        const headerItems = page.rows[headerIdx].items;
+        const findHdrX = (pat: RegExp, fb: number) => headerItems.find(it => pat.test(it.str))?.x ?? fb;
+        const itpNoX = findHdrX(/ITP\s*no/i, 20);
+        const itpStatusX = findHdrX(/ITP\s*Status|Status/i, itpNoX + 90);
+        const itpPosX = findHdrX(/ITP\s*Pos|ITP\s*Step|Clause/i, itpStatusX + 35);
+        const scopeX = findHdrX(/Scope\s*of\s*Inspection|Activity|Activities/i, itpPosX + 40);
+        const qtyX = findHdrX(/^QTY|Qty/i, scopeX + 110);
+        const dateX = findHdrX(/^Date/i, qtyX + 35);
+        const compX = findHdrX(/Tested\s*Component|Component/i, dateX + 55);
+        const tpiX = findHdrX(/^(?:WOOD|CPY|IA|TPIA|TPI)$/i, compX + 60);
+
+        const dataRows = page.rows.slice(headerIdx + 1).filter(r => {
+          const t = r.items.map(i => i.str).join(' ').trim();
+          return t && !/^(?:APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER|Page\s+\d+\s+of)/i.test(t);
+        });
+        const stopAtIdx = page.rows.findIndex((r, idx) => idx > headerIdx && /APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER/i.test(r.items.map(i => i.str).join(' ')));
+        const boundedRows = stopAtIdx !== -1 ? page.rows.slice(headerIdx + 1, stopAtIdx) : dataRows;
+
+        const clauseRe = /^\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-zA-Z0-9]+\))?$/;
+        const anchors: Array<{ y: number; clause: string }> = [];
+        for (const dr of boundedRows) {
+          const cItem = dr.items.find(it => it.x >= itpPosX - 20 && it.x < scopeX - 10 && clauseRe.test(it.str.replace(/\s+/g, '')));
+          if (cItem) {
+            anchors.push({ y: dr.y, clause: cItem.str.replace(/\s+/g, '') });
+          }
+        }
+        for (let ai = 0; ai < anchors.length; ai++) {
+          const a = anchors[ai];
+          const topY = ai > 0 ? (anchors[ai - 1].y + a.y) / 2 : a.y + 30;
+          const botY = ai + 1 < anchors.length ? (a.y + anchors[ai + 1].y) / 2 : a.y - 35;
+          const band = boundedRows.filter(r => r.y <= topY && r.y >= botY);
+          const itpParts: string[] = [];
+          const statusParts: string[] = [];
+          const scopeParts: string[] = [];
+          const qtyParts: string[] = [];
+          const dateParts: string[] = [];
+          const compParts: string[] = [];
+          const tpiTokens: string[] = [];
+          for (const br of band) {
+            for (const it of br.items) {
+              if (it.x < itpStatusX - 10) itpParts.push(it.str);
+              else if (it.x < itpPosX - 15) statusParts.push(it.str);
+              else if (it.x >= scopeX - 15 && it.x < qtyX - 10) scopeParts.push(it.str);
+              else if (it.x >= qtyX - 10 && it.x < dateX - 10) qtyParts.push(it.str);
+              else if (it.x >= dateX - 10 && it.x < compX - 10) dateParts.push(it.str);
+              else if (it.x >= compX - 10 && it.x < tpiX - 10) compParts.push(it.str);
+              else if (it.x >= tpiX - 15 && /^(H|RW|WR|W|R|M|A)$/i.test(it.str.trim())) tpiTokens.push(it.str.trim());
+            }
+          }
+          addTabularActivity(
+            a.clause,
+            scopeParts.join(' '),
+            tpiTokens[0] || 'W',
+            itpParts.join(''),
+            statusParts.join(' '),
+            qtyParts.join(' '),
+            dateParts.join(' '),
+            compParts.join(' ')
+          );
+        }
+      }
     }
 
-    // Format B: Fallback inline search for decimal/subclause patterns anywhere in text
-    const activityRegex = /(?:Clause\s+)?(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)\s*[-–:]\s*([A-Za-z][^\n,]{3,140})/gi;
-    let am;
-    while ((am = activityRegex.exec(stitchedText)) !== null) {
-      if (!am[2].includes('mm/y')) {
-        addRfiActivity(am[1], am[2], detectTpiFromLine(am[2], 'W'));
+    // Also inspect structured tables extracted by pdf-parse / docx for the same "ITP Pos. + Scope of Inspection" schema
+    if (activities.length === 0 && Array.isArray(tables) && tables.length > 0) {
+      for (const tbl of tables) {
+        if (!Array.isArray(tbl) || tbl.length < 2) continue;
+        const hdrRowIdx = tbl.findIndex(row => {
+          const joined = (row || []).join(' ');
+          return /(?:ITP\s*Pos\.?|ITP\s*Step|Clause)/i.test(joined) && /(?:Scope\s*of\s*Inspection|Activity|Activities)/i.test(joined);
+        });
+        if (hdrRowIdx === -1) continue;
+        const hdr = tbl[hdrRowIdx].map(c => String(c || '').toLowerCase());
+        const cPos = hdr.findIndex(h => /itp\s*pos|itp\s*step|clause/.test(h));
+        const cScope = hdr.findIndex(h => /scope\s*of\s*inspection|activit/.test(h));
+        const cItp = hdr.findIndex(h => /itp\s*no/.test(h));
+        const cStatus = hdr.findIndex(h => /itp\s*status/.test(h));
+        const cDate = hdr.findIndex(h => /^date/.test(h));
+        const cComp = hdr.findIndex(h => /component/.test(h));
+        const cTpi = hdr.findIndex(h => /\b(?:wood|cpy|tpia|tpi|ia)\b/.test(h));
+        if (cPos === -1 || cScope === -1) continue;
+        for (const r of tbl.slice(hdrRowIdx + 1)) {
+          addTabularActivity(
+            r[cPos] || '',
+            r[cScope] || '',
+            cTpi !== -1 ? (r[cTpi] || 'W') : 'W',
+            cItp !== -1 ? (r[cItp] || '') : '',
+            cStatus !== -1 ? (r[cStatus] || '') : '',
+            '',
+            cDate !== -1 ? (r[cDate] || '') : '',
+            cComp !== -1 ? (r[cComp] || '') : ''
+          );
+        }
+      }
+    }
+
+    if (tableDates.length > 0 && !result.inspectionDates) {
+      result.inspectionDates = tableDates.join(', ');
+    }
+    if (tableComponents.length > 0 && !result.materialDescription) {
+      result.materialDescription = tableComponents.join(', ');
+    }
+
+    const usedTabularNoi = activities.length > 0;
+
+    if (!usedTabularNoi) {
+      // Format A: Multi-level clauses (e.g. "5.2.2", "6.1(a)", "6.3(c)", "19.5", "4.1(a) - Assembled Valve...")
+      const stepRegex = /(?:^|\n)\s*(?:Clause\s+)?(\d{1,2}(?:[.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]+)/gi;
+      let sm;
+      while ((sm = stepRegex.exec(stitchedText)) !== null) {
+        addRfiActivity(sm[1], sm[2], detectTpiFromLine(sm[2], 'W'));
+      }
+
+      // Format B: Fallback inline search for decimal/subclause patterns anywhere in text
+      const activityRegex = /(?:Clause\s+)?(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)\s*[-–:]\s*([A-Za-z][^\n,]{3,140})/gi;
+      let am;
+      while ((am = activityRegex.exec(stitchedText)) !== null) {
+        if (!am[2].includes('mm/y')) {
+          addRfiActivity(am[1], am[2], detectTpiFromLine(am[2], 'W'));
+        }
       }
     }
 
@@ -886,7 +1033,7 @@ export class DocumentService {
 
     // Format D: Scope of Inspection block (only when no numbered RFI activities exist yet, to catch unnumbered bullet scopes)
     if (activities.length === 0) {
-      const scopeMatch = rfiNormalizedText.match(/(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)[\s\S]{0,1200}?(?=\b(?:Attachments|Attendees|Signatures|Place\s*of\s*Witness|Inspection\s*Notification|Inspection\s+Location|Implementation\s+Contractor|Contact\s+Name|Vendor\/Sub-vendor|Note:|Remarks:|TRANSMITTAL|COMMENT\s+RESOLUTION|$))/i);
+      const scopeMatch = rfiNormalizedText.match(/(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)[\s\S]{0,1200}?(?=\b(?:APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER|Approval\s+Status|Attachments|Attendees|Signatures|Place\s*of\s*Witness|Inspection\s*Notification|Inspection\s+Location|Implementation\s+Contractor|Contact\s+Name|Vendor\/Sub-vendor|Note:|Remarks:|TRANSMITTAL|COMMENT\s+RESOLUTION|$))/i);
       if (scopeMatch) {
         const scopeLines = scopeMatch[0]
           .split(/\r?\n/)
@@ -895,13 +1042,15 @@ export class DocumentService {
 
         for (const line of scopeLines) {
           if (/^(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)/i.test(line)) continue;
-          if (/^(?:Contractor|Vendor|Manufacturer|Place of|Date|PO No|Job No|Project|Client|Notification|RFI)/i.test(line)) continue;
+          if (/^(?:Contractor|Vendor|Manufacturer|Sub[\s\-]*supplier|Place of|Date|PO No|Job No|Project|Client|Notification|RFI)/i.test(line)) continue;
           if (/^(?:Please find|We request|Kindly|This is to|Dear Sir)/i.test(line)) continue;
 
           const cleanName = line.replace(/^[\s\-•*▪►\d+.)([\]]+/, '').trim();
           if (cleanName.toLowerCase().includes('confidential') || cleanName.toLowerCase().includes('page ')) continue;
+          if (this.isGarbageActivityText(cleanName)) continue;
 
-          const clauseM = line.match(/^(\d{1,2}(?:\.\d{1,2}){0,3}(?:\s*\([a-z0-9]+\))?|[a-z]\))/i);
+          // Only accept real decimal clauses (e.g. 3.9.5, 5.2.2) or subclauses (6.1(a)); never turn bare section indices "1", "2" into Clause 1 / Clause 2
+          const clauseM = line.match(/^(\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-z0-9]+\))?|\d{1,2}\s*\([a-z0-9]+\))/i);
           const clause = clauseM ? clauseM[1].replace(/\s+/g, '') : `Scope-${activities.length + 1}`;
           addRfiActivity(clause, cleanName, 'W');
         }
