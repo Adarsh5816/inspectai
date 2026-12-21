@@ -572,8 +572,13 @@ export class ReportService {
         },
         observations: true,
         instruments: true,
-        rfiDocument: { include: { extractions: true } },
-        itpDocument: { include: { extractions: true } },
+        rfiDocument: { include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } } },
+        itpDocument: { include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } } },
+        offerDocument: { include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } } },
+        documents: {
+          include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+          orderBy: { uploadedAt: 'desc' },
+        },
       },
     });
 
@@ -620,19 +625,188 @@ export class ReportService {
       this.lastResolution = resolution;
     }
 
-    // 3. Parse Document AI extractions early
-    let rfiExtracted: any = {};
-    if (inspection.rfiDocument?.extractions?.[0]?.extractedData) {
+    // 3. Parse Document AI extractions early (latest extraction per document + project-level fallback)
+    const parseDocExt = (doc: any): any => {
+      const rawExt = doc?.extractions?.[0]?.extractedData;
+      if (!rawExt) return {};
       try {
-        rfiExtracted = JSON.parse(inspection.rfiDocument.extractions[0].extractedData);
-      } catch {}
+        return typeof rawExt === 'string' ? JSON.parse(rawExt) : rawExt;
+      } catch {
+        return {};
+      }
+    };
+
+    let rfiExtracted: any = parseDocExt(inspection.rfiDocument);
+    let itpExtracted: any = parseDocExt(inspection.itpDocument);
+    let offerExtracted: any = parseDocExt((inspection as any).offerDocument);
+    const inspectionDocs: any[] = Array.isArray((inspection as any).documents) ? [...(inspection as any).documents] : [];
+
+    // Fallback to project-level documents if inspection links are missing or lack items/clauses
+    const needsProjRfi = Object.keys(rfiExtracted).length === 0;
+    const needsProjItp = Object.keys(itpExtracted).length === 0 || (!itpExtracted.clauses?.length && !itpExtracted.activities?.length);
+    const needsProjOffer = Object.keys(offerExtracted).length === 0 || (!offerExtracted.newItems?.length && !offerExtracted.items?.length);
+    if (needsProjRfi || needsProjItp || needsProjOffer || inspectionDocs.length === 0) {
+      const projectDocs = await prisma.document.findMany({
+        where: { projectId: inspection.projectId },
+        include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+        orderBy: { uploadedAt: 'desc' },
+      });
+
+      if (needsProjRfi) {
+        const rfiCandidates = projectDocs.filter(d => d.documentType === 'RFI');
+        const notifLower = String((inspection as any).notificationNo || inspection.reportNumber || '').toLowerCase();
+        const bestRfi = (notifLower && rfiCandidates.find(d =>
+          (d.originalFilename || '').toLowerCase().includes(notifLower) ||
+          JSON.stringify(parseDocExt(d)).toLowerCase().includes(notifLower)
+        )) || rfiCandidates.find(d => d.inspectionId === inspectionId) || rfiCandidates[0];
+        if (bestRfi) {
+          rfiExtracted = parseDocExt(bestRfi);
+          if (!(inspection as any).rfiDocument) (inspection as any).rfiDocument = bestRfi;
+        }
+      }
+
+      if (needsProjItp) {
+        const itpCandidates = projectDocs.filter(d => d.documentType === 'ITP');
+        const targetRef = String(inspection.itpNumber || rfiExtracted.itpReference || (inspection.project as any)?.itpNumber || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+        const bestItp = (targetRef && itpCandidates.find(d => {
+          const ext = parseDocExt(d);
+          const hay = `${ext.itpNumber || ''} ${d.originalFilename || ''} ${d.title || ''}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+          return hay.includes(targetRef) || (ext.itpNumber && targetRef.includes(String(ext.itpNumber).toLowerCase().replace(/[^a-z0-9]/g, '')));
+        })) || itpCandidates.find(d => d.inspectionId === inspectionId) || itpCandidates[0];
+        if (bestItp) {
+          itpExtracted = parseDocExt(bestItp);
+          if (!(inspection as any).itpDocument) (inspection as any).itpDocument = bestItp;
+        }
+      }
+
+      if (needsProjOffer) {
+        const offerCandidates = projectDocs.filter(d => d.documentType === 'OFFER_LIST' || d.documentType === 'OFFER_LETTER');
+        const bestOffer = offerCandidates.find(d => d.inspectionId === inspectionId) || offerCandidates[0];
+        if (bestOffer) {
+          offerExtracted = parseDocExt(bestOffer);
+        }
+      }
+
+      if (inspectionDocs.length === 0) {
+        const extraProjectDocs = projectDocs.filter(d =>
+          d.documentType !== 'INSPECTION_REPORT' &&
+          (d.inspectionId === inspectionId || !d.inspectionId)
+        );
+        inspectionDocs.push(...extraProjectDocs);
+        (inspection as any).documents = inspectionDocs;
+      }
     }
 
-    let itpExtracted: any = {};
-    if (inspection.itpDocument?.extractions?.[0]?.extractedData) {
-      try {
-        itpExtracted = JSON.parse(inspection.itpDocument.extractions[0].extractedData);
-      } catch {}
+    // Collect supporting document extractions (test reports, MTCs, calibration certs, datasheets, GADs, offer docs)
+    const supportingExtractions: Array<{ doc: any; data: any }> = inspectionDocs.map(d => ({
+      doc: d,
+      data: parseDocExt(d),
+    }));
+
+    // Merge fallback items from Offer List -> RFI -> Supporting Docs when inspection.items is blank or placeholder-only
+    const normalizeRawItem = (raw: any, idx: number) => ({
+      id: raw.id || `fallback-item-${idx + 1}`,
+      poItemNo: String(raw.poItemNo || raw.itemNo || raw.itemNumber || `'${idx + 1}`),
+      tagNumber: String(raw.tagNumber || raw.materialCode || raw.itemTag || raw.itemName || `Item-${idx + 1}`),
+      serialNumber: String(raw.serialNumber || ''),
+      jobNo: String(raw.jobNo || raw.heatNumber || ''),
+      itemName: String(raw.itemName || raw.description || raw.itemDescription || raw.tagNumber || ''),
+      description: String(raw.description || raw.itemDescription || raw.itemName || ''),
+      sizeInch: String(raw.sizeInch || ''),
+      rating: String(raw.rating || ''),
+      bodyMaterial: String(raw.bodyMaterial || raw.materialGrade || ''),
+      materialGrade: String(raw.materialGrade || raw.bodyMaterial || ''),
+      heatNumber: String(raw.heatNumber || ''),
+      orderedQty: Number(raw.orderedQty || raw.quantity || raw.presentedQty || 1) || 1,
+      presentedQty: Number(raw.presentedQty || raw.quantity || raw.orderedQty || 1) || 1,
+      acceptedThisVisit: Number(raw.acceptedThisVisit || raw.presentedQty || raw.quantity || 1) || 1,
+      acceptedToDate: Number(raw.acceptedToDate || raw.presentedQty || raw.quantity || 1) || 1,
+      itpStep: String(raw.itpStep || ''),
+      isPlaceholder: Boolean(raw.isPlaceholder),
+    });
+
+    const rawOfferItems = [
+      ...(Array.isArray(offerExtracted.newItems) ? offerExtracted.newItems : []),
+      ...(Array.isArray(offerExtracted.items) ? offerExtracted.items : []),
+    ].filter((i: any) => !i.isPlaceholder);
+
+    const rawSupportingItems: any[] = [];
+    for (const s of supportingExtractions) {
+      const sItems = s.data?.newItems?.length ? s.data.newItems : s.data?.items;
+      if (Array.isArray(sItems)) {
+        rawSupportingItems.push(...sItems.filter((i: any) => !i.isPlaceholder));
+      } else if (Array.isArray(s.data?.tagNumbers)) {
+        for (const t of s.data.tagNumbers) {
+          if (t && typeof t === 'string') {
+            rawSupportingItems.push({ tagNumber: t, itemName: s.data?.materialDescription || s.doc?.title || t, presentedQty: 1 });
+          }
+        }
+      }
+    }
+
+    const rawRfiItems = (Array.isArray(rfiExtracted.items) ? rfiExtracted.items : []).filter((i: any) => !i.isPlaceholder);
+    const bestFallbackItems = (
+      rawOfferItems.length > 0 ? rawOfferItems
+      : rawSupportingItems.length > 0 ? rawSupportingItems
+      : rawRfiItems
+    ).map((it: any, idx: number) => normalizeRawItem(it, idx));
+
+    const existingItems = Array.isArray(inspection.items) ? inspection.items : [];
+    const hasOnlyPlaceholderItems = existingItems.length === 0 || existingItems.every((i: any) =>
+      i.isPlaceholder || /ball\s*&\s*seat.*for\s*all|annexure\s*will\s*be\s*shared/i.test(`${i.tagNumber || ''} ${i.itemName || ''} ${i.remarks || ''}`)
+    );
+
+    if (hasOnlyPlaceholderItems && bestFallbackItems.length > 0) {
+      (inspection as any).items = bestFallbackItems;
+    } else if (existingItems.length > 0 && bestFallbackItems.length > 0) {
+      (inspection as any).items = existingItems.map((ei: any) => {
+        const match = bestFallbackItems.find((fi: any) =>
+          (ei.tagNumber && fi.tagNumber && ei.tagNumber.toLowerCase() === fi.tagNumber.toLowerCase()) ||
+          (ei.serialNumber && fi.serialNumber && ei.serialNumber.toLowerCase() === fi.serialNumber.toLowerCase())
+        );
+        if (!match) return ei;
+        return {
+          ...ei,
+          itemName: (!ei.itemName || /pre-inspection\s*meeting/i.test(ei.itemName)) && match.itemName ? match.itemName : ei.itemName,
+          sizeInch: ei.sizeInch || match.sizeInch,
+          rating: ei.rating || match.rating,
+          bodyMaterial: ei.bodyMaterial || match.bodyMaterial,
+          serialNumber: ei.serialNumber || match.serialNumber,
+          jobNo: ei.jobNo || match.jobNo,
+        };
+      });
+    }
+
+    // Fallback instruments from Calibration Certificates if inspection.instruments is empty
+    if (!inspection.instruments || inspection.instruments.length === 0) {
+      const calInstruments = supportingExtractions
+        .filter(s => s.doc?.documentType === 'CALIBRATION_CERTIFICATE' || s.data?.certificateNumber || s.data?.instrumentName)
+        .filter(s => s.data?.instrumentName || s.data?.certificateNumber)
+        .map((s, idx) => ({
+          id: `fallback-inst-${idx + 1}`,
+          instrumentName: s.data.instrumentName || s.doc?.originalFilename || 'Calibrated Instrument',
+          description: s.data.certificateNumber ? `Cert No: ${s.data.certificateNumber}` : (s.doc?.title || ''),
+          serialNumber: s.data.certificateNumber || '',
+          expiryDate: s.data.expiryDate || '',
+          calibrationDue: s.data.expiryDate || 'Valid',
+        }));
+      if (calInstruments.length > 0) {
+        (inspection as any).instruments = calInstruments;
+      }
+    }
+
+    // Merge standards & drawings from ITP & supporting docs when missing on inspection
+    const itpClausesList: any[] = Array.isArray(itpExtracted.clauses) && itpExtracted.clauses.length > 0
+      ? itpExtracted.clauses
+      : (Array.isArray(itpExtracted.activities) ? itpExtracted.activities : []);
+
+    if (!(inspection as any).applicableStandards && Array.isArray(itpExtracted.standards) && itpExtracted.standards.length > 0) {
+      (inspection as any).applicableStandards = JSON.stringify(itpExtracted.standards);
+    }
+    if (!(inspection as any).applicableDrawings && Array.isArray(itpExtracted.drawings) && itpExtracted.drawings.length > 0) {
+      (inspection as any).applicableDrawings = JSON.stringify(itpExtracted.drawings);
     }
 
     // Active inspection date: prefer explicit inspectionDates from Inspection/RFI over startDate fallback
@@ -650,6 +824,55 @@ export class ReportService {
     let docXml = await docXmlEntry.async('string');
 
     const project = inspection.project!;
+
+    // Fallback activities from RFI -> ITP when inspection.activities is empty, and enrich from ITP clauses
+    if (!inspection.activities || inspection.activities.length === 0) {
+      const rfiActs = Array.isArray(rfiExtracted.activities) ? rfiExtracted.activities : [];
+      if (rfiActs.length > 0) {
+        (inspection as any).activities = rfiActs.map((a: any, idx: number) => ({
+          id: `fallback-act-${idx + 1}`,
+          clauseNumber: String(a.clauseNumber || a.clause || `Scope-${idx + 1}`),
+          activityName: String(a.activityName || a.activityDescription || `Clause ${a.clauseNumber || idx + 1}`),
+          acceptanceCriteria: a.acceptanceCriteria || 'Conform to approved ITP & project specifications',
+          interventionTPIA: a.interventionTPIA || 'W',
+          status: 'ACCEPTABLE',
+          isMandatoryInRFI: true,
+        }));
+      } else if (itpClausesList.length > 0) {
+        (inspection as any).activities = itpClausesList.map((c: any, idx: number) => ({
+          id: `fallback-itp-act-${idx + 1}`,
+          clauseNumber: String(c.clauseNumber || c.clause || `${idx + 1}`),
+          activityName: String(c.activityName || c.activityDescription || `Clause ${c.clauseNumber || idx + 1}`),
+          acceptanceCriteria: c.acceptanceCriteria || c.referenceDocument || 'Conform to approved ITP & project specifications',
+          interventionTPIA: c.interventionTPIA || 'W',
+          status: 'ACCEPTABLE',
+          isMandatoryInRFI: false,
+        }));
+      }
+    }
+
+    // Enrich activities with matched ITP clause names & acceptance criteria and supporting test evidence
+    if (itpClausesList.length > 0 && Array.isArray(inspection.activities)) {
+      const normC = (s: any) => String(s || '').replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
+      for (const act of inspection.activities) {
+        const cNum = normC(act.clauseNumber);
+        const cBase = cNum.replace(/\([^)]*\)/g, '');
+        const match = itpClausesList.find((c: any) => normC(c.clauseNumber || c.clause) === cNum) ||
+          (cBase ? itpClausesList.find((c: any) => normC(c.clauseNumber || c.clause).replace(/\([^)]*\)/g, '') === cBase) : undefined);
+        if (match) {
+          const itpDesc = String(match.activityDescription || match.activityName || '').trim();
+          if ((/^clause\s+/i.test(act.activityName || '') || !act.activityName) && itpDesc) {
+            act.activityName = itpDesc;
+          }
+          if ((!act.acceptanceCriteria || act.acceptanceCriteria.startsWith('Conform to approved ITP')) && (match.acceptanceCriteria || match.referenceDocument)) {
+            act.acceptanceCriteria = match.acceptanceCriteria || match.referenceDocument;
+          }
+          if (!act.interventionTPIA && match.interventionTPIA) {
+            act.interventionTPIA = match.interventionTPIA;
+          }
+        }
+      }
+    }
 
     let attendedActivities = (inspection.activities || []).filter((act: any) => {
       const result = inspection.results?.find((r: any) => r.activityId === act.id);
@@ -713,7 +936,7 @@ export class ReportService {
     // === 2. DYNAMIC ITP & MATERIAL EXTRACTION ===
 
     const itpNo = inspection.itpNumber || itpExtracted.itpNumber || rfiExtracted.itpReference || (project as any).itpNumber || '';
-    const itpRev = inspection.itpRevision || itpExtracted.revision || rfiExtracted.itpRevision || (project as any).itpRevision || '';
+    const itpRev = inspection.itpRevision || itpExtracted.itpRevision || itpExtracted.revision || rfiExtracted.itpRevision || (project as any).itpRevision || '';
     let itpFullRef = itpNo;
     if (itpNo && itpRev && !new RegExp(`Rev\\.?\\s*${itpRev}`, 'i').test(itpNo) && !itpNo.includes(itpRev)) {
       itpFullRef = `${itpNo} Rev ${itpRev}`;
@@ -2085,7 +2308,7 @@ export class ReportService {
       return this.synthesizeInspectionSummary(inspection, project, itpFullRef);
     }
 
-    if (this.isAutoSynthesizedSummary(raw)) {
+    if (/^conducted\s+below\b/i.test(raw)) {
       const normalizeClause = (c: string) =>
         (c || '').trim().replace(/^sl\s*(?:no\.?)?\s*/i, '').replace(/^clause\s*/i, '').toLowerCase();
 

@@ -38,7 +38,12 @@ export class DocumentService {
    * Extract raw text and metadata (page/sheet count) from various file formats:
    * .pdf, .docx, .doc, .xlsx, .xls, .csv
    */
-  public async extractTextFromFile(filePath: string): Promise<{ rawText: string; pageCount: number; tables?: string[][][] }> {
+  public async extractTextFromFile(filePath: string): Promise<{
+    rawText: string;
+    pageCount: number;
+    tables?: string[][][];
+    layoutPages?: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }>;
+  }> {
     const absPath = this.resolveDocumentPath(filePath);
     if (!fs.existsSync(absPath)) {
       throw new Error(`File "${path.basename(absPath)}" was not found on server storage (the server may have restarted on ephemeral storage — please re-upload the document).`);
@@ -47,7 +52,8 @@ export class DocumentService {
 
     if (ext === '.pdf') {
       const { PDFParse } = require('pdf-parse');
-      const pdfBytes = new Uint8Array(fs.readFileSync(absPath));
+      const rawPdfBuffer = fs.readFileSync(absPath);
+      const pdfBytes = new Uint8Array(rawPdfBuffer);
       const p = new PDFParse({ data: pdfBytes });
       try {
         let pageCount = 1;
@@ -76,7 +82,36 @@ export class DocumentService {
           }
         } catch { /* table extraction optional */ }
 
-        return { rawText, pageCount, tables };
+        let layoutPages: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }> | undefined;
+        try {
+          const pdfjs = require('pdfjs-dist/legacy/build/pdf.mjs');
+          const pdfDoc = await pdfjs.getDocument({ data: new Uint8Array(rawPdfBuffer), verbosity: 0 }).promise;
+          const pages: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }> = [];
+          for (let pgNo = 1; pgNo <= (pdfDoc.numPages || 0); pgNo++) {
+            const page = await pdfDoc.getPage(pgNo);
+            const tc = await page.getTextContent();
+            const rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> = [];
+            for (const it of (tc.items || []) as any[]) {
+              if (!it?.str || !it.str.trim()) continue;
+              const x = Math.round(it.transform[4]);
+              const y = Math.round(it.transform[5]);
+              let row = rows.find(r => Math.abs(r.y - y) <= 4.5);
+              if (!row) {
+                row = { y, items: [] };
+                rows.push(row);
+              }
+              row.items.push({ x, str: it.str.trim() });
+            }
+            rows.sort((a, b) => b.y - a.y);
+            for (const r of rows) {
+              r.items.sort((a, b) => a.x - b.x);
+            }
+            pages.push({ pageNumber: pgNo, rows });
+          }
+          if (pages.length > 0) layoutPages = pages;
+        } catch { /* layout extraction optional */ }
+
+        return { rawText, pageCount, tables, layoutPages };
       } finally {
         await p.destroy();
       }
@@ -166,7 +201,7 @@ export class DocumentService {
         extractedData = this.parseRFI(rawText);
         confidence = 0.92;
       } else if (documentType === 'ITP') {
-        extractedData = this.parseITP(rawText);
+        extractedData = this.parseITP(rawText, extractResult.layoutPages);
         confidence = 0.90;
       } else if (documentType === 'CALIBRATION_CERTIFICATE') {
         extractedData = this.parseCalibration(rawText);
@@ -295,10 +330,10 @@ export class DocumentService {
 
   public async extractDataFromFile(filePath: string, documentType: string): Promise<any> {
     const absPath = this.resolveDocumentPath(filePath);
-    const { rawText, tables } = await this.extractTextFromFile(absPath);
+    const { rawText, tables, layoutPages } = await this.extractTextFromFile(absPath);
     let parsed: any = {};
     if (documentType === 'RFI') parsed = this.parseRFI(rawText);
-    else if (documentType === 'ITP') parsed = this.parseITP(rawText);
+    else if (documentType === 'ITP') parsed = this.parseITP(rawText, layoutPages);
     else if (documentType === 'CALIBRATION_CERTIFICATE') parsed = this.parseCalibration(rawText);
     else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') parsed = this.parseOfferList(rawText, [], [], tables || []);
     else parsed = { ...this.parseTestEvidenceText(rawText), rawText };
@@ -329,6 +364,8 @@ export class DocumentService {
     if (/^tpi\s*(?:arco|adnoc|inspection)/i.test(lower)) return true;
     if (/^(?:inspection\s+location|vendor\s+location|sub\s*vendor|mr\.|ms\.|tel\.|mob\.)/i.test(lower)) return true;
     if (/^(?:and\s+(?:was|also|all)\b|as\s+per\s+approved\b|one\s+(?:sample|per)\b|per\s+type\b|on\s+sample\b)/i.test(lower)) return true;
+    if (/^(?:static|telecom|electrical|rota(?:t)?ing\s+equip|instrument|pipe\/fitting\/?\s*plates?|welding\/ndt|painting|valve|others|accepted(?:\s+with\s+comments)?|rejected|cancelled|hold\s+list|definitions|document\s+review\s+sheet|comment\s+resolution\s+sheet|transmittal(?:\s*\(acknowledgment\))?|reviewed\s+by|approved\s+by|equipment\s+name\s+document\s+no|approve\s*\(a\)|hold\s*\(h\)|witness\s*\(w\)|implementation\s+contractor\/vendor|contact\s+name)/i.test(lower)) return true;
+    if (/(?:^|\s)(?:ph:|mob:|e-mail\s*:|@ksb\.com|doc\s+class\s*-|security\s+code\s*:|issued\s+for\s+(?:approval|review|construction)|this\s+document\s+is\s+intended\s+for\s+use)/i.test(lower)) return true;
     if (clause === '3.2' && /^(?:tpi|tpi\s*certification|certification|arco|adnoc)/i.test(lower)) return true;
     return false;
   }
@@ -338,9 +375,8 @@ export class DocumentService {
       .replace(/\s+/g, ' ')
       // Strip trailing RFI dates like "13th ,14th , 15th , 16th & 17th July 2026"
       .replace(/\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*[,&\/\-]\s*\d{1,2}(?:st|nd|rd|th)?)*\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\s',]*\d{2,4}.*$/i, '')
-      // Strip trailing intervention columns like "W 10% W 10% W 10%" or "W W W" or "R R R"
-      .replace(/\s+(?:[WHR](?:\s+\d+%)?\s+){1,4}[WHR](?:\s+\d+%)?.*$/i, '')
-      .replace(/\s+[WHR](?:\s+[WHR\w%]+)*$/i, '')
+      // Strip trailing uppercase intervention columns like "W 10% W 10% W 10%" or "W W W" or "R R R" (case-sensitive!)
+      .replace(/\s+(?:[WHRM]|RW|WR)(?:\s+\d{1,3}%)?(?:\s+(?:[WHRM]|RW|WR)(?:\s+\d{1,3}%)?){0,4}$/, '')
       .replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*|Specialised Coating.*/gi, '')
       .replace(/[\s\-:;,]+$/g, '')
       .trim();
@@ -597,11 +633,11 @@ export class DocumentService {
       }
     }
 
-    // 6. PO Number: e.g. "PO NO: 2745-2024-73004-AC" or "VENDOR PO NO.: P-AiP5-12-IC15-003"
-    const poMatch = cleanText.match(/PO\s*NO[.:\s]*\s*([A-Za-z0-9\-\/]+)/i) ||
-                    cleanText.match(/VENDOR\s+PO\s+NO[.:,\s]*\s*([A-Za-z0-9\-]+)/i) ||
-                    cleanText.match(/CONTRACTOR\s+PO[.:,\s]*\s*(\S+)/i) ||
-                    cleanText.match(/PO\s+NO[.:,\s]*\s*(P-[A-Za-z0-9\-]+|\d{4,}[\w\-]*)/i);
+    // 6. PO Number: e.g. "PO NO: 2745-2024-73004-AC" or "PO.No.: P-AiP5-12-IC15-003"
+    const poMatch = cleanText.match(/PO\.?\s*NO\.?\s*[:]\s*([A-Za-z0-9\-\/]+)/i) ||
+                    cleanText.match(/VENDOR\s+PO\.?\s+NO\.?[.:,\s]*\s*([A-Za-z0-9\-]+)/i) ||
+                    cleanText.match(/CONTRACTOR\s+PO[.:,\s]*\s*([A-Za-z0-9\-\/]+)/i) ||
+                    cleanText.match(/PO\.?\s+NO\.?[.:,\s]*\s*(P-[A-Za-z0-9\-]+|\d{4,}[\w\-]*)/i);
     if (poMatch) result.poNumber = poMatch[1].trim();
 
     const custPoMatch = cleanText.match(/P\.?O\.?\s*No[.:\s]*\s*([0-9]{5,}[\w\-]*)/i);
@@ -638,7 +674,7 @@ export class DocumentService {
     }
 
     // 10. ITP Reference & Revision: e.g. "2745-73004AC-X002-005", "P30339B-30-99-52-4607", "P30350-12-99-97-4786"
-    const itpFullDocMatch = cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+[\s\S]*?(?:ITP|INSPECTION\s*AND\s*TEST\s*PLAN)[^\r\n]*)/i);
+    const itpFullDocMatch = cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+)(?:\s*(?:REV\.?\s*([A-Z0-9]+))?)/i);
     const itpDocMatch = cleanText.match(/ITP\s*No[.:\s]*\s*([A-Za-z0-9\-_]+)/i) ||
                         cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+)/) ||
                         cleanText.match(/ITP\s*(?:Ref\.?|NO)[.:,\s]*\s*([A-Za-z0-9\-_ \/]+?)(?=\s+ITP Activity|\s+Activity|\s+Witness|\s+Review|\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
@@ -646,6 +682,9 @@ export class DocumentService {
 
     if (itpFullDocMatch) {
       result.itpReference = itpFullDocMatch[1].replace(/\s+/g, ' ').trim();
+      if (itpFullDocMatch[2] && !result.itpRevision) {
+        result.itpRevision = itpFullDocMatch[2].trim();
+      }
     } else if (itpDocMatch) {
       result.itpReference = itpDocMatch[1].trim();
     } else if (itpQapMatch) {
@@ -694,12 +733,15 @@ export class DocumentService {
     }
 
     // 12. Activities - Extract strictly as per RFI / Notification of Inspection
-    const rfiNormalizedText = cleanText.replace(/(\d+(?:\.\d+)*)\s*©/g, '$1 (c)');
+    // Trim off attached Transmittal / CRS / bundled ITP pages (after the primary RFI body) so ITP clauses don't pollute RFI scope
+    const rawRfiScopeNormalized = cleanText.replace(/(\d+(?:\.\d+)*)\s*©/g, '$1 (c)');
+    const attachmentCut = rawRfiScopeNormalized.search(/\n\s*(?:TRANSMITTAL\s*\(ACKNOWLEDGMENT\)|COMMENT\s+RESOLUTION\s+SHEET\s*\(CRS\)|DOCUMENT\s+REVIEW\s+SHEET|THIS\s+DOCUMENT\s+IS\s+INTENDED\s+FOR\s+USE\s+BY\s+ADNOC)/i);
+    const rfiNormalizedText = attachmentCut > 250 ? rawRfiScopeNormalized.slice(0, attachmentCut) : rawRfiScopeNormalized;
     // Stitch wrapped clause descriptions where PDF line-wraps split a single activity onto continuation lines
     const rawRfiLines = rfiNormalizedText.split(/\r?\n/);
     const stitchedRfiLines: string[] = [];
     const clauseLineStartRe = /^\s*(?:Clause\s+)?\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-zA-Z0-9]+\))?(?:\s|$|[-–:])|^\s*\d{1,2}\s*\([a-zA-Z0-9]+\)/i;
-    const stopContinuationRe = /^\s*(?:\d{1,2}(?:st|nd|rd|th)\b|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)|Inspection\s+Location|Inspection\s+Class|Vendor\s+Location|Sub\s*Vendor|Specialised|Witness\s*[-:]|Review\s*[-:]|Hold\s*[-:]|And\s+all|Activities\b|Remarks|Date\b|Phone|Tel|Mob|Mr\.|Ms\.|E-mail|---\s*PAGE)/i;
+    const stopContinuationRe = /^\s*(?:\d{1,2}(?:st|nd|rd|th)\b|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)|Inspection\s+Location|Inspection\s+Class|Inspection\s+Date|Tag\s*No\.?|Vendor\s+Location|Sub\s*Vendor|Specialised|Witness\s*[-:]|Review\s*[-:]|Hold\s*[-:]|And\s+all|Activities\b|Remarks|Date\b|Phone|Tel|Mob|Mr\.|Ms\.|E-mail|---\s*PAGE)/i;
 
     for (const ln of rawRfiLines) {
       const trimmed = ln.trim();
@@ -721,6 +763,20 @@ export class DocumentService {
     }
     const stitchedText = stitchedRfiLines.join('\n');
     const activities: any[] = [];
+
+    const detectTpiFromLine = (line: string, fallback = 'W'): string => {
+      const tpiParen = line.match(/(?:3\.2\s*TPI|TPIA|TPI|ADNOC)\s*[:=]\s*(H|WR|RW|W|R|M|A)\b/i);
+      if (tpiParen) {
+        const val = tpiParen[1].toUpperCase();
+        return val === 'WR' ? 'RW' : val;
+      }
+      const trailingCol = line.match(/\s+(H|RW|WR|W|R)(?:\s+\d+%)?(?:\s+(?:H|RW|WR|W|R)(?:\s+\d+%)?){1,3}$/);
+      if (trailingCol) {
+        const val = trailingCol[1].toUpperCase();
+        return val === 'WR' ? 'RW' : val;
+      }
+      return fallback;
+    };
 
     const addRfiActivity = (rawClause: string, rawDesc: string, tpi = 'W') => {
       const clause = rawClause.replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
@@ -748,7 +804,7 @@ export class DocumentService {
     const stepRegex = /(?:^|\n)\s*(?:Clause\s+)?(\d{1,2}(?:[.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]+)/gi;
     let sm;
     while ((sm = stepRegex.exec(stitchedText)) !== null) {
-      addRfiActivity(sm[1], sm[2], 'W');
+      addRfiActivity(sm[1], sm[2], detectTpiFromLine(sm[2], 'W'));
     }
 
     // Format B: Fallback inline search for decimal/subclause patterns anywhere in text
@@ -756,7 +812,7 @@ export class DocumentService {
     let am;
     while ((am = activityRegex.exec(stitchedText)) !== null) {
       if (!am[2].includes('mm/y')) {
-        addRfiActivity(am[1], am[2], 'W');
+        addRfiActivity(am[1], am[2], detectTpiFromLine(am[2], 'W'));
       }
     }
 
@@ -771,34 +827,40 @@ export class DocumentService {
       let tok;
       while ((tok = clauseTokenRe.exec(listChunk)) !== null) {
         const cNum = tok[1].replace(/\s+/g, '').trim();
-        if (!activities.some(a => a.clauseNumber === cNum)) {
+        const matchingSubClauses = activities.filter(
+          a => a.clauseNumber === cNum || a.clauseNumber.startsWith(cNum + '(')
+        );
+        if (matchingSubClauses.length === 0) {
           addRfiActivity(cNum, `Clause ${cNum}`, tpi);
         } else {
-          const found = activities.find(a => a.clauseNumber === cNum);
-          if (found) found.interventionTPIA = tpi;
+          for (const found of matchingSubClauses) {
+            found.interventionTPIA = tpi;
+          }
         }
       }
     }
 
-    // Format D: Scope of Inspection block (catches bullets, dashes, unnumbered lines, and specific tests like "Residual magnetism check")
-    const scopeMatch = rfiNormalizedText.match(/(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)[\s\S]*?(?=\b(?:Attachments|Attendees|Signatures|Place\s*of\s*Witness|Inspection\s*Notification|Note:|Remarks:|$))/i);
-    if (scopeMatch) {
-      const scopeLines = scopeMatch[0]
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(l => l.length > 3);
+    // Format D: Scope of Inspection block (only when no numbered RFI activities exist yet, to catch unnumbered bullet scopes)
+    if (activities.length === 0) {
+      const scopeMatch = rfiNormalizedText.match(/(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)[\s\S]{0,1200}?(?=\b(?:Attachments|Attendees|Signatures|Place\s*of\s*Witness|Inspection\s*Notification|Inspection\s+Location|Implementation\s+Contractor|Contact\s+Name|Vendor\/Sub-vendor|Note:|Remarks:|TRANSMITTAL|COMMENT\s+RESOLUTION|$))/i);
+      if (scopeMatch) {
+        const scopeLines = scopeMatch[0]
+          .split(/\r?\n/)
+          .map(l => l.trim())
+          .filter(l => l.length > 3);
 
-      for (const line of scopeLines) {
-        if (/^(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)/i.test(line)) continue;
-        if (/^(?:Contractor|Vendor|Manufacturer|Place of|Date|PO No|Job No|Project|Client|Notification|RFI)/i.test(line)) continue;
-        if (/^(?:Please find|We request|Kindly|This is to|Dear Sir)/i.test(line)) continue;
+        for (const line of scopeLines) {
+          if (/^(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)/i.test(line)) continue;
+          if (/^(?:Contractor|Vendor|Manufacturer|Place of|Date|PO No|Job No|Project|Client|Notification|RFI)/i.test(line)) continue;
+          if (/^(?:Please find|We request|Kindly|This is to|Dear Sir)/i.test(line)) continue;
 
-        const cleanName = line.replace(/^[\s\-•*▪►\d+.)([\]]+/, '').trim();
-        if (cleanName.toLowerCase().includes('confidential') || cleanName.toLowerCase().includes('page ')) continue;
+          const cleanName = line.replace(/^[\s\-•*▪►\d+.)([\]]+/, '').trim();
+          if (cleanName.toLowerCase().includes('confidential') || cleanName.toLowerCase().includes('page ')) continue;
 
-        const clauseM = line.match(/^(\d{1,2}(?:\.\d{1,2}){0,3}(?:\s*\([a-z0-9]+\))?|[a-z]\))/i);
-        const clause = clauseM ? clauseM[1].replace(/\s+/g, '') : `Scope-${activities.length + 1}`;
-        addRfiActivity(clause, cleanName, 'W');
+          const clauseM = line.match(/^(\d{1,2}(?:\.\d{1,2}){0,3}(?:\s*\([a-z0-9]+\))?|[a-z]\))/i);
+          const clause = clauseM ? clauseM[1].replace(/\s+/g, '') : `Scope-${activities.length + 1}`;
+          addRfiActivity(clause, cleanName, 'W');
+        }
       }
     }
 
@@ -1025,33 +1087,39 @@ export class DocumentService {
   /**
    * Parse ITP document text to extract clauses, reference documents, and activities
    */
-  public parseITP(text: string): any {
+  public parseITP(
+    text: string,
+    layoutPages?: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }>
+  ): any {
     const result: any = { documentType: 'ITP' };
 
     // Clean hyphenated word wraps
     const cleanText = text.replace(/([A-Za-z0-9]+-)\s*[\r\n]+\s*([A-Za-z0-9]+)/g, '$1$2');
 
-    // ITP / Document Number
-    const adnocDoc = cleanText.match(/ADNOC\s+Offshore\s+Document\s+No\.?\s*[:\s]*\s*([^\r\n]+)/i) ||
-                     cleanText.match(/ADNOC\s+Onshore\s+Document\s+No\.?\s*[:\s]*\s*([^\r\n]+)/i) ||
-                     cleanText.match(/Contractor\s+Document\s+No\.?\s*[:\s]*\s*([^\r\n]+)/i) ||
-                     cleanText.match(/Document\s+No\.?\s*[:\s]*\s*([^\r\n]+)/i);
-    const itpMatch = cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+)/) ||
-                     cleanText.match(/(PNC105-[A-Za-z0-9\-]+)/i) ||
-                     cleanText.match(/ITP\s*NO[.:,\s]*\s*([A-Za-z0-9\-_ \/]+?)(?=\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
+    // ITP / Document Number (prefer full project ITP code like P30339B-30-99-52-4607 over partial numbers)
+    const adnocDoc = cleanText.match(/ADNOC\s+(?:Offshore|Onshore)\s+Document\s+No\.?\s*[:\s]*\s*([A-Za-z0-9\-_]+)/i) ||
+                     cleanText.match(/Contractor\s+Document\s+No\.?\s*[:\s]*\s*([A-Za-z0-9\-_]+)/i);
+    const fullProjectItpMatch = cleanText.match(/\b(P\d+[A-Z]?-\d+-\d+-\d+-\d+)\b/) ||
+                                cleanText.match(/\b(PNC105-[A-Za-z0-9\-]+)\b/i);
+    const genericItpMatch = cleanText.match(/ITP\s*NO[.:,\s]*\s*([A-Za-z0-9\-_ \/]+?)(?=\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
 
-    if (adnocDoc) {
-      result.itpNumber = adnocDoc[1].trim().split(/\s+/)[0];
-    } else if (itpMatch) {
-      result.itpNumber = (itpMatch[1] || itpMatch[2] || itpMatch[3]).trim();
+    if (fullProjectItpMatch) {
+      result.itpNumber = fullProjectItpMatch[1].trim();
+    } else if (adnocDoc && !/^TITLE$/i.test(adnocDoc[1])) {
+      result.itpNumber = adnocDoc[1].trim();
+    } else if (genericItpMatch) {
+      result.itpNumber = genericItpMatch[1].trim();
     }
 
-    // Revision
-    const revMatch = cleanText.match(/\bRevision\s*[:\s]*([A-Za-z0-9]+)/i) ||
-                     cleanText.match(/\bRev\.?\s*[:\s]*([A-Za-z0-9]+)/i) ||
-                     cleanText.match(/\bRev\s+([A-Za-z0-9]+)\b/i) ||
-                     cleanText.match(/Revision[:\s]*(\d+|[A-Z])/i);
-    if (revMatch) result.revision = revMatch[1].trim();
+    // Revision (avoid matching across newlines into CTA-VD transmittal IDs or matching "Review")
+    const revMatch = cleanText.match(/\bRevision[ \t]*[:][ \t]*([A-Za-z0-9]+)\b/i) ||
+                     cleanText.match(/\bRev\.?[ \t]*No\.?[ \t]*[:][ \t]*([A-Za-z0-9]+)\b/i) ||
+                     cleanText.match(/\bRev\.[ \t]*:[ \t]*([A-Za-z0-9]+)\b/i) ||
+                     cleanText.match(/\bRev[ \t]+([0-9]{1,2}|[A-Z])\b/);
+    if (revMatch) {
+      result.revision = revMatch[1].trim();
+      result.itpRevision = result.revision;
+    }
 
     // Project Name / Subject
     const projMatch = cleanText.match(/(Lower\s*Zakum[\s\S]*?Project)/i) ||
@@ -1198,33 +1266,157 @@ export class DocumentService {
       }
     };
 
-    // Pass 1: Standard inline "5.2.2 - Activity Description" or "19.5 Visual & Dimensional..."
-    const clauseRegex = /(?:^|\n)\s*(\d{1,2}(?:[\.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]{4,160})/gi;
-    let match;
-    while ((match = clauseRegex.exec(itpNormalizedText)) !== null) {
-      pushItpClause(match[1], match[2], 'W');
-    }
+    // Pass 0 (Preferred for table-based ITP PDFs): Coordinate-aware column parsing from pdfjs layoutPages
+    if (layoutPages && layoutPages.length > 0) {
+      for (const page of layoutPages) {
+        const pageTopText = page.rows.slice(0, 12).map(r => r.items.map(i => i.str).join(' ')).join(' ');
+        if (/COMMENT\s+RESOLUTION\s+SHEET|ARCO\s+COMMENTS/i.test(pageTopText)) continue;
 
-    // Pass 2: Tabular ITP rows where clause appears with percentage / intervention marker (e.g. "3.1 100% W" or "6.1(a) 100% H W R")
-    const itpLines = itpNormalizedText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    for (let i = 0; i < itpLines.length; i++) {
-      const m = itpLines[i].match(/^(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)\s+(?:\d{1,3}%\s*)?([HWRM])(?:\s+[HWRM\-\/NA]+)*$/i);
-      if (m) {
-        const cNum = m[1].replace(/\s+/g, '');
-        if (clauses.some(c => c.clauseNumber === cNum)) continue;
-        // Collect following short descriptive lines before next clause or page break
-        const descParts: string[] = [];
-        for (let j = i + 1; j < Math.min(i + 6, itpLines.length); j++) {
-          const nxt = itpLines[j];
-          if (/^(\d{1,2}(?:\.\d{1,2}){1,3}|Page\s+\d+\s+of)/i.test(nxt)) break;
-          if (/^(?:[HWRM]\s+){2,}/i.test(nxt)) break;
-          if (nxt.length >= 4 && !/^\d{1,3}%$/.test(nxt)) {
-            descParts.push(nxt);
-            if (descParts.join(' ').length >= 80) break;
+        const headerRowIdx = page.rows.findIndex(r => {
+          const rowText = r.items.map(i => i.str).join(' ');
+          return /(?:Act\.?\s*No|Sl\.?\s*No|Clause\s*No)/i.test(rowText) &&
+                 /(?:Activity\s*Description|Inspection\s*Activity|Activity)/i.test(rowText);
+        });
+        if (headerRowIdx === -1) continue;
+
+        // Detect column boundaries across header row + adjacent multi-line header rows
+        const headerBand = page.rows.slice(Math.max(0, headerRowIdx - 2), Math.min(page.rows.length, headerRowIdx + 3));
+        const findColX = (pat: RegExp, fallback: number): number => {
+          for (const hr of headerBand) {
+            const it = hr.items.find(i => pat.test(i.str));
+            if (it) return it.x;
+          }
+          return fallback;
+        };
+
+        const descX = findColX(/(?:Activity\s*Description|Inspection\s*Activity|Activity)/i, 55);
+        const extX = findColX(/(?:Extent|Examina|Frequency)/i, 200);
+        const refX = findColX(/(?:Reference\s*Doc|Ref\.?\s*Doc)/i, 250);
+        const critX = findColX(/(?:Acceptance\s*Criteria|Criteria)/i, 360);
+        const verifX = findColX(/(?:Verifying|Verify|Record)/i, 460);
+        const tpiZoneStart = findColX(/(?:Sub\s*Vendor|Quality\s*Intervention|TPIA|KSB|Vendor|Witness)/i, 520);
+        const tpiaColX = findColX(/TPIA/i, -1);
+
+        const rawDataRows = page.rows.slice(headerRowIdx + 1).filter(r => {
+          const txt = r.items.map(i => i.str).join(' ').trim();
+          if (!txt) return false;
+          if (/^(?:Page\s+\d+\s+of|Security\s+Code|ADNOC\s+Classification|Notification\s+Period|where\s+3\.2|certification|Onshore|required\))/i.test(txt)) return false;
+          if (/^(?:Extent\s+of|Reference\s+Document|Verifying|Document|Remarks)$/i.test(txt)) return false;
+          return true;
+        });
+
+        const clauseRe = /^(\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-zA-Z0-9]+\))?)$/;
+        const anchors: Array<{ idx: number; y: number; clauseNumber: string }> = [];
+        for (let ri = 0; ri < rawDataRows.length; ri++) {
+          const firstItem = rawDataRows[ri].items.find(it => it.x < descX - 4);
+          if (!firstItem) continue;
+          const normC = firstItem.str.replace(/©/g, '(c)').replace(/\s+/g, '');
+          if (clauseRe.test(normC)) {
+            anchors.push({ idx: ri, y: rawDataRows[ri].y, clauseNumber: normC });
           }
         }
-        if (descParts.length > 0) {
-          pushItpClause(cNum, descParts.join(' ').slice(0, 150), m[2].toUpperCase());
+        if (anchors.length === 0) continue;
+
+        for (let ai = 0; ai < anchors.length; ai++) {
+          const anchor = anchors[ai];
+          const prevAnchorY = ai > 0 ? anchors[ai - 1].y : page.rows[headerRowIdx].y;
+          const nextAnchorY = ai + 1 < anchors.length ? anchors[ai + 1].y : -9999;
+          const bandTopY = ai > 0 ? (prevAnchorY + anchor.y) / 2 : anchor.y + 22;
+          const bandBottomY = ai + 1 < anchors.length ? (anchor.y + nextAnchorY) / 2 : anchor.y - 32;
+
+          const bandRows = rawDataRows.filter(r => r.y <= bandTopY && r.y >= bandBottomY);
+          const descParts: string[] = [];
+          const refParts: string[] = [];
+          const critParts: string[] = [];
+          const verifParts: string[] = [];
+          const tpiCandidates: Array<{ x: number; code: string }> = [];
+
+          for (const br of bandRows) {
+            const leftClause = br.items.find(it => it.x < descX - 4 && /^\d{1,2}$/.test(it.str));
+            if (leftClause) continue; // skip section header row
+            for (const it of br.items) {
+              const s = it.str.replace(/\s+/g, ' ').trim();
+              if (!s) continue;
+              if (it.x >= descX - 5 && it.x < extX - 15) {
+                descParts.push(s);
+              } else if (it.x >= refX - 10 && it.x < critX - 5) {
+                refParts.push(s);
+              } else if (it.x >= critX - 5 && it.x < verifX - 15) {
+                critParts.push(s);
+              } else if (it.x >= verifX - 15 && it.x < tpiZoneStart - 15) {
+                verifParts.push(s);
+              } else if (it.x >= tpiZoneStart - 15) {
+                const tokM = s.match(/^(H|RW|WR|W10%|W|R|M|A)$/i);
+                if (tokM) tpiCandidates.push({ x: it.x, code: tokM[1].toUpperCase() === 'WR' ? 'RW' : tokM[1].toUpperCase() });
+              }
+            }
+          }
+
+          let desc = descParts.join(' ').replace(/\s+/g, ' ').trim();
+          desc = desc.replace(/\(c\)/gi, '(c)').trim();
+          if (!desc || desc.length < 3 || isCommentNoise(desc) || this.isGarbageActivityText(desc, anchor.clauseNumber)) continue;
+
+          let chosenTpi = 'W';
+          if (tpiaColX > 0) {
+            const tpiaHit = tpiCandidates.find(c => Math.abs(c.x - tpiaColX) <= 30);
+            if (tpiaHit) chosenTpi = tpiaHit.code;
+            else if (tpiCandidates.length > 0) chosenTpi = tpiCandidates[tpiCandidates.length - 1].code;
+          } else if (tpiCandidates.length > 0) {
+            chosenTpi = tpiCandidates[tpiCandidates.length - 1].code;
+          }
+
+          const refDoc = refParts.join(' ').replace(/\s+/g, ' ').trim();
+          const critText = critParts.join(' ').replace(/\s+/g, ' ').trim();
+          const verifText = verifParts.join(' ').replace(/\s+/g, ' ').trim();
+          const std = standardCriteriaMap[anchor.clauseNumber];
+          const fullCriteria = [critText || refDoc || std?.ref, verifText ? `Verifying record: ${verifText}` : (std?.record ? `Verifying record: ${std.record}` : '')]
+            .filter(Boolean)
+            .join('. ') || `Conform to approved ITP & project specifications (Clause ${anchor.clauseNumber})`;
+
+          if (!clauses.some(c => c.clauseNumber === anchor.clauseNumber)) {
+            clauses.push({
+              clauseNumber: anchor.clauseNumber,
+              activityDescription: desc,
+              activityName: desc,
+              referenceDocument: refDoc || std?.ref || '',
+              verifyingRecord: verifText || std?.record || '',
+              acceptanceCriteria: fullCriteria,
+              interventionTPIA: chosenTpi,
+            });
+          }
+        }
+      }
+    }
+
+    // Fallback when coordinate layout did not yield clauses: Pass 1 & Pass 2 text regexes
+    if (clauses.length === 0) {
+      // Pass 1: Standard inline "5.2.2 - Activity Description" or "19.5 Visual & Dimensional..."
+      const clauseRegex = /(?:^|\n)\s*(\d{1,2}(?:[\.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]{4,160})/gi;
+      let match;
+      while ((match = clauseRegex.exec(itpNormalizedText)) !== null) {
+        pushItpClause(match[1], match[2], 'W');
+      }
+
+      // Pass 2: Tabular ITP rows where clause appears with percentage / intervention marker (e.g. "3.1 100% W" or "6.1(a) 100% H W R")
+      const itpLines = itpNormalizedText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      for (let i = 0; i < itpLines.length; i++) {
+        const m = itpLines[i].match(/^(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)\s+(?:\d{1,3}%\s*)?([HWRM])(?:\s+[HWRM\-\/NA]+)*$/i);
+        if (m) {
+          const cNum = m[1].replace(/\s+/g, '');
+          if (clauses.some(c => c.clauseNumber === cNum)) continue;
+          const descParts: string[] = [];
+          for (let j = i + 1; j < Math.min(i + 6, itpLines.length); j++) {
+            const nxt = itpLines[j];
+            if (/^(\d{1,2}(?:\.\d{1,2}){1,3}|Page\s+\d+\s+of)/i.test(nxt)) break;
+            if (/^(?:[HWRM]\s+){2,}/i.test(nxt)) break;
+            if (nxt.length >= 4 && !/^\d{1,3}%$/.test(nxt)) {
+              descParts.push(nxt);
+              if (descParts.join(' ').length >= 80) break;
+            }
+          }
+          if (descParts.length > 0) {
+            pushItpClause(cNum, descParts.join(' ').slice(0, 150), m[2].toUpperCase());
+          }
         }
       }
     }

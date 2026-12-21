@@ -99,12 +99,23 @@ function parseStoredExtraction(doc: any): any {
 
 function findMatchingItpClause(act: any, clauses: any[]) {
   const actClause = (act.clauseNumber || '').replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
+  const actBase = actClause.replace(/\([^)]*\)/g, '').trim();
   const actName = (act.activityName || '').toLowerCase().trim();
 
-  let found = clauses.find((c: any) =>
-    (c.clauseNumber || c.clause || '').toString().replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim() === actClause
-  );
+  const normClause = (c: any) =>
+    (c.clauseNumber || c.clause || '').toString().replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
+
+  let found = clauses.find((c: any) => normClause(c) === actClause);
   if (found) return found;
+
+  if (actBase) {
+    found = clauses.find((c: any) => {
+      const cNorm = normClause(c);
+      const cBase = cNorm.replace(/\([^)]*\)/g, '').trim();
+      return cBase === actBase || cNorm.startsWith(actClause + '(') || actClause.startsWith(cNorm + '(');
+    });
+    if (found) return found;
+  }
 
   const keywordGroups: Array<{ check: boolean; terms: string[]; clauses?: string[] }> = [
     { check: actName.includes('visual') || actName.includes('dimension'), terms: ['visual', 'dimensional'], clauses: ['19.9', '19.5'] },
@@ -141,7 +152,7 @@ function findMatchingItpClause(act: any, clauses: any[]) {
         bestMatch = c;
       }
     }
-    if (maxOverlap >= 1 && bestMatch) return bestMatch;
+    if ((maxOverlap >= 2 || (actWords.length === 1 && maxOverlap === 1)) && bestMatch) return bestMatch;
   }
 
   return null;
@@ -207,12 +218,24 @@ export async function syncRfiToInspection(inspectionId: string, documentId: stri
 
   if (rfiHasNoDetails && linkedOfferDocId) {
     try {
-      const offerDoc = await prisma.document.findUnique({ where: { id: linkedOfferDocId } });
+      const offerDoc = await prisma.document.findUnique({
+        where: { id: linkedOfferDocId },
+        include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+      });
       if (offerDoc) {
         const offerExt = await docSvc.extractTextFromFile(docSvc.resolveDocumentPath(offerDoc.storageKey));
         const parsedOffer = docSvc.parseOfferList(offerExt.rawText, [], [], offerExt.tables || []);
-        if (parsedOffer.newItems && parsedOffer.newItems.length > 0) {
-          itemsToProcess = parsedOffer.newItems;
+        let resolvedOfferItems = parsedOffer.newItems && parsedOffer.newItems.length > 0 ? parsedOffer.newItems : [];
+        if (resolvedOfferItems.length === 0) {
+          const cachedOffer = parseStoredExtraction(offerDoc);
+          resolvedOfferItems = cachedOffer?.newItems || cachedOffer?.items || [];
+        }
+        if (resolvedOfferItems.length === 0 && offerExt.rawText) {
+          const rfiStyleItems = docSvc.parseRFI(offerExt.rawText)?.items || [];
+          resolvedOfferItems = rfiStyleItems.filter((i: any) => !i.isPlaceholder);
+        }
+        if (resolvedOfferItems.length > 0) {
+          itemsToProcess = resolvedOfferItems;
           if (!inspection.offerDocumentId) {
             await prisma.inspection.update({
               where: { id: inspectionId },
@@ -224,6 +247,28 @@ export async function syncRfiToInspection(inspectionId: string, documentId: stri
     } catch (offerErr) {
       console.warn('[syncRfiToInspection] Offer List fallback notice:', offerErr);
     }
+  }
+
+  // Fallback to items / tag numbers already extracted in supporting documents attached to this inspection/project
+  if ((!itemsToProcess || itemsToProcess.length === 0 || itemsToProcess.every((i: any) => i.isPlaceholder))) {
+    try {
+      const supportDocs = await prisma.document.findMany({
+        where: {
+          projectId: inspection.projectId,
+          documentType: { in: ['OFFER_LIST', 'OFFER_LETTER', 'TEST_REPORT', 'MTC', 'GAD', 'DATASHEET', 'OTHER'] },
+        },
+        include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+        orderBy: { uploadedAt: 'desc' },
+      });
+      for (const sd of supportDocs) {
+        const sdData = parseStoredExtraction(sd);
+        const sdItems = (sdData?.newItems?.length ? sdData.newItems : sdData?.items) || [];
+        if (Array.isArray(sdItems) && sdItems.length > 0 && !sdItems.every((i: any) => i.isPlaceholder)) {
+          itemsToProcess = sdItems;
+          break;
+        }
+      }
+    } catch { /* non-critical */ }
   }
 
   if (Array.isArray(itemsToProcess) && itemsToProcess.length > 0) {
@@ -302,37 +347,80 @@ export async function syncRfiToInspection(inspectionId: string, documentId: stri
         activitiesAdded++;
       }
     }
+  }
 
-    // Enrich RFI activities with linked ITP details if an ITP is present
-    if (inspection.itpDocumentId) {
-      try {
-        const itpDoc = await prisma.document.findUnique({
-          where: { id: inspection.itpDocumentId },
+  // Enrich RFI activities with linked ITP details, auto-resolving project ITP by RFI's itpReference if unlinked
+  let resolvedItpDocId = inspection.itpDocumentId;
+  let itpMetaUpdate: { itpDocumentId?: string; itpNumber?: string; itpRevision?: string; applicableStandards?: string; applicableDrawings?: string } = {};
+  try {
+    let itpDoc = resolvedItpDocId
+      ? await prisma.document.findUnique({
+          where: { id: resolvedItpDocId },
           include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
-        });
-        const itpData = parseStoredExtraction(itpDoc);
-        const clauses = itpData?.clauses || itpData?.activities || [];
-        if (clauses.length > 0) {
-          const currentActs = await prisma.inspectionActivity.findMany({ where: { inspectionId } });
-          for (const cAct of currentActs) {
-            const match = findMatchingItpClause(cAct, clauses);
-            if (match) {
-              const itpDesc = (match.activityDescription || match.activityName || '').trim();
-              await prisma.inspectionActivity.update({
-                where: { id: cAct.id },
-                data: {
-                  ...(/^clause\s+/i.test(cAct.activityName) && itpDesc ? { activityName: itpDesc } : {}),
-                  acceptanceCriteria: match.acceptanceCriteria || match.referenceDocument || cAct.acceptanceCriteria,
-                  interventionTPIA: match.interventionTPIA || cAct.interventionTPIA || 'W',
-                },
-              });
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('[syncRfiToInspection] ITP enrichment notice:', e);
+        })
+      : null;
+
+    if (!itpDoc) {
+      const candidateItps = await prisma.document.findMany({
+        where: { projectId: inspection.projectId, documentType: 'ITP' },
+        include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+        orderBy: { uploadedAt: 'desc' },
+      });
+      const normRef = String(extractedData.itpReference || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (normRef && candidateItps.length > 0) {
+        itpDoc = candidateItps.find(d => {
+          const dExt = parseStoredExtraction(d);
+          const hay = `${dExt?.itpNumber || ''} ${d.originalFilename || ''} ${d.title || ''}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+          return hay.includes(normRef) || (dExt?.itpNumber && normRef.includes(String(dExt.itpNumber).toLowerCase().replace(/[^a-z0-9]/g, '')));
+        }) || null;
+      }
+      if (!itpDoc && candidateItps.length > 0) {
+        itpDoc = candidateItps.find(d => d.inspectionId === inspectionId) || candidateItps[0];
       }
     }
+
+    if (itpDoc) {
+      resolvedItpDocId = itpDoc.id;
+      let itpData = parseStoredExtraction(itpDoc);
+      let clauses = itpData?.clauses || itpData?.activities || [];
+      if ((!Array.isArray(clauses) || clauses.length < 3) && itpDoc.storageKey) {
+        const itpPath = docSvc.resolveDocumentPath(itpDoc.storageKey);
+        if (fs.existsSync(itpPath)) {
+          const reprocessed = await docSvc.processDocument(itpDoc.id, itpPath, 'ITP').catch(() => null);
+          if (reprocessed?.extractedData) {
+            itpData = reprocessed.extractedData;
+            clauses = itpData?.clauses || itpData?.activities || [];
+          }
+        }
+      }
+      if (Array.isArray(clauses) && clauses.length > 0) {
+        const currentActs = await prisma.inspectionActivity.findMany({ where: { inspectionId } });
+        for (const cAct of currentActs) {
+          const match = findMatchingItpClause(cAct, clauses);
+          if (match) {
+            const itpDesc = (match.activityDescription || match.activityName || '').trim();
+            const isGenericName = /^clause\s+/i.test(cAct.activityName) || cAct.activityName.trim().length < 5;
+            await prisma.inspectionActivity.update({
+              where: { id: cAct.id },
+              data: {
+                ...(isGenericName && itpDesc ? { activityName: itpDesc } : {}),
+                acceptanceCriteria: match.acceptanceCriteria || match.referenceDocument || cAct.acceptanceCriteria,
+                interventionTPIA: (cAct.interventionTPIA && cAct.interventionTPIA !== 'W') ? cAct.interventionTPIA : (match.interventionTPIA || cAct.interventionTPIA || 'W'),
+              },
+            });
+          }
+        }
+      }
+      itpMetaUpdate = {
+        ...(!inspection.itpDocumentId ? { itpDocumentId: itpDoc.id } : {}),
+        ...(itpData?.itpNumber && !extractedData.itpReference ? { itpNumber: itpData.itpNumber } : {}),
+        ...((itpData?.itpRevision || itpData?.revision) && !extractedData.itpRevision ? { itpRevision: itpData.itpRevision || itpData.revision } : {}),
+        ...(itpData?.standards?.length && !inspection.applicableStandards ? { applicableStandards: JSON.stringify(itpData.standards) } : {}),
+        ...(itpData?.drawings?.length && !inspection.applicableDrawings ? { applicableDrawings: JSON.stringify(itpData.drawings) } : {}),
+      };
+    }
+  } catch (e) {
+    console.warn('[syncRfiToInspection] ITP enrichment notice:', e);
   }
 
   // 3. Update Inspection & Project metadata
@@ -382,6 +470,7 @@ export async function syncRfiToInspection(inspectionId: string, documentId: stri
       ...(extractedData.itpReference && { itpNumber: extractedData.itpReference }),
       ...(extractedData.itpRevision && { itpRevision: extractedData.itpRevision }),
       ...(extractedData.materialDescription && { materialDescription: extractedData.materialDescription }),
+      ...itpMetaUpdate,
     },
   });
 
@@ -537,7 +626,7 @@ export async function syncItpToInspection(inspectionId: string, documentId: stri
     data: {
       itpDocumentId: document.id,
       ...(extractedData.itpNumber && { itpNumber: extractedData.itpNumber }),
-      ...(extractedData.revision && { itpRevision: extractedData.revision }),
+      ...((extractedData.itpRevision || extractedData.revision) && { itpRevision: extractedData.itpRevision || extractedData.revision }),
       ...(extractedData.materialDescription && !inspection.materialDescription && { materialDescription: extractedData.materialDescription }),
       ...(stdsJson && { applicableStandards: stdsJson }),
       ...(dwgsJson && { applicableDrawings: dwgsJson }),
