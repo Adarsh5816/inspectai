@@ -40,10 +40,11 @@ export class DocumentService {
    */
   public async extractTextFromFile(
     filePath: string,
-    options?: { includeLayout?: boolean }
+    options?: { includeLayout?: boolean; includeTables?: boolean }
   ): Promise<{
     rawText: string;
     pageCount: number;
+    pageTexts?: string[];
     tables?: string[][][];
     layoutPages?: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }>;
   }> {
@@ -67,8 +68,10 @@ export class DocumentService {
 
         const textResult = await p.getText();
         let rawText = '';
+        let pageTexts: string[] | undefined;
         if (textResult.pages) {
-          rawText = textResult.pages.map((pg: any) => pg.text || '').join('\n\n');
+          pageTexts = textResult.pages.map((pg: any) => String(pg.text || ''));
+          rawText = pageTexts.join('\n\n');
         } else if (typeof textResult === 'string') {
           rawText = textResult;
         } else {
@@ -76,14 +79,17 @@ export class DocumentService {
         }
 
         let tables: string[][][] = [];
-        try {
-          const tableResult = await p.getTable();
-          if (tableResult?.pages && Array.isArray(tableResult.pages)) {
-            tables = tableResult.pages.flatMap((pg: any) => pg.tables || []);
-          } else if (tableResult?.mergedTables && Array.isArray(tableResult.mergedTables)) {
-            tables = tableResult.mergedTables;
-          }
-        } catch { /* table extraction optional */ }
+        // Skip slow PDF vector-table extraction on huge dossiers (>25p) or when explicitly disabled
+        if (options?.includeTables !== false && pageCount <= 25 && rawText.trim().length > 40) {
+          try {
+            const tableResult = await p.getTable();
+            if (tableResult?.pages && Array.isArray(tableResult.pages)) {
+              tables = tableResult.pages.flatMap((pg: any) => pg.tables || []);
+            } else if (tableResult?.mergedTables && Array.isArray(tableResult.mergedTables)) {
+              tables = tableResult.mergedTables;
+            }
+          } catch { /* table extraction optional */ }
+        }
 
         let layoutPages: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }> | undefined;
         if (options?.includeLayout !== false) {
@@ -116,7 +122,7 @@ export class DocumentService {
           } catch { /* layout extraction optional */ }
         }
 
-        return { rawText, pageCount, tables, layoutPages };
+        return { rawText, pageCount, pageTexts, tables, layoutPages };
       } finally {
         await p.destroy();
       }
@@ -674,10 +680,13 @@ export class DocumentService {
       result.epcContractor = result.contractorName;
     }
 
-    // 5. RFI / Notification number: matches "Notification No: NOI-...", "RFI No: ...", "RFI-P30350...", etc.
+    // 5. RFI / Notification number: matches "Notification No: NOI-...", "NOTIFICATION N°: P5 DBN...", "RFI-P30350...", etc.
+    const woodNotifMatch = cleanText.match(/NOTIFICATION\s*N[°o.]?\s*[:\-]\s*([^\t\r\n]+?)(?=\t|Rev\.?\s*N|$)/i);
     const explicitRfi = cleanText.match(/\b(RFI-[A-Za-z0-9\-_]+)\b/i) ||
                         cleanText.match(/\b(NOI-[A-Za-z0-9\-_]+)\b/i);
-    if (explicitRfi) {
+    if (woodNotifMatch && woodNotifMatch[1].trim().length >= 5) {
+      result.rfiNumber = woodNotifMatch[1].replace(/\s+/g, ' ').trim();
+    } else if (explicitRfi) {
       result.rfiNumber = explicitRfi[1].trim();
     } else {
       const notifMatch = cleanText.match(/(?:Notification|NOI|RFI)\s*(?:No|Number|#)?[.:,\s]*\s*([A-Za-z0-9\-_\s/]+?)(?=\s+Rev|\s+Equipment|\s+Materials|,|\n\s*\n|$)/i);
@@ -686,19 +695,27 @@ export class DocumentService {
       }
     }
 
-    // 6. PO Number: e.g. "PO NO: 2745-2024-73004-AC" or "PO.No.: P-AiP5-12-IC15-003"
-    const poMatch = cleanText.match(/PO\.?\s*NO\.?\s*[:]\s*([A-Za-z0-9\-\/]+)/i) ||
+    // 5b. MR Number (Material Requisition) & Sub-vendor
+    const mrMatch = cleanText.match(/MR\s*(?:number|no\.?)\s*[:\-]\s*([^\t\r\n]+)/i);
+    if (mrMatch) result.mrNumber = mrMatch[1].replace(/\s+/g, ' ').trim();
+
+    const subVendorMatch = cleanText.match(/Sub[\-\s]*vendor(?:\s*Name)?\s*[:\-]\s*([^\t\r\n]+)/i);
+    if (subVendorMatch) result.subVendor = subVendorMatch[1].replace(/\s+/g, ' ').trim();
+
+    // 6. PO Number: e.g. "PO NO: 2745-2024-73004-AC", "PURCHASE ORDER N°: (LOA No.: 608200- PAB012)", or "PO.No.: P-AiP5-12-IC15-003"
+    const poMatch = cleanText.match(/PURCHASE\s*ORDER\s*N[°o.]?\s*[:\-]\s*\(?\s*(?:LOA\s*No\.?\s*[:\-]?\s*)?([A-Za-z0-9][A-Za-z0-9\-\s\/]{3,32}?)(?=\)|Rev|Date|\t|\r|\n|$)/i) ||
+                    cleanText.match(/PO\.?\s*NO\.?\s*[:]\s*([A-Za-z0-9\-\/]+)/i) ||
                     cleanText.match(/VENDOR\s+PO\.?\s+NO\.?[.:,\s]*\s*([A-Za-z0-9\-]+)/i) ||
                     cleanText.match(/CONTRACTOR\s+PO[.:,\s]*\s*([A-Za-z0-9\-\/]+)/i) ||
                     cleanText.match(/PO\.?\s+NO\.?[.:,\s]*\s*(P-[A-Za-z0-9\-]+|\d{4,}[\w\-]*)/i);
-    if (poMatch) result.poNumber = poMatch[1].trim();
+    if (poMatch) result.poNumber = poMatch[1].replace(/\s*-\s*/g, '-').replace(/\s+/g, ' ').trim();
 
     const custPoMatch = cleanText.match(/P\.?O\.?\s*No[.:\s]*\s*([0-9]{5,}[\w\-]*)/i);
     if (custPoMatch) result.customerPoNumber = custPoMatch[1].trim();
 
     // 7. Supplier / Vendor
     const supplierMatch = cleanText.match(/(?:STEELSTRONG\s*VALVES\s*(?:\(INDIA\)\s*PVT\.?\s*LTD\.?)?|KSB\s*MIL\s*CONTROLS\s*LIMITED|SUNDYNE\s*INTERNATIONAL)/i) ||
-                          cleanText.match(/Vendor\s*Name(?:\s*&\s*Address)?\s*[:\-]+\s*([^\r\n,]+)/i) ||
+                          cleanText.match(/Vendor\s*Name(?:\s*&\s*Address)?\s*[:\-]+\s*([^\t\r\n,]+)/i) ||
                           cleanText.match(/Manufacturer\s*&\s*Factory\s*[:\-]+\s*([^\r\n,]+)/i) ||
                           cleanText.match(/Supplier\s*[:]+\s*([^\r\n,]+)/i);
     if (supplierMatch) {
@@ -709,20 +726,26 @@ export class DocumentService {
       }
     }
 
-    // 8. Inspection dates (Strict date parser: must contain month or valid date separator; EXCLUDES valve tag numbers!)
+    // 8. Inspection dates (Prefer Required Date / Inspection Dates over document issue Date)
     const monthsPattern = "(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)";
-    const dateRegex = new RegExp(`(?:Inspection\\s*Date[s]?\\s*[:\\-\\s]+|Date[s]?:?\\s*)([0-9]{1,2}(?:st|nd|rd|th)?(?:\\s*[,&/\\-]\\s*[0-9]{1,2}(?:st|nd|rd|th)?)*\\s*${monthsPattern}['\\s]*[0-9]{2,4}|[0-9]{1,2}[\\-/][0-9]{1,2}[\\-/][0-9]{2,4})`, 'i');
+    const woodReqRange = cleanText.match(/Required\s*date\s*of\s*Inspection\s*[:\-]\s*From\s*\(date\)\s*[:\-]\s*([0-9]{1,2}[\/\-][0-9]{1,2}[\/\-][0-9]{2,4})[\s\S]{0,60}?to\s*\(date\)\s*[:\-]\s*([0-9]{1,2}[\/\-][0-9]{1,2}[\/\-][0-9]{2,4})/i);
+    const dateRegex = new RegExp(`(?:Inspection\\s*Date[s]?\\s*[:\\-\\s]+|Required\\s*date[^:\\r\\n]*[:\\-\\s]+|Date[s]?:?\\s*)([0-9]{1,2}(?:st|nd|rd|th)?(?:\\s*[,&/\\-]\\s*[0-9]{1,2}(?:st|nd|rd|th)?)*\\s*${monthsPattern}['\\s]*[0-9]{2,4}|[0-9]{1,2}[\\-/][0-9]{1,2}[\\-/][0-9]{2,4})`, 'i');
     const dateMatch = cleanText.match(dateRegex);
-    if (dateMatch && !/MOV|PCV|FCV/i.test(dateMatch[1])) {
+    if (woodReqRange) {
+      result.inspectionDates = `${woodReqRange[1].trim()} to ${woodReqRange[2].trim()}`;
+    } else if (dateMatch && !/MOV|PCV|FCV/i.test(dateMatch[1])) {
       result.inspectionDates = dateMatch[1].trim();
     } else {
       const fallbackDate = cleanText.match(/(\d{1,2}(?:st|nd|rd|th)?\s*[,&]\s*\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*['\s]*\d{2,4})/i);
       if (fallbackDate) result.inspectionDates = fallbackDate[1].trim();
     }
 
-    // 9. Location: Place of witness or Vendor address
+    // 9. Location: Place of witness, Shop Address, or Vendor address
+    const shopAddrMatch = cleanText.match(/Shop\s*Address\s*[:\-]\s*([^\r\n]+)/i);
     const witnessMatch = cleanText.match(/Place\s*of\s*Witness[\s\S]*?Address\s*([^\r\n]+(?:\r?\n[^\r\n]+){0,2})/i);
-    if (witnessMatch) {
+    if (shopAddrMatch) {
+      result.inspectionLocation = shopAddrMatch[1].replace(/\s+/g, ' ').trim();
+    } else if (witnessMatch) {
       result.inspectionLocation = witnessMatch[1].replace(/\s+/g, ' ').replace(/Subject.*$/i, '').trim();
     } else {
       const locMatch = text.match(/(Meladoor[^.]*India\.?)/i) || text.match(/(Survey\s*No[^.\n]+India\.?)/i);
@@ -1991,9 +2014,46 @@ export class DocumentService {
       ? fromTables.standardItems
       : fromText.standardItems;
 
-    const parsedOfferItems: any[] = bestAnnexure.length > 0
+    let parsedOfferItems: any[] = bestAnnexure.length > 0
       ? bestAnnexure
       : bestStandard;
+
+    // Fallback: if a Hydraulic Test Report or Test Dossier was uploaded as Offer List (or has no Offer table rows),
+    // synthesize offered spool/component items directly from the Hydraulic Test Reports.
+    if (parsedOfferItems.length === 0 && /HYDRAULIC\s*TEST\s*REPORT|RADIOGRAPHIC\s*EXAMINATION\s*REPORT/i.test(cleanText)) {
+      const ev = this.parseTestEvidenceText(cleanText);
+      if (ev.customerName && !result.customerName) result.customerName = ev.customerName;
+      if (ev.projectNumber && !result.projectName) result.projectName = ev.projectNumber;
+      const seenOfferTags = new Set<string>();
+      (ev.testReports || []).forEach((tr: any, idx: number) => {
+        const desc = String(tr?.itemDescription || '').trim();
+        if (!desc) return;
+        const slStr = String(idx + 1);
+        const drg = String(tr?.drawingNo || ev.drawingNumber || '').trim();
+        const tag = String(tr?.tagNumber || tr?.reportNumber || `PART-${slStr}`).trim();
+        const uniqueTag = seenOfferTags.has(tag.toLowerCase()) ? `${tag} - ${desc.replace(/^Steam Piping\s*-\s*/i, '')}` : tag;
+        seenOfferTags.add(uniqueTag.toLowerCase());
+        parsedOfferItems.push({
+          poItemNo: `'${slStr}`,
+          jobNo: String(tr?.projectNo || ev.projectNumber || '').trim(),
+          areaLocation: drg,
+          tagNumber: uniqueTag,
+          serialNumber: String(tr?.reportNumber ? `Report ${tr.reportNumber}` : '').trim(),
+          itemName: drg ? `${desc} (${drg})` : desc,
+          sizeInch: '',
+          rating: tr?.testPressure ? `${tr.testPressure} ${tr.pressureUnit || 'BAR G'}`.trim() : '',
+          valveSeries: desc,
+          bodyMaterial: String(tr?.materialGrade || '').trim(),
+          orderedQty: 1,
+          presentedQty: 1,
+          acceptedThisVisit: 1,
+          acceptedToDate: 1,
+        });
+      });
+      if (parsedOfferItems.length > 0) {
+        result.allOfferItemsAsPrimary = true;
+      }
+    }
 
     return this.matchOfferListData(result, parsedOfferItems, cleanText, existingItems, existingActivities);
   }
@@ -2217,104 +2277,221 @@ export class DocumentService {
    */
   public parseTestEvidenceText(rawText: string): any {
     const text = String(rawText || '').replace(/\r/g, '');
-    const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
 
-    const projectMatch = text.match(/(?:Project\s*(?:No\.?|Number)?|Proj\.?)\s*[:\-]?\s*([A-Z]{1,4}-?\d{3,6})/i);
-    const clauseMatch = text.match(/(?:ITP|QAP)\s*(?:Clause|Sl\.?\s*No\.?)?\s*[:\-]?\s*(\d+(?:\.\d+)+)/i);
-    const drawingMatch = text.match(/(?:Drawing|Drg|Dwg)\.?\s*(?:No\.?|Number)?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-\/]+(?:\s+R\d+|Rev\.?\s*[A-Z0-9]+)?)/i);
-    const stdMatch = text.match(/(?:Testing\s*(?:Standard|Procedure)|Procedure\s*No\.?|Standard)\s*[:\-]?\s*([A-Z0-9\/\-\.]+\s*(?:R\d+|Rev\.?\s*\d+)?)/i);
-    const tagMatch = text.match(/(?:Equipment\s*Tag|Turbine\s*Tag|Tag\s*No\.?)\s*[:\-]?\s*([A-Z0-9\-\(\)\/]{4,})/i);
-
-    const reportMatches = new Set<string>();
-    const reportRe = /(?:(?:Test|Inspection|Hydro(?:static)?|NDE)\s*Report\s*(?:No\.?|Number|#)|Report\s*(?:No\.?|Number|#)|Cert(?:ificate)?\s*(?:No\.?|#))\s*[:\-]?\s*([A-Z0-9][A-Z0-9\/\-\.]{1,30})/gi;
-    let rm: RegExpExecArray | null;
-    while ((rm = reportRe.exec(text)) !== null) {
-      const val = rm[1].trim().replace(/^[.\-:]+|[.\-:]+$/g, '');
-      if (val && val.length >= 2 && /\d/.test(val) && !/^(no|nos|number|date|page|id|ref)$/i.test(val)) {
-        reportMatches.add(val);
+    // Split multi-page Hydraulic / NDE reports cleanly: prefer "CS & QA Format No:" page header when repeated, else report title
+    const reportBlocks: string[] = (() => {
+      const formatHeaderRe = /CS\s*&\s*QA\s*Format\s*No:/gi;
+      const fmtMatches: number[] = [];
+      let m: RegExpExecArray | null;
+      while ((m = formatHeaderRe.exec(text)) !== null) {
+        fmtMatches.push(m.index);
       }
-    }
-
-    const pressureMatches: Array<{ value: number; unit: string }> = [];
-    const pressureRe = /(\d+(?:\.\d+)?)\s*(BAR\s*G|kg\/cm[²2]?|kgf\/cm[²2]?|bar|psi|MPa)\b/gi;
-    let pm: RegExpExecArray | null;
-    while ((pm = pressureRe.exec(text)) !== null) {
-      const val = parseFloat(pm[1]);
-      if (!isNaN(val) && val > 0) {
-        pressureMatches.push({ value: val, unit: pm[2].trim() });
+      const indices: number[] = fmtMatches.length >= 2 ? fmtMatches : [];
+      if (indices.length === 0) {
+        const splitRe = /HYDRAULIC\s*TEST\s*REPORT|RADIOGRAPHIC\s*EXAMINATION\s*REPORT/gi;
+        while ((m = splitRe.exec(text)) !== null) {
+          if (indices.length === 0 || m.index - indices[indices.length - 1] > 350) {
+            indices.push(m.index);
+          }
+        }
       }
-    }
-
-    const holdMatch = text.match(/(?:Hold(?:ing)?\s*Time|Duration)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(min(?:ute)?s?|hrs?|hours?)/i);
-    let holdingTimeMin = 0;
-    if (holdMatch) {
-      const rawHold = parseFloat(holdMatch[1]);
-      holdingTimeMin = /hr|hour/i.test(holdMatch[2]) ? Math.round(rawHold * 60) : Math.round(rawHold);
-    }
-
-    const mediumMatch = text.match(/(?:Test\s*Medium|Medium|Fluid)\s*[:\-]?\s*(Water|DM\s*Water|Air|Nitrogen|Oil|N2)/i);
-    const gaugeMatches: Array<{ serialNumber: string; expiryDate: string }> = [];
-    const gaugeRe = /(?:(?:Pressure\s*Gauge|Gauge)\s*(?:No\.?|ID|Serial(?:\s*No\.?)?|Sr\.?\s*No\.?)?)\s*[:\-]?\s*([A-Z0-9\-\/]{2,25})/gi;
-    let gm: RegExpExecArray | null;
-    while ((gm = gaugeRe.exec(text)) !== null) {
-      const serial = gm[1].trim().replace(/^[.\-:]+|[.\-:]+$/g, '');
-      if (serial && /\d/.test(serial) && !/^(no|id|serial|sr|range)$/i.test(serial) && !gaugeMatches.some(g => g.serialNumber === serial)) {
-        const after = text.slice(gm.index, gm.index + 160);
-        const dueM = after.match(/(?:Cal(?:ibration)?\s*Due(?:\s*Date)?|Due\s*Date|Valid\s*Upto)\s*[:\-]?\s*(\d{2,4}[-\/.]\d{1,2}[-\/.]\d{2,4})/i);
-        gaugeMatches.push({ serialNumber: serial, expiryDate: dueM ? dueM[1] : '' });
+      if (indices.length <= 1) return [text];
+      const blocks: string[] = [];
+      for (let i = 0; i < indices.length; i++) {
+        const end = i + 1 < indices.length ? indices[i + 1] : text.length;
+        const slice = text.slice(indices[i], end).trim();
+        if (slice.length > 40) blocks.push(slice);
       }
-    }
+      return blocks.length > 0 ? blocks : [text];
+    })();
 
-    const testType = /hydro/i.test(text) ? 'Hydrostatic Test'
-      : /lpi|liquid\s*penetrant|dpt/i.test(text) ? 'LPI'
-      : /radiograph|\brt\b/i.test(text) ? 'RT'
-      : /\bpmi\b|positive\s*material/i.test(text) ? 'PMI'
-      : /calibrat/i.test(text) ? 'Calibration'
-      : 'Inspection Test';
+    const projectMatch = text.match(/(?:TTL\s*Contract\s*Number|Project\s*(?:No\.?|Number)?|Proj\.?)[ \t]*[:\-]?[ \t]*([A-Z]{1,4}-?\d{3,6})/i) ||
+      text.match(/\b(C-\d{4})\b/);
+    const clauseMatch = text.match(/(?:ITP|QAP)[ \t]*(?:Clause|Sl\.?[ \t]*No\.?)?[ \t]*[:\-]?[ \t]*(\d+(?:\.\d+)+)/i) ||
+      text.match(/QAP[ \t]*[:\-]?[ \t]*([A-Z0-9\/\-]{6,})/i);
+    const drawingMatch = text.match(/(?:Drawing|Drg|Dwg)\.?(?:[ \t]*Number|[ \t]*No\.?)?[ \t]*[:\-][ \t]*([A-Z0-9][A-Z0-9\-\/]+(?:[ \t]+R\d+|[ \t]*Rev\.?[ \t]*[A-Z0-9]+)?)/i);
+    const stdMatchGlobal = text.match(/(?:Testing[ \t]*(?:Standard|Procedure)|Procedure[ \t]*No\.?|Ref\.?[ \t]*Code\/Std\.?)[ \t]*[:\-][ \t]*([A-Z0-9\/\-\.][A-Za-z0-9\/\-\. ]{2,40}?(?:R\d+|Rev\.?[ \t]*\d+|Art\.?[ \t]*\d+)?)(?:\r|\n|$)/i);
+    const extractTag = (src: string): string => {
+      const mTurbine = src.match(/Turbine[ \t]*Tag[ \t]*[:\-][ \t]*([^\r\n]{4,60})/i);
+      if (mTurbine) return mTurbine[1].trim();
+      const mEquip = src.match(/(?:Equipment[ \t]*Tag|Tag[ \t]*No\.?)[ \t]*[:\-][ \t]*([^\r\n]{4,60})/i);
+      if (mEquip && !/^&[ \t]*ITP|^No\.?$/i.test(mEquip[1].trim())) return mEquip[1].trim();
+      return '';
+    };
+    const globalTag = extractTag(text);
 
-    const reportNumbers = Array.from(reportMatches);
-    const primaryPressure = pressureMatches[0] || null;
-    const testReports = (reportNumbers.length > 0 ? reportNumbers : ['Extracted-Report-1']).map((repNo, idx) => {
-      const pr = pressureMatches[idx] || primaryPressure;
-      const g = gaugeMatches[idx] || gaugeMatches[0];
-      return {
-        reportNumber: repNo,
-        testType,
-        itemDescription: lines.find(l => /spool|piping|valve|flange|turbine|vessel|skid/i.test(l))?.slice(0, 140) || '',
-        projectNo: projectMatch?.[1] || '',
-        tagNumber: tagMatch?.[1] || '',
-        drawingNo: drawingMatch?.[1]?.trim() || '',
-        testMedium: mediumMatch?.[1] || (/hydro/i.test(testType) ? 'Water' : ''),
-        testPressure: pr ? pr.value : null,
-        pressureUnit: pr ? pr.unit : '',
-        holdingTimeMin: holdingTimeMin || null,
-        leakageObserved: /no\s*(?:visible\s*)?leakage/i.test(text) ? 'No visible leakage and pressure drop observed' : '',
+    const extractGaugeAndDue = (block: string): { gauges: string[]; dueDate: string } => {
+      const gauges: string[] = [];
+      const bLines = block.split('\n').map(l => l.trim()).filter(Boolean);
+      const inlineG = block.match(/(?:Pressure[ \t]*Gauge[ \t]*(?:Number|No\.?|ID|Serial(?:[ \t]*No\.?)?)?|Gauge[ \t]*(?:Number|No\.?|ID))[ \t]*[:\-][ \t]*([^\r\n]+)/i);
+      if (inlineG && inlineG[1].trim() && !/^(calibration|due|date|testing|standard|13\)|q\.a)/i.test(inlineG[1].trim())) {
+        inlineG[1].split(',').map(s => s.trim()).filter(s => s && /\d/.test(s)).forEach(s => {
+          if (!gauges.includes(s)) gauges.push(s);
+        });
+      }
+      if (gauges.length === 0) {
+        const lblIdx = bLines.findIndex(l => /Pressure[ \t]*Gauge[ \t]*Number/i.test(l));
+        if (lblIdx !== -1) {
+          for (let k = lblIdx + 1; k < Math.min(bLines.length, lblIdx + 8); k++) {
+            const cand = bLines[k];
+            if (/^\d{2}-\d{2}-\d{4}$/.test(cand) || /^SBC\/|^ASME|^Hydraulic/i.test(cand)) continue;
+            const toks = cand.split(/[,;\s]+/).map(s => s.trim()).filter(s => /^(?:KPG[A-Z0-9]{4,}|[A-Z]-\d{3,6}-\d{3,6}|\d+-\d{3,6}-\d{3,6})$/i.test(s));
+            toks.forEach(s => { if (!gauges.includes(s)) gauges.push(s); });
+          }
+        }
+      }
+
+      let dueDate = '';
+      const inlineDue = block.match(/(?:Pr\.?[ \t]*Gauge[ \t]*Cal(?:ibration)?[ \t]*Due[ \t]*Date|Cal(?:ibration)?[ \t]*Due(?:[ \t]*Date)?|Valid[ \t]*Upto)[ \t]*[:\-][ \t]*(\d{2,4}[-\/.]\d{1,2}[-\/.]\d{2,4})/i);
+      if (inlineDue) {
+        dueDate = inlineDue[1].trim();
+      } else {
+        const dIdx = bLines.findIndex(l => /Calibration[ \t]*Due[ \t]*Date/i.test(l));
+        if (dIdx !== -1) {
+          for (let k = dIdx + 1; k < Math.min(bLines.length, dIdx + 6); k++) {
+            const dm = bLines[k].match(/^(\d{2}-\d{2}-\d{4})$/);
+            if (dm) { dueDate = dm[1]; break; }
+          }
+        }
+      }
+      return { gauges, dueDate };
+    };
+
+    const extractReportNo = (block: string, idx: number): string => {
+      const m1 = block.match(/(?:Test|Inspection|Hydro(?:static)?|NDE)?[ \t]*Report[ \t]*(?:No\.?|Number|#)[ \t]*[:\-][ \t]*([A-Z0-9][A-Z0-9\/\-\.]{1,32})/i);
+      if (m1 && !/^(customer|date|ttl|na|qad)$/i.test(m1[1].trim()) && /\d/.test(m1[1])) {
+        return m1[1].trim();
+      }
+      const bLines = block.split('\n').map(l => l.trim()).filter(Boolean);
+      const rIdx = bLines.findIndex(l => /^Report[ \t]*(?:No\.?|Number)[ \t]*:/i.test(l));
+      if (rIdx !== -1) {
+        for (let k = rIdx + 1; k < Math.min(bLines.length, rIdx + 15); k++) {
+          const dtNum = bLines[k].match(/\d{2}-\d{2}-\d{4}[\s\t]+(\d{3,6})\b/);
+          if (dtNum) return dtNum[1];
+          if (/^\d{3,6}$/.test(bLines[k])) return bLines[k];
+        }
+      }
+      return `Report-${idx + 1}`;
+    };
+
+    const testReports: any[] = [];
+    const instrumentMap = new Map<string, { instrumentName: string; serialNumber: string; certificateNo: string; calibratedDate: string; expiryDate: string }>();
+
+    reportBlocks.forEach((block, idx) => {
+      const bLines = block.split('\n').map(l => l.trim()).filter(Boolean);
+      const blockType = /hydraulic|hydro\b/i.test(block) ? 'Hydrostatic Test'
+        : /radiograph|\brt\b/i.test(block) ? 'RT'
+        : /lpi|liquid[ \t]*penetrant|dpt/i.test(block) ? 'LPI'
+        : /\bpmi\b|positive[ \t]*material/i.test(block) ? 'PMI'
+        : 'Inspection Test';
+
+      const reportNo = extractReportNo(block, idx);
+
+      // Item description (same-line only first, then Spool/Job Description fallback)
+      let itemDesc = '';
+      const inlineDesc = block.match(/Item[ \t]*Description[ \t]*[:\-][ \t]*([^\r\n]+)/i);
+      if (inlineDesc && inlineDesc[1].trim() && !/^(PO[ \t]*Number|Drawing|NA|Witnessed)$/i.test(inlineDesc[1].trim())) {
+        itemDesc = inlineDesc[1].trim();
+      }
+      if (!itemDesc) {
+        const spoolLine = bLines.find(l => /^(?:Steam|Oil|Condensate|Gland|Drain|Lube)?[ \t]*(?:Piping[ \t]*-[ \t]*)?(?:Steam|Oil)[ \t]*Spool[^\n]*/i.test(l));
+        if (spoolLine) itemDesc = spoolLine;
+      }
+      if (!itemDesc) {
+        const jobDesc = block.match(/Job[ \t]*Description[ \t]*[:\-][ \t]*([^\r\n]+)/i);
+        if (jobDesc) itemDesc = jobDesc[1].trim();
+      }
+
+      // Pressure: same-line first, then look ahead after Test Pressure label
+      let testPressure: number | null = null;
+      let pressureUnit = '';
+      const pSpec = block.match(/Test[ \t]*Pressure[ \t]*(?:Actual|Specified)[ \t]*[:\-][ \t]*(\d+(?:\.\d+)?)[ \t]*(BAR[ \t]*G|kg\/cm[²2]?|kgf\/cm[²2]?|bar|psi|MPa)/i);
+      if (pSpec) {
+        testPressure = parseFloat(pSpec[1]);
+        pressureUnit = pSpec[2].trim();
+      } else {
+        const pAny = block.match(/(\d+(?:\.\d+)?)[ \t]*(BAR[ \t]*G|kg\/cm[²2]?|kgf\/cm[²2]?|bar|psi|MPa)\b/i);
+        if (pAny) {
+          testPressure = parseFloat(pAny[1]);
+          pressureUnit = pAny[2].trim();
+        }
+      }
+
+      // Holding time
+      let holdingTimeMin: number | null = null;
+      const holdInline = block.match(/Hold(?:ing)?[ \t]*Time[ \t]*(?:Actual|specified)?[ \t]*[:\-][ \t]*(\d+(?:\.\d+)?)[ \t]*(min(?:ute)?s?|hrs?|hours?)/i) ||
+        block.match(/(\d+)[ \t]*Minutes\b/i);
+      if (holdInline) {
+        const val = parseFloat(holdInline[1]);
+        holdingTimeMin = holdInline[2] && /hr|hour/i.test(holdInline[2]) ? Math.round(val * 60) : Math.round(val);
+      }
+
+      // Testing standard per block
+      let blockStd = '';
+      const stdInline = block.match(/(?:Testing[ \t]*Standard|Ref\.?[ \t]*Code\/Std\.?)[ \t]*[:\-][ \t]*([^\r\n]+)/i);
+      if (stdInline && stdInline[1].trim() && !/^(13\)|q\.a|hydraulic)/i.test(stdInline[1].trim())) {
+        blockStd = stdInline[1].trim();
+      } else {
+        const stdLine = bLines.find(l => /^(?:SBC\/SOP\/[A-Z0-9 ]+|ASME[ \t]+Sec[^\n]+)$/i.test(l));
+        if (stdLine) blockStd = stdLine;
+      }
+
+      const bDrg = block.match(/Drawing[ \t]*Number[ \t]*[:\-][ \t]*([A-Z0-9\-\/]+(?:[ \t]+R\d+)?)/i)?.[1]?.trim() || drawingMatch?.[1]?.trim() || '';
+      const bProj = block.match(/(?:TTL[ \t]*Contract[ \t]*Number|Project[ \t]*(?:No\.?|Number)?)[ \t]*[:\-]?[ \t]*([A-Z]{1,4}-?\d{3,6})/i)?.[1]?.trim() || projectMatch?.[1] || '';
+      const bTag = extractTag(block) || globalTag;
+      const bMat = block.match(/Material[ \t]*[:\-][ \t]*([^\r\n]{4,120})/i)?.[1]?.trim() || '';
+      const bDate = block.match(/(?:Test[ \t]*Date|Exam\.?[ \t]*Date)[ \t]*[:\-][ \t]*(\d{2}[-\/]\d{2}[-\/]\d{4})/i)?.[1] ||
+        block.match(/Report[ \t]*Number[ \t]*[:\-][ \t]*[A-Z0-9\/\-\.]+[ \t]+(\d{2}[-\/]\d{2}[-\/]\d{4})/i)?.[1] ||
+        bLines.find(l => /\d{2}-\d{2}-\d{4}[\s\t]+\d{3,6}\b/.test(l))?.match(/(\d{2}-\d{2}-\d{4})/)?.[1] || '';
+
+      const { gauges, dueDate } = extractGaugeAndDue(block);
+      for (const sn of gauges) {
+        if (!instrumentMap.has(sn.toLowerCase())) {
+          instrumentMap.set(sn.toLowerCase(), {
+            instrumentName: 'Pressure Gauge',
+            serialNumber: sn,
+            certificateNo: reportNo ? `Ref Report ${reportNo}` : '',
+            calibratedDate: '',
+            expiryDate: dueDate,
+          });
+        }
+      }
+
+      testReports.push({
+        reportNumber: reportNo,
+        testType: blockType,
+        itemDescription: itemDesc,
+        projectNo: bProj,
+        tagNumber: bTag,
+        drawingNo: bDrg,
+        testMedium: block.match(/(?:Test\s*Medium|Medium|Fluid)\s*[:\-]\s*(Water|DM\s*Water|Air|Nitrogen|Oil|N2)/i)?.[1] || (/hydro/i.test(blockType) ? 'Water' : ''),
+        testPressure,
+        pressureUnit,
+        holdingTimeMin,
+        leakageObserved: /no\s*visible\s*leakage/i.test(block) ? 'No visible leakage and pressure drop observed' : '',
         status: 'ACCEPTABLE',
-        testDate: '',
-        testingStandard: stdMatch?.[1]?.trim() || '',
-        gaugeSerialNumber: g?.serialNumber || '',
-        gaugeCalDueDate: g?.expiryDate || '',
-        materialGrade: '',
+        testDate: bDate,
+        testingStandard: blockStd || stdMatchGlobal?.[1]?.trim() || '',
+        gaugeSerialNumber: gauges.join(', '),
+        gaugeCalDueDate: dueDate,
+        materialGrade: /REFER\s*TEST/i.test(bMat) ? '' : bMat,
         heatNumber: '',
         remarks: '',
-      };
+      });
     });
 
-    const instruments = gaugeMatches.map(g => ({
-      instrumentName: 'Pressure Gauge',
-      serialNumber: g.serialNumber,
-      certificateNo: '',
-      calibratedDate: '',
-      expiryDate: g.expiryDate,
-    }));
+    const instruments = Array.from(instrumentMap.values());
+    const firstValidClause = text.match(/(\d+\.\d+\.\d+)/)?.[1] || clauseMatch?.[1] || '';
+    const custMatch = text.match(/Customer\s*[:\-]\s*\r?\n?\s*([^\r\n]+(?:\r?\n\([^\r\n]+\)[^\r\n]*)?)/i);
 
     return {
-      itpClause: clauseMatch?.[1] || '',
+      itpClause: /^\d+(?:\.\d+)+$/.test(firstValidClause) ? firstValidClause : '',
       projectNumber: projectMatch?.[1] || '',
-      turbineTag: tagMatch?.[1] || '',
+      customerName: custMatch ? custMatch[1].replace(/\s+/g, ' ').trim() : '',
+      turbineTag: globalTag,
       drawingNumber: drawingMatch?.[1]?.trim() || '',
-      testingStandard: stdMatch?.[1]?.trim() || '',
-      summaryNotes: `Extracted ${testReports.length} ${testType} record(s) from embedded document text.${primaryPressure ? ` Test Pressure: ${primaryPressure.value} ${primaryPressure.unit}.` : ''}${holdingTimeMin ? ` Holding Time: ${holdingTimeMin} min.` : ''}`,
+      testingStandard: testReports[0]?.testingStandard || stdMatchGlobal?.[1]?.trim() || '',
+      summaryNotes: `Extracted ${testReports.length} test record(s) from embedded document text.`,
       testReports,
       instruments,
     };

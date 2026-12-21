@@ -138,7 +138,7 @@ export class AIService {
     }
 
     const timeoutMs = callOpts?.timeoutMs ?? 45000;
-    const maxModels = callOpts?.maxModels ?? 3;
+    const maxModels = callOpts?.maxModels ?? 6;
 
     const hasBinaryInput = Array.isArray(contents) && contents.some((c: any) =>
       Array.isArray(c?.parts) && c.parts.some((p: any) => Boolean(p?.inlineData))
@@ -147,9 +147,9 @@ export class AIService {
     const baseCandidates = Array.from(new Set([
       this.model,
       'gemini-2.5-flash',
-      'gemini-2.0-flash',
-      'gemini-flash-latest',
       'gemini-2.5-flash-lite',
+      'gemini-flash-latest',
+      'gemini-2.0-flash',
       'gemma-4-26b-a4b-it',
       'gemma-4-31b-it',
     ].filter(Boolean)));
@@ -161,69 +161,82 @@ export class AIService {
     const candidateModels = filteredModels.slice(0, Math.max(1, maxModels));
 
     let lastError: Error | null = null;
+    const sleepMs = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
     for (const modelToTry of candidateModels) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelToTry}:generateContent?key=${this.apiKey}`;
-        const body: any = { contents };
-        const isGemma = modelToTry.toLowerCase().startsWith('gemma-');
-        if (systemInstruction && !isGemma) {
-          body.systemInstruction = { parts: [{ text: systemInstruction }] };
-        } else if (systemInstruction && isGemma && Array.isArray(contents) && contents[0]?.parts) {
-          body.contents = [
-            { ...contents[0], parts: [{ text: systemInstruction + '\n\n' }, ...contents[0].parts] },
-            ...contents.slice(1),
-          ];
-        }
-        const generationConfig: any = {
-          temperature: 0.1,
-          maxOutputTokens: 8192,
-        };
-        if (/gemini-2\.5-/i.test(modelToTry) && responseSchema) {
-          // Disable hidden thinking overhead on structured JSON extraction to prevent timeouts and token truncation
-          generationConfig.thinkingConfig = { thinkingBudget: 0 };
-        }
-        if (responseSchema && responseSchema.properties && !isGemma) {
-          generationConfig.responseMimeType = 'application/json';
-          generationConfig.responseSchema = responseSchema;
-        } else if (responseSchema && !isGemma) {
-          generationConfig.responseMimeType = 'application/json';
-        }
-        body.generationConfig = generationConfig;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelToTry}:generateContent?key=${this.apiKey}`;
+      const body: any = { contents };
+      const isGemma = modelToTry.toLowerCase().startsWith('gemma-');
+      if (systemInstruction && !isGemma) {
+        body.systemInstruction = { parts: [{ text: systemInstruction }] };
+      } else if (systemInstruction && isGemma && Array.isArray(contents) && contents[0]?.parts) {
+        body.contents = [
+          { ...contents[0], parts: [{ text: systemInstruction + '\n\n' }, ...contents[0].parts] },
+          ...contents.slice(1),
+        ];
+      }
+      const generationConfig: any = {
+        temperature: 0.1,
+        maxOutputTokens: 8192,
+      };
+      if (/gemini-2\.5-/i.test(modelToTry) && responseSchema) {
+        // Disable hidden thinking overhead on structured JSON extraction to prevent timeouts and token truncation
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+      if (responseSchema && responseSchema.properties && !isGemma) {
+        generationConfig.responseMimeType = 'application/json';
+        generationConfig.responseSchema = responseSchema;
+      } else if (responseSchema && !isGemma) {
+        generationConfig.responseMimeType = 'application/json';
+      }
+      body.generationConfig = generationConfig;
 
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-          signal: typeof AbortSignal !== 'undefined' && (AbortSignal as any).timeout ? (AbortSignal as any).timeout(timeoutMs) : undefined,
-        });
+      // Retry transient 503/429 spikes once on the primary/lite models before rotating to next candidate
+      const maxAttemptsForModel = /gemini-2\.5-flash/i.test(modelToTry) ? 2 : 1;
+      for (let attempt = 1; attempt <= maxAttemptsForModel; attempt++) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: typeof AbortSignal !== 'undefined' && (AbortSignal as any).timeout ? (AbortSignal as any).timeout(timeoutMs) : undefined,
+          });
 
-        if (!res.ok) {
-          const errText = await res.text();
-          if (res.status === 401 || res.status === 403) {
-            throw new Error(`Gemini API Key error (${res.status}): ${errText}`);
+          if (!res.ok) {
+            const errText = await res.text();
+            if (res.status === 401 || res.status === 403) {
+              throw new Error(`Gemini API Key error (${res.status}): ${errText}`);
+            }
+            const isTransientBusy = res.status === 503 || res.status === 429 || res.status === 500 || res.status === 502;
+            lastError = new Error(`Gemini API Error (${res.status} on ${modelToTry}): ${errText}`);
+            if (isTransientBusy && attempt < maxAttemptsForModel) {
+              const jitter = 450 + Math.floor(Math.random() * 450);
+              console.warn(`Model ${modelToTry} returned ${res.status}, retrying once in ${jitter}ms...`);
+              await sleepMs(jitter);
+              continue;
+            }
+            console.warn(`Model ${modelToTry} returned ${res.status}, trying fallback model...`);
+            break;
           }
-          console.warn(`Model ${modelToTry} returned ${res.status}, trying fallback model...`);
-          lastError = new Error(`Gemini API Error (${res.status} on ${modelToTry}): ${errText}`);
-          continue;
-        }
 
-        const data: any = await res.json();
-        const candidate = data.candidates?.[0];
-        const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
-        const text = parts
-          .filter((p: any) => !p?.thought && typeof p?.text === 'string')
-          .map((p: any) => p.text)
-          .join('') || parts[0]?.text;
-        if (!text) {
-          lastError = new Error(`Gemini API (${modelToTry}) returned empty response (${candidate?.finishReason || 'unknown'}).`);
-          continue;
-        }
-        return text;
-      } catch (err: any) {
-        lastError = err;
-        if (String(err?.message || '').includes('Gemini API Key error')) {
-          throw err;
+          const data: any = await res.json();
+          const candidate = data.candidates?.[0];
+          const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+          const text = parts
+            .filter((p: any) => !p?.thought && typeof p?.text === 'string')
+            .map((p: any) => p.text)
+            .join('') || parts[0]?.text;
+          if (!text) {
+            lastError = new Error(`Gemini API (${modelToTry}) returned empty response (${candidate?.finishReason || 'unknown'}).`);
+            break;
+          }
+          return text;
+        } catch (err: any) {
+          lastError = err;
+          if (String(err?.message || '').includes('Gemini API Key error')) {
+            throw err;
+          }
+          break;
         }
       }
     }
@@ -331,7 +344,7 @@ ${cleanSample}`;
       [{ role: 'user', parts: [{ text: prompt }] }],
       'You are a specialized industrial QA/QC engineering document parsing agent. Always return pure JSON only.',
       { type: 'OBJECT' },
-      { timeoutMs: 30000, maxModels: 3 }
+      { timeoutMs: 30000, maxModels: 6 }
     );
 
     return this.parseJsonSafe(jsonText);
@@ -366,7 +379,7 @@ ${cleanSample}`;
       [{ role: 'user', parts: [{ inlineData: { mimeType, data: base64Data } }, { text: prompt }] }],
       systemInstruction,
       { type: 'OBJECT' },
-      { timeoutMs: 30000, maxModels: 2 }
+      { timeoutMs: 60000, maxModels: 5 }
     );
 
     return this.parseJsonSafe(jsonText);
@@ -725,7 +738,7 @@ RULES:
       [{ role: 'user', parts: [{ text: `${prompt}\n\nDOCUMENT CONTENT:\n${String(rawTextOrFilePath || '').substring(0, 18000)}` }] }],
       'You are a Principal QA/QC TPIA document extraction specialist. Return valid JSON only.',
       { type: 'OBJECT' },
-      { timeoutMs: 12000, maxModels: 2 }
+      { timeoutMs: 25000, maxModels: 6 }
     );
     return this.parseJsonSafe(jsonText);
   }
@@ -905,7 +918,8 @@ Return PURE JSON ONLY matching:
     const jsonText = await this.callGemini(
       [{ role: 'user', parts }],
       'You are a Principal Lead QA/QC Third-Party Inspection Engineer. Return pure JSON only.',
-      { type: 'OBJECT' }
+      { type: 'OBJECT' },
+      { timeoutMs: 65000, maxModels: 6 }
     );
     return this.parseJsonSafe(jsonText);
   }

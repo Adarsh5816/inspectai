@@ -739,6 +739,7 @@ export async function synthesizeInspectionWithAI(
   // Process any unprocessed docs (or docs lacking AI enrichment) still on disk, and gather scanned PDFs/images
   const preparedDocs: Array<{ id: string; documentType: string; originalFilename: string; extractedSummary: any; rawExcerpt: string }> = [];
   const scannedFiles: Array<{ filename: string; mimeType: string; dataBase64: string }> = [];
+  let totalScannedBytes = 0;
 
   for (const doc of allDocs) {
     if (doc.documentType === 'INSPECTION_REPORT') continue;
@@ -764,19 +765,20 @@ export async function synthesizeInspectionWithAI(
       }
     }
 
-    if (rawText.trim().length < 150 && hasFile && scannedFiles.length < 3) {
+    if (rawText.trim().length < 150 && hasFile && scannedFiles.length < 2) {
       const ext = doc.originalFilename.toLowerCase().split('.').pop() || '';
       const mimeMap: Record<string, string> = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
       const mime = mimeMap[ext];
       if (mime) {
         try {
           const stat = fs.statSync(resolvedPath);
-          if (stat.size <= 8 * 1024 * 1024) {
+          if (stat.size <= 5 * 1024 * 1024 && totalScannedBytes + stat.size <= 9 * 1024 * 1024) {
             scannedFiles.push({
               filename: doc.originalFilename,
               mimeType: mime,
               dataBase64: fs.readFileSync(resolvedPath).toString('base64'),
             });
+            totalScannedBytes += stat.size;
           }
         } catch { /* ignore unreadable file */ }
       }
@@ -804,23 +806,36 @@ export async function synthesizeInspectionWithAI(
   const validationWarnings: string[] = [];
 
   if (aiService.isEnabled()) {
+    const synthesisContext = {
+      project: inspection.project,
+      inspection,
+      items: inspection.items || [],
+      activities: inspection.activities || [],
+      results: inspection.results || [],
+      instruments: inspection.instruments || [],
+      attendees: inspection.attendees || [],
+      observations: inspection.observations || [],
+      photos: inspection.photos || [],
+      documents: preparedDocs,
+      scannedFiles,
+    };
     try {
-      aiPayload = await aiService.synthesizeFullInspection({
-        project: inspection.project,
-        inspection,
-        items: inspection.items || [],
-        activities: inspection.activities || [],
-        results: inspection.results || [],
-        instruments: inspection.instruments || [],
-        attendees: inspection.attendees || [],
-        observations: inspection.observations || [],
-        photos: inspection.photos || [],
-        documents: preparedDocs,
-        scannedFiles,
-      });
+      aiPayload = await aiService.synthesizeFullInspection(synthesisContext);
       aiEnhanced = Boolean(aiPayload && typeof aiPayload === 'object');
     } catch (aiErr: any) {
-      validationWarnings.push(`AI synthesis fallback notice: ${aiErr?.message || 'Gemini unavailable'}; used deterministic synthesis.`);
+      if (scannedFiles.length > 0) {
+        try {
+          aiPayload = await aiService.synthesizeFullInspection({ ...synthesisContext, scannedFiles: [] });
+          aiEnhanced = Boolean(aiPayload && typeof aiPayload === 'object');
+          if (aiEnhanced) {
+            validationWarnings.push('AI synthesis succeeded using text/summaries after skipping oversized scanned attachment.');
+          }
+        } catch (retryErr: any) {
+          validationWarnings.push(`AI synthesis fallback notice: ${retryErr?.message || aiErr?.message || 'Gemini unavailable'}; used deterministic synthesis.`);
+        }
+      } else {
+        validationWarnings.push(`AI synthesis fallback notice: ${aiErr?.message || 'Gemini unavailable'}; used deterministic synthesis.`);
+      }
     }
   } else {
     validationWarnings.push('GEMINI_API_KEY is not configured on the server; used deterministic multi-document extraction.');

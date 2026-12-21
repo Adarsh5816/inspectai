@@ -1047,7 +1047,7 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
       });
       documentId = doc.id;
       filePathToScan = path.resolve(req.file.path);
-      const extracted = await docService.extractTextFromFile(filePathToScan);
+      const extracted = await docService.extractTextFromFile(filePathToScan, { includeLayout: false });
       rawText = String(extracted?.rawText || '');
       tables = extracted?.tables || [];
     } else if (documentId) {
@@ -1055,7 +1055,7 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
       const doc = await prisma.document.findUnique({ where: { id: documentId } });
       if (!doc) return res.status(404).json({ error: 'Document not found' });
       filePathToScan = docService.resolveDocumentPath(doc.storageKey);
-      const extracted = await docService.extractTextFromFile(filePathToScan);
+      const extracted = await docService.extractTextFromFile(filePathToScan, { includeLayout: false });
       rawText = String(extracted?.rawText || '');
       tables = extracted?.tables || [];
     } else if (req.body.offerText) {
@@ -1067,9 +1067,9 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
 
     let parseResult = docService.parseOfferList(rawText, inspection.items || [], inspection.activities || [], tables);
 
-    // Multimodal fallback for scanned PDF / image Offer Lists when deterministic extraction found no items
+    // Multimodal / AI fallback for scanned PDFs or non-standard offer documents when deterministic extraction found no items
     const hasParsedItems = (parseResult.newItems?.length || 0) > 0 || (parseResult.matchedItemIds?.length || 0) > 0;
-    if (!hasParsedItems && rawText.trim().length < 100 && filePathToScan && fs.existsSync(filePathToScan)) {
+    if (!hasParsedItems && filePathToScan && fs.existsSync(filePathToScan)) {
       if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0) {
         try {
           const aiService = new AIService();
@@ -1079,10 +1079,15 @@ router.post('/:id/parse-offer-list', upload.single('file'), async (req, res) => 
           }
         } catch (aiErr: any) {
           console.warn('[parse-offer-list] AI scanned-document fallback failed:', aiErr?.message);
+          parseResult.aiError = aiErr?.message || 'AI extraction failed';
+          if (rawText.trim().length < 100) {
+            parseResult.isScannedWithoutAi = true;
+            parseResult.summary = `AI extraction failed (${aiErr?.message || 'temporary service unavailability'}). You can also upload the embedded-text Hydraulic Test Report or paste the offer table text directly.`;
+          }
         }
-      } else {
+      } else if (rawText.trim().length < 100) {
         parseResult.isScannedWithoutAi = true;
-        parseResult.summary = 'This file appears to be a scanned PDF/image with no embedded text. Configure GEMINI_API_KEY for automatic OCR extraction, or paste the copied offer table text.';
+        parseResult.summary = 'This file appears to be a scanned PDF/image with no embedded text. Configure GEMINI_API_KEY for automatic OCR extraction, upload the Hydraulic Test Report, or paste the copied offer table text.';
       }
     }
 
@@ -1452,7 +1457,7 @@ router.post('/:id/extract-evidence', upload.single('file'), async (req, res) => 
 
     let rawText = '';
     try {
-      const ext = await docService.extractTextFromFile(filePath);
+      const ext = await docService.extractTextFromFile(filePath, { includeLayout: false, includeTables: false });
       rawText = String(ext?.rawText || '');
     } catch (textErr: any) {
       console.warn('[extract-evidence] Text extraction fallback:', textErr?.message);
@@ -1481,6 +1486,27 @@ router.post('/:id/extract-evidence', upload.single('file'), async (req, res) => 
       return res.status(400).json({
         error: 'This file appears to be a scanned PDF or image with no embedded text. Configure GEMINI_API_KEY on the server to analyze scanned test reports.',
       });
+    }
+
+    // Merge any missed per-page gauges / report records from deterministic parser when embedded text is available
+    if (hasUsableText && extracted) {
+      const det = docService.parseTestEvidenceText(rawText);
+      const existingRepNos = new Set((extracted.testReports || []).map((r: any) => String(r?.reportNumber || '').toLowerCase()).filter(Boolean));
+      for (const dr of det.testReports || []) {
+        if (dr.reportNumber && !existingRepNos.has(dr.reportNumber.toLowerCase())) {
+          extracted.testReports = extracted.testReports || [];
+          extracted.testReports.push(dr);
+          existingRepNos.add(dr.reportNumber.toLowerCase());
+        }
+      }
+      const existingInst = new Set((extracted.instruments || []).map((i: any) => String(i?.serialNumber || '').toLowerCase()).filter(Boolean));
+      for (const di of det.instruments || []) {
+        if (di.serialNumber && !existingInst.has(di.serialNumber.toLowerCase())) {
+          extracted.instruments = extracted.instruments || [];
+          extracted.instruments.push(di);
+          existingInst.add(di.serialNumber.toLowerCase());
+        }
+      }
     }
 
     if (documentId && extracted) {

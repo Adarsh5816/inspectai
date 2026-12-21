@@ -936,9 +936,10 @@ export class ReportService {
     // === 2. DYNAMIC ITP & MATERIAL EXTRACTION ===
 
     const itpNo = inspection.itpNumber || itpExtracted.itpNumber || rfiExtracted.itpReference || (project as any).itpNumber || '';
-    const itpRev = inspection.itpRevision || itpExtracted.itpRevision || itpExtracted.revision || rfiExtracted.itpRevision || (project as any).itpRevision || '';
+    const itpRevRaw = String(inspection.itpRevision || itpExtracted.itpRevision || itpExtracted.revision || rfiExtracted.itpRevision || (project as any).itpRevision || '').trim();
+    const itpRev = itpRevRaw.replace(/^Rev\.?\s*/i, '').trim();
     let itpFullRef = itpNo;
-    if (itpNo && itpRev && !new RegExp(`Rev\\.?\\s*${itpRev}`, 'i').test(itpNo) && !itpNo.includes(itpRev)) {
+    if (itpNo && itpRev && !new RegExp(`Rev\\.?\\s*${itpRev.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(itpNo) && !itpNo.includes(itpRev)) {
       itpFullRef = `${itpNo} Rev ${itpRev}`;
     }
 
@@ -1528,16 +1529,20 @@ export class ReportService {
         }
       }
 
-      // === 2.8 APPLICABLE DRAWINGS TABLE (Table 5) ===
+      // === 2.8 APPLICABLE DRAWINGS / VENDOR DOCUMENTS TABLE (Table 5 / Section 3.1) ===
       const drawingsIdx = this.findHeaderIndex(docXml, [
         'Approval Status (NMDC)',
         'Approval Status (Company)',
         'Approval Status'
       ]);
       if (drawingsIdx !== -1) {
+        const headerTrStart = docXml.lastIndexOf('<w:tr', drawingsIdx);
         const headerTrEnd = docXml.indexOf('</w:tr>', drawingsIdx) + 7;
         const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+        if (headerTrStart !== -1 && headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+          const headerRowXml = docXml.substring(headerTrStart, headerTrEnd);
+          const colCount = (headerRowXml.match(/<w:tc[\s>]/g) || []).length;
+          const isFourCol = colCount === 4;
           let dwgList: any[] = [];
           if ((inspection as any).applicableDrawings) {
             try {
@@ -1550,10 +1555,13 @@ export class ReportService {
           if (dwgList.length === 0 && itpExtracted.drawings && Array.isArray(itpExtracted.drawings) && itpExtracted.drawings.length > 0) {
             dwgList = itpExtracted.drawings;
           }
+          if (dwgList.length === 0 && Array.isArray(rfiExtracted.applicableDocuments) && rfiExtracted.applicableDocuments.length > 0) {
+            dwgList = rfiExtracted.applicableDocuments;
+          }
           if (dwgList.length === 0) {
             dwgList = (inspection as any).drawings || (project as any).drawings || [];
           }
-          const drawingsRows = this.buildDrawingsRowsXml(dwgList, itpNo, itpRev);
+          const drawingsRows = this.buildDrawingsRowsXml(dwgList, itpNo, itpRev, isFourCol);
           docXml = docXml.substring(0, headerTrEnd) + drawingsRows + docXml.substring(innerTableEnd);
         }
       }
@@ -1636,6 +1644,65 @@ export class ReportService {
           const tablePrefix = tblXml.substring(0, row0Start);
           const newTable11 = `${tablePrefix}${row0}${newRow1}${row2}${newRow3}</w:tbl>`;
           docXml = docXml.substring(0, t11Start) + newTable11 + docXml.substring(t11End);
+        }
+      }
+
+      // === 2.12 WOOD P5-DBN BOTTOM SECTIONS: 10-ATTACHMENTS, 12-HSSE, MAN-HOURS ===
+      const docNames = Array.from(new Set(
+        ((inspection as any).attachmentsList || (inspection as any).documents || [])
+          .filter((d: any) => d?.documentType !== 'INSPECTION_REPORT')
+          .map((d: any) => (typeof d === 'string' ? d : (d.title || d.originalFilename || ''))?.trim())
+          .filter(Boolean)
+      ));
+      const attHeaderIdx = this.findHeaderIndex(docXml, ['10- ATTACHMENTS', '10-ATTACHMENTS']);
+      if (attHeaderIdx !== -1) {
+        const attTblStart = this.findPrecedingTableStart(docXml, attHeaderIdx);
+        const attTblEnd = attTblStart !== -1 ? this.findMatchingTableEnd(docXml, attTblStart) : -1;
+        if (attTblStart !== -1 && attTblEnd !== -1) {
+          const tblXml = docXml.substring(attTblStart, attTblEnd);
+          const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+          if (rows.length >= 2) {
+            const attText = docNames.length > 0
+              ? docNames.map((n, i) => `${i + 1}. ${n}`).join('; ')
+              : '1. Endorsed Inspection Notification (RFI/NOI); 2. Witnessed Test Reports / Calibration Certificates; 3. Inspection Photographs (Section 13).';
+            const updatedRow1 = this.fillCellParagraph(rows[1], attText, 0, false);
+            docXml = docXml.substring(0, attTblStart) + tblXml.replace(rows[1], updatedRow1) + docXml.substring(attTblEnd);
+          }
+        }
+      }
+
+      const hsseIdx = this.findHeaderIndex(docXml, ['HEALTH, SAFETY, SECURITY AND ENVIRONMENTAL (HSSE) TOPICS']);
+      if (hsseIdx !== -1) {
+        const hTblStart = this.findPrecedingTableStart(docXml, hsseIdx);
+        const hTblEnd = hTblStart !== -1 ? this.findMatchingTableEnd(docXml, hTblStart) : -1;
+        if (hTblStart !== -1 && hTblEnd !== -1) {
+          const tblXml = docXml.substring(hTblStart, hTblEnd);
+          const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+          if (rows.length >= 2) {
+            const hsseText = (inspection as any).hsseNotes ||
+              'Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; hydrostatic test barricade and safe pressure-testing exclusion zone verified with zero HSSE incidents.';
+            const updatedRow1 = this.fillCellParagraph(rows[1], hsseText, 0, false);
+            docXml = docXml.substring(0, hTblStart) + tblXml.replace(rows[1], updatedRow1) + docXml.substring(hTblEnd);
+          }
+        }
+      }
+
+      const mhIdx = docXml.indexOf('MAN-HOURS');
+      if (mhIdx !== -1) {
+        const mTblStart = this.findPrecedingTableStart(docXml, mhIdx);
+        const mTblEnd = mTblStart !== -1 ? this.findMatchingTableEnd(docXml, mTblStart) : -1;
+        if (mTblStart !== -1 && mTblEnd !== -1) {
+          const tblXml = docXml.substring(mTblStart, mTblEnd);
+          const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+          if (rows.length >= 2) {
+            const cells = [...rows[1].matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+            const hoursVal = (inspection as any).durationHours ? String((inspection as any).durationHours) : '8';
+            if (cells.length >= 2) {
+              const newCell1 = this.fillCellParagraph(cells[1], `${hoursVal} HRS`, 0, true);
+              const updatedRow1 = rows[1].replace(cells[1], newCell1);
+              docXml = docXml.substring(0, mTblStart) + tblXml.replace(rows[1], updatedRow1) + docXml.substring(mTblEnd);
+            }
+          }
         }
       }
     }
@@ -1858,16 +1925,17 @@ export class ReportService {
     for (const h of possiblePhotoHeaders) {
       let idx = this.findHeaderIndex(docXml, [h]);
       if (idx !== -1) {
-        // If this match is in the early part (< 35%) of the document (e.g. Table of Contents) and there's another occurrence later, use the later one
-        if (idx < docXml.length * 0.35) {
+        // Ignore matches inside Page 1 Table-of-Contents / Report Checklist (< 30% of doc) if a later section exists
+        if (idx < docXml.length * 0.30) {
           const laterIdx = docXml.lastIndexOf(h);
-          if (laterIdx > docXml.length * 0.35) {
+          if (laterIdx > docXml.length * 0.30) {
             idx = laterIdx;
+          } else {
+            continue;
           }
         }
-        if (photoHeaderIdx === -1 || idx < photoHeaderIdx) {
-          photoHeaderIdx = idx;
-        }
+        photoHeaderIdx = idx;
+        break;
       }
     }
 
@@ -1978,11 +2046,23 @@ export class ReportService {
       }
     }
 
-    // KTI Results & Signature (Table 9)
-    const ktiResultsIdx = this.findHeaderIndex(docXml, ['Inspection results', 'KTI Middle East Inspector']);
-    if (ktiResultsIdx !== -1) {
-      docXml = this.setCellValueAfterLabel(docXml, 'Name', inspectorName);
-      docXml = this.setCellValueAfterLabel(docXml, 'Date', dateStr);
+    // Strip Wood template author instruction note table ("REPORTING - GUIDELINES ... #This is just guildline")
+    if (isWoodTemplate && docXml.includes('REPORTING - GUIDELINES')) {
+      const gIdx = docXml.indexOf('REPORTING - GUIDELINES');
+      const gTblStart = this.findPrecedingTableStart(docXml, gIdx);
+      const gTblEnd = gTblStart !== -1 ? this.findMatchingTableEnd(docXml, gTblStart) : -1;
+      if (gTblStart !== -1 && gTblEnd !== -1 && docXml.substring(gTblStart, gTblEnd).includes('guildline')) {
+        docXml = docXml.substring(0, gTblStart) + docXml.substring(gTblEnd);
+      }
+    }
+
+    // KTI Results & Signature (Table 9 — KTI Flash Report only; never mutate Wood P5-DBN Attendee Name / NCR Date!)
+    if (!isWoodTemplate) {
+      const ktiResultsIdx = this.findHeaderIndex(docXml, ['Inspection results', 'KTI Middle East Inspector']);
+      if (ktiResultsIdx !== -1) {
+        docXml = this.setCellValueAfterLabel(docXml, 'Name', inspectorName);
+        docXml = this.setCellValueAfterLabel(docXml, 'Date', dateStr);
+      }
     }
 
     // Strip any illegal XML 1.0 control characters copied from source documents before saving
@@ -2555,19 +2635,22 @@ export class ReportService {
 </w:tr>`;
 
     const rows = listToRender.map(a => {
-      const org = a.company ? (a.representedOrg ? `${escapeXml(a.company)} (OBO ${escapeXml(a.representedOrg)})` : escapeXml(a.company)) : (escapeXml(a.representedOrg || ''));
+      const nameVal = a.name || a.fullName || '';
+      const titleVal = a.title || a.roleTitle || '';
+      const compVal = a.company || a.companyName || '';
+      const org = compVal ? (a.representedOrg ? `${escapeXml(compVal)} (OBO ${escapeXml(a.representedOrg)})` : escapeXml(compVal)) : (escapeXml(a.representedOrg || ''));
       const contact = [a.email, a.phone].filter(Boolean).join(' / ') || 'NA';
 
       return `<w:tr w:rsidR="00716511" w:rsidTr="00EB3EEF">
   <w:trPr><w:trHeight w:val="340"/></w:trPr>
   <w:tc><w:tcPr><w:tcW w:w="2615" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
     <w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(a.name || '')}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(nameVal)}</w:t></w:r>
     </w:p>
   </w:tc>
   <w:tc><w:tcPr><w:tcW w:w="2479" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
     <w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(a.title || '')}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(titleVal)}</w:t></w:r>
     </w:p>
   </w:tc>
   <w:tc><w:tcPr><w:tcW w:w="3040" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
@@ -3143,8 +3226,13 @@ export class ReportService {
     }
 
     return list.map((inst: any) => {
-      const name = escapeXml(inst.instrumentName || inst.name || '');
-      const desc = escapeXml(inst.description || inst.model || inst.serialNumber || '');
+      const idVal = escapeXml(inst.serialNumber || inst.identificationNo || inst.instrumentName || inst.name || '');
+      const descParts = [
+        inst.instrumentName || inst.name || '',
+        inst.description && inst.description !== inst.serialNumber ? inst.description : '',
+        inst.certificateNo ? `Cert: ${inst.certificateNo}` : '',
+      ].filter(Boolean);
+      const desc = escapeXml(descParts.join(' - ') || inst.model || 'Calibrated Instrument');
       let due = '';
       if (inst.expiryDate) {
         const d = new Date(inst.expiryDate);
@@ -3159,7 +3247,7 @@ export class ReportService {
   <w:trPr><w:cantSplit/><w:trHeight w:val="350"/></w:trPr>
   <w:tc><w:tcPr><w:tcW w:w="4281" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
     <w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${name}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${idVal}</w:t></w:r>
     </w:p>
   </w:tc>
   <w:tc><w:tcPr><w:tcW w:w="4153" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
@@ -3203,22 +3291,33 @@ export class ReportService {
   /**
    * Build Applicable Drawings / Documents table rows (Table 5)
    */
-  private buildDrawingsRowsXml(drawings?: any[], itpNo?: string, itpRev?: string): string {
+  private buildDrawingsRowsXml(drawings?: any[], itpNo?: string, itpRev?: string, fourCol: boolean = false): string {
     const defaultList: any[] = itpNo
-      ? [{ docNo: itpNo, rev: itpRev || '', statusNmdc: '', statusCompany: '', description: 'ITP' }]
+      ? [{ docNo: itpNo, rev: itpRev || '', approvalStatus: 'Code-2', statusNmdc: '', statusCompany: '', description: 'ITP' }]
       : [];
     const rawList = drawings && drawings.length > 0 ? [...drawings] : defaultList;
-    const list = rawList.map(d => typeof d === 'string' ? { docNo: d, rev: '', statusNmdc: '', statusCompany: '', description: '' } : d);
+    const list = rawList.map(d => typeof d === 'string' ? { docNo: d, rev: '', approvalStatus: '', statusNmdc: '', statusCompany: '', description: '' } : d);
     while (list.length < 2) {
-      list.push({ docNo: '', rev: '', statusNmdc: '', statusCompany: '', description: '' });
+      list.push({ docNo: '', rev: '', approvalStatus: '', statusNmdc: '', statusCompany: '', description: '' });
     }
 
     return list.map(d => {
       const docNo = escapeXml(d.docNo || d.no || '');
       const rev = escapeXml(d.rev || d.revision || '');
-      const statusNmdc = escapeXml(d.statusNmdc || '');
-      const statusCompany = escapeXml(d.statusCompany || '');
+      const statusCombined = escapeXml(d.approvalStatus || [d.statusNmdc, d.statusCompany].filter(Boolean).join(' / ') || '');
+      const statusNmdc = escapeXml(d.statusNmdc || d.approvalStatus || '');
+      const statusCompany = escapeXml(d.statusCompany || d.approvalStatus || '');
       const desc = escapeXml(d.description || d.title || '');
+
+      if (fourCol) {
+        return `<w:tr w:rsidR="00932337" w:rsidTr="00932337">
+  <w:trPr><w:cantSplit/><w:trHeight w:val="269"/></w:trPr>
+  <w:tc><w:tcPr><w:tcW w:w="2690" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${docNo}</w:t></w:r></w:p></w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="2690" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${rev}</w:t></w:r></w:p></w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="2691" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${statusCombined}</w:t></w:r></w:p></w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="2691" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${desc}</w:t></w:r></w:p></w:tc>
+</w:tr>`;
+      }
 
       return `<w:tr w:rsidR="00932337" w:rsidTr="00932337">
   <w:trPr><w:cantSplit/><w:trHeight w:val="269"/></w:trPr>
@@ -3271,44 +3370,49 @@ export class ReportService {
       for (const act of activities) {
         const clause = act.clauseNumber ? `Clause ${act.clauseNumber}` : 'Clause / ITP Stage';
         const actName = act.activityName || 'Inspection Activity';
-        const res = (results || []).find((r: any) => r.activityId === act.id);
+        const matchedResults = (results || []).filter((r: any) => r.activityId === act.id);
+        const res = matchedResults[0];
         const effStatus = ((res?.status || act.status) || 'ACCEPTABLE').toUpperCase();
         const resultLabel = effStatus === 'NOT_ACCEPTABLE' ? 'NOT ACCEPTABLE'
           : effStatus === 'ON_HOLD' ? 'ON HOLD'
           : 'ACCEPTABLE';
 
-        let findingsText = '';
-        if (res && res.remarks) {
-          findingsText = res.remarks;
+        const remarksList = matchedResults.map((r: any) => String(r?.remarks || '').trim()).filter(Boolean);
+        let findingsParagraphs: string[] = [];
+        if (remarksList.length > 0) {
+          findingsParagraphs = remarksList;
         } else if (/PMI|Positive Material/i.test(actName)) {
-          findingsText = `Witnessed Positive Material Identification (PMI) on presented components for Item(s): ${defaultItemsText}. Material chemical composition and alloy grades were verified against approved Material Test Certificates (MTCs) and applicable project specifications. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Witnessed Positive Material Identification (PMI) on presented components for Item(s): ${defaultItemsText}. Material chemical composition and alloy grades were verified against approved Material Test Certificates (MTCs) and applicable project specifications. Results: ${resultLabel}.`];
         } else if (/Hydro|Pressure|Leak/i.test(actName)) {
           const params = [
             res?.testMedium ? `Medium: ${res.testMedium}` : '',
             res?.testPressure ? `Pressure: ${res.testPressure} ${res.pressureUnit || 'kg/cm²'}` : '',
             res?.holdingTimeMin ? `Hold: ${res.holdingTimeMin} min` : '',
           ].filter(Boolean).join(', ');
-          findingsText = `Witnessed pressure / leak testing for Item(s): ${defaultItemsText} in accordance with approved test procedures and project specifications.${params ? ` (${params}).` : ''} Results: ${resultLabel}.`;
+          findingsParagraphs = [`Witnessed pressure / leak testing for Item(s): ${defaultItemsText} in accordance with approved test procedures and project specifications.${params ? ` (${params}).` : ''} Results: ${resultLabel}.`];
         } else if (/Visual|Dimension/i.test(actName)) {
-          findingsText = `Carried out visual and dimensional examination on Item(s): ${defaultItemsText} against approved fabrication drawings and project specifications. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Carried out visual and dimensional examination on Item(s): ${defaultItemsText} against approved fabrication drawings and project specifications. Results: ${resultLabel}.`];
         } else if (/Hardness/i.test(actName)) {
-          findingsText = `Witnessed hardness testing on Item(s): ${defaultItemsText}. Recorded hardness values were verified against project specified limits. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Witnessed hardness testing on Item(s): ${defaultItemsText}. Recorded hardness values were verified against project specified limits. Results: ${resultLabel}.`];
         } else if (/Loose ship|spare|special tool/i.test(actName)) {
-          findingsText = `Verified ${actName} for Item(s): ${defaultItemsText} against approved packing list, BOM, and ITP requirements. Quantities, tagging, and preservation checked. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Verified ${actName} for Item(s): ${defaultItemsText} against approved packing list, BOM, and ITP requirements. Quantities, tagging, and preservation checked. Results: ${resultLabel}.`];
         } else if (/release note|before shipment|final release/i.test(actName)) {
-          findingsText = `Completed final inspection and review of release documentation for ${actName} (${defaultItemsText}) in accordance with approved ITP and client release requirements. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Completed final inspection and review of release documentation for ${actName} (${defaultItemsText}) in accordance with approved ITP and client release requirements. Results: ${resultLabel}.`];
         } else {
-          findingsText = `Witnessed and verified ${actName} for Item(s): ${defaultItemsText} in accordance with approved ITP requirements and project specifications. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Witnessed and verified ${actName} for Item(s): ${defaultItemsText} in accordance with approved ITP requirements and project specifications. Results: ${resultLabel}.`];
         }
 
         paras.push(`<w:p>
   <w:pPr><w:spacing w:after="40" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
   <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t xml:space="preserve">${escapeXml(clause)} - ${escapeXml(actName)}: </w:t></w:r>
-</w:p>
-<w:p>
-  <w:pPr><w:spacing w:after="100" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
-  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(findingsText)}</w:t></w:r>
 </w:p>`);
+        findingsParagraphs.forEach((fp, fpIdx) => {
+          const isLast = fpIdx === findingsParagraphs.length - 1;
+          paras.push(`<w:p>
+  <w:pPr><w:spacing w:after="${isLast ? '100' : '40'}" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(fp)}</w:t></w:r>
+</w:p>`);
+        });
       }
     } else {
       paras.push(`<w:p>
