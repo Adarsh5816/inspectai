@@ -1,8 +1,10 @@
 import JSZip from 'jszip';
 import fs from 'fs';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import { XMLValidator } from 'fast-xml-parser';
 import prisma from '../db/prisma';
+import { buildCleanPhotoCaption } from './aiService';
 
 const TEMPLATES_DIR = process.env.TEMPLATES_DIR || path.resolve(__dirname, '../../../templates');
 const STORAGE_DIR = process.env.STORAGE_DIR || path.resolve(__dirname, '../../../storage');
@@ -61,9 +63,13 @@ export interface TimesheetData {
   includePhotos?: boolean;
 }
 
+function stripInvalidXmlChars(text: string): string {
+  return String(text || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
+}
+
 function escapeXml(unsafe: string): string {
   if (!unsafe) return '';
-  return String(unsafe)
+  return stripInvalidXmlChars(unsafe)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -212,9 +218,304 @@ export class ReportService {
     return combinedLogs.slice(0, limit);
   }
 
+  private customTemplatesTableReady = false;
+
+  private normalizeTemplateKey(name: string): string {
+    return String(name || '')
+      .toLowerCase()
+      .replace(/\.docx?$/i, '')
+      .replace(/[^a-z0-9]/g, '');
+  }
+
+  private async ensureCustomTemplateTable(): Promise<boolean> {
+    if (this.customTemplatesTableReady) return true;
+    if (typeof (prisma as any)?.$executeRawUnsafe !== 'function') return false;
+    try {
+      await prisma.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS custom_template_blobs (
+          name TEXT PRIMARY KEY,
+          type TEXT NOT NULL DEFAULT 'IR',
+          display_name TEXT,
+          file_data TEXT NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      this.customTemplatesTableReady = true;
+      return true;
+    } catch (err: any) {
+      console.warn('[ReportService] Could not initialize custom_template_blobs table:', err?.message || err);
+      return false;
+    }
+  }
+
+  public async saveTemplateBlobToDb(
+    name: string,
+    filePath: string,
+    type: 'IR' | 'FR' | 'TS' = 'IR',
+    displayName?: string
+  ): Promise<void> {
+    if (!filePath || !fs.existsSync(filePath)) return;
+    if (!(await this.ensureCustomTemplateTable())) return;
+    if (typeof (prisma as any)?.$executeRawUnsafe !== 'function') return;
+    try {
+      const fileData = fs.readFileSync(filePath).toString('base64');
+      await prisma.$executeRawUnsafe(
+        `
+        INSERT INTO custom_template_blobs (name, type, display_name, file_data, updated_at)
+        VALUES ($1, $2, $3, $4, NOW())
+        ON CONFLICT (name) DO UPDATE SET
+          type = EXCLUDED.type,
+          display_name = COALESCE(EXCLUDED.display_name, custom_template_blobs.display_name),
+          file_data = EXCLUDED.file_data,
+          updated_at = NOW()
+        `,
+        name,
+        type,
+        displayName || null,
+        fileData
+      );
+    } catch (err: any) {
+      console.warn('[ReportService] Could not persist template blob to DB:', err?.message || err);
+    }
+  }
+
+  private async loadTemplateBlobFromDb(
+    targetName: string
+  ): Promise<{ name: string; path: string; size: number; matchType: 'EXACT_DOCX' | 'NORMALIZED_MATCH' } | null> {
+    if (!(await this.ensureCustomTemplateTable())) return null;
+    if (typeof (prisma as any)?.$queryRawUnsafe !== 'function') return null;
+    try {
+      const rows = (await prisma.$queryRawUnsafe(
+        `SELECT name, type, display_name, file_data FROM custom_template_blobs`
+      )) as Array<{ name: string; type: string; display_name: string | null; file_data: string }>;
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+
+      const docxTarget = targetName.replace(/\.doc$/i, '.docx');
+      const normTarget = this.normalizeTemplateKey(targetName);
+
+      let matched = rows.find(r => r.name === targetName || r.name === docxTarget);
+      let exact = Boolean(matched);
+
+      if (!matched) {
+        matched = rows.find(
+          r =>
+            r.name.toLowerCase() === targetName.toLowerCase() ||
+            r.name.toLowerCase() === docxTarget.toLowerCase()
+        );
+        exact = Boolean(matched);
+      }
+      if (!matched && normTarget) {
+        matched = rows.find(r => this.normalizeTemplateKey(r.name) === normTarget);
+      }
+      if (!matched && normTarget.length >= 8) {
+        matched = rows.find(r => {
+          const fn = this.normalizeTemplateKey(r.name);
+          return fn.length >= 8 && (fn.includes(normTarget) || normTarget.includes(fn));
+        });
+      }
+
+      if (!matched || !matched.file_data) return null;
+
+      if (!fs.existsSync(TEMPLATES_DIR)) fs.mkdirSync(TEMPLATES_DIR, { recursive: true });
+      const buf = Buffer.from(matched.file_data, 'base64');
+      if (buf.length < 100) return null;
+
+      const destPath = path.join(TEMPLATES_DIR, matched.name);
+      fs.writeFileSync(destPath, buf);
+
+      const safeType: 'IR' | 'FR' | 'TS' =
+        matched.type === 'FR' || matched.type === 'TS' ? matched.type : 'IR';
+      await this.updateTemplateCategory(matched.name, safeType, true, matched.display_name || undefined);
+
+      return {
+        name: matched.name,
+        path: destPath,
+        size: buf.length,
+        matchType: exact ? 'EXACT_DOCX' : 'NORMALIZED_MATCH',
+      };
+    } catch (err: any) {
+      console.warn('[ReportService] Could not load template blob from DB:', err?.message || err);
+      return null;
+    }
+  }
+
+  public async hydrateTemplatesFromDb(): Promise<void> {
+    if (!(await this.ensureCustomTemplateTable())) return;
+    if (typeof (prisma as any)?.$queryRawUnsafe !== 'function') return;
+    try {
+      const metaRows = (await prisma.$queryRawUnsafe(
+        `SELECT name, type, display_name FROM custom_template_blobs`
+      )) as Array<{ name: string; type: string; display_name: string | null }>;
+      if (!Array.isArray(metaRows) || metaRows.length === 0) return;
+
+      if (!fs.existsSync(TEMPLATES_DIR)) fs.mkdirSync(TEMPLATES_DIR, { recursive: true });
+
+      for (const row of metaRows) {
+        const diskPath = path.join(TEMPLATES_DIR, row.name);
+        const needsRestore = !fs.existsSync(diskPath) || fs.statSync(diskPath).size === 0;
+        if (needsRestore) {
+          const fullRows = (await prisma.$queryRawUnsafe(
+            `SELECT file_data FROM custom_template_blobs WHERE name = $1 LIMIT 1`,
+            row.name
+          )) as Array<{ file_data: string }>;
+          const b64 = fullRows?.[0]?.file_data;
+          if (b64) {
+            fs.writeFileSync(diskPath, Buffer.from(b64, 'base64'));
+          }
+        }
+        const safeType: 'IR' | 'FR' | 'TS' =
+          row.type === 'FR' || row.type === 'TS' ? row.type : 'IR';
+        await this.updateTemplateCategory(row.name, safeType, true, row.display_name || undefined);
+      }
+    } catch (err: any) {
+      console.warn('[ReportService] Template DB hydration skipped:', err?.message || err);
+    }
+  }
+
+  public async finalizeAndPersistUploadedTemplate(
+    uploadedPath: string,
+    originalName: string,
+    formatType: 'IR' | 'FR' | 'TS'
+  ): Promise<{ name: string; path: string; size: number }> {
+    let finalFileName = originalName;
+    let finalPath = uploadedPath;
+
+    if (originalName.toLowerCase().endsWith('.doc') || !(await this.isValidOpenXmlDocx(uploadedPath))) {
+      const docxName = originalName.toLowerCase().endsWith('.doc')
+        ? originalName.replace(/\.doc$/i, '.docx')
+        : originalName;
+      const docxPath = path.join(TEMPLATES_DIR, docxName);
+      const converted = await this.convertDocToDocx(uploadedPath, docxPath);
+      if (converted && fs.existsSync(converted) && (await this.isValidOpenXmlDocx(converted))) {
+        if (uploadedPath !== converted && fs.existsSync(uploadedPath)) {
+          try { fs.unlinkSync(uploadedPath); } catch {}
+        }
+        finalPath = converted;
+        finalFileName = path.basename(converted);
+      } else {
+        try { if (fs.existsSync(uploadedPath)) fs.unlinkSync(uploadedPath); } catch {}
+        throw new Error(
+          `Legacy .doc file "${originalName}" could not be converted to .docx on this server. Please save it as ".docx" in Microsoft Word and upload again (or select the built-in Wood P5-DBN Official IR Format).`
+        );
+      }
+    }
+
+    await this.updateTemplateCategory(finalFileName, formatType, true);
+    await this.saveTemplateBlobToDb(finalFileName, finalPath, formatType);
+
+    return {
+      name: finalFileName,
+      path: finalPath,
+      size: fs.statSync(finalPath).size,
+    };
+  }
+
+  private selectFallbackTemplateName(requestedName: string, inspection?: any): string {
+    const combined = [
+      requestedName || '',
+      inspection?.selectedTemplate || '',
+      inspection?.reportNumber || '',
+      inspection?.project?.poNumber || '',
+      inspection?.project?.projectNumber || '',
+      inspection?.project?.projectName || '',
+    ].join(' ').toLowerCase();
+    const isFR =
+      inspection?.reportFormatType === 'FR' ||
+      /(?:^|[\s._-])fr(?:$|[\s._-])|\b(fr|fir)\b|flash/i.test(combined);
+    if (isFR) return 'NPCC-ADNOC-Flash-Report-Template.docx';
+
+    if (/p5[\s._-]*dbn|po\.?\s*608200|ab[\s._-]*013|tbwes|triveni|habshan|ir[\s._-]*p5/.test(combined)) {
+      if (fs.existsSync(path.join(TEMPLATES_DIR, 'P5-DBN-IR-Format.docx'))) {
+        return 'P5-DBN-IR-Format.docx';
+      }
+      if (fs.existsSync(path.join(TEMPLATES_DIR, '( UPDATED ) P5-DBN-Vendor PO #- Vendor Name-IR-XXXX. (1).docx'))) {
+        return '( UPDATED ) P5-DBN-Vendor PO #- Vendor Name-IR-XXXX. (1).docx';
+      }
+    }
+    return 'master-template.docx';
+  }
+
+  private async isValidOpenXmlDocx(filePath: string): Promise<boolean> {
+    try {
+      if (!fs.existsSync(filePath)) return false;
+      const buf = fs.readFileSync(filePath);
+      if (buf.length < 100 || buf[0] !== 0x50 || buf[1] !== 0x4b) return false;
+      const z = await JSZip.loadAsync(buf);
+      return Boolean(z.file('word/document.xml'));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Cross-platform legacy .doc -> OpenXML .docx converter:
+   *  - Already-OpenXML files uploaded with .doc extension: copies cleanly
+   *  - Windows: Microsoft Word COM via convert_doc.ps1
+   *  - Linux (Render/Docker) or fallback: LibreOffice Writer headless (`soffice --headless --convert-to docx`)
+   * Uses execFileSync with argv arrays so spaces and parentheses `(1) (1).doc` never break shell parsing.
+   */
+  public async convertDocToDocx(inputPath: string, outputPath?: string): Promise<string | null> {
+    if (!inputPath || !fs.existsSync(inputPath)) return null;
+    const targetDocx = outputPath || (inputPath.toLowerCase().endsWith('.docx') ? inputPath : inputPath.replace(/\.doc$/i, '.docx'));
+
+    if (targetDocx !== inputPath && await this.isValidOpenXmlDocx(targetDocx)) {
+      return targetDocx;
+    }
+
+    if (await this.isValidOpenXmlDocx(inputPath)) {
+      if (targetDocx !== inputPath) {
+        fs.copyFileSync(inputPath, targetDocx);
+      }
+      return targetDocx;
+    }
+
+    // 1. Windows Word COM conversion
+    if (process.platform === 'win32') {
+      const psScript = path.resolve(__dirname, '../../../convert_doc.ps1');
+      if (fs.existsSync(psScript)) {
+        try {
+          execFileSync(
+            'powershell',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psScript, '-InputPath', inputPath, '-OutputPath', targetDocx],
+            { timeout: 35000, stdio: 'pipe' }
+          );
+          if (await this.isValidOpenXmlDocx(targetDocx)) {
+            return targetDocx;
+          }
+        } catch (err: any) {
+          console.warn('[ReportService] Word COM .doc -> .docx conversion failed:', err?.message || err);
+        }
+      }
+    }
+
+    // 2. LibreOffice Writer headless conversion (Linux / Render / Docker / Windows with LibreOffice)
+    const outDir = path.dirname(targetDocx);
+    const loBins = process.platform === 'win32'
+      ? ['soffice', 'C:\\Program Files\\LibreOffice\\program\\soffice.exe', 'C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe']
+      : ['soffice', 'libreoffice', '/usr/bin/soffice', '/usr/bin/libreoffice'];
+
+    for (const bin of loBins) {
+      try {
+        execFileSync(
+          bin,
+          ['--headless', '--norestore', '--invisible', '--convert-to', 'docx', '--outdir', outDir, inputPath],
+          { timeout: 45000, stdio: 'pipe' }
+        );
+        const loProduced = path.join(outDir, `${path.basename(inputPath, path.extname(inputPath))}.docx`);
+        if (loProduced !== targetDocx && fs.existsSync(loProduced)) {
+          fs.copyFileSync(loProduced, targetDocx);
+        }
+        if (await this.isValidOpenXmlDocx(targetDocx)) {
+          return targetDocx;
+        }
+      } catch {}
+    }
+
+    return null;
+  }
+
   async resolveTemplateWithDiagnostics(name: string, inspection?: any): Promise<TemplateResolutionResult> {
-    const isFR = String(name || '').toLowerCase().includes('fr') || String(name || '').toLowerCase().includes('flash') || String(name || '').toLowerCase().includes('fir');
-    const fallbackTemplate = isFR ? 'NPCC-ADNOC-Flash-Report-Template.docx' : 'master-template.docx';
+    const fallbackTemplate = this.selectFallbackTemplateName(name, inspection);
     const rawTarget = (name || inspection?.selectedTemplate || '').trim();
     const effectiveTarget = rawTarget || fallbackTemplate;
 
@@ -300,10 +601,13 @@ export class ReportService {
           fileSizeBytes: fs.statSync(p).size,
         };
       }
-      const partialNorm = docxFiles.find(f => {
-        const fn = f.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '');
-        return fn.includes(normTarget) || normTarget.includes(fn);
-      });
+      const partialNorm =
+        normTarget.length >= 8
+          ? docxFiles.find(f => {
+              const fn = this.normalizeTemplateKey(f);
+              return fn.length >= 8 && (fn.includes(normTarget) || normTarget.includes(fn));
+            })
+          : undefined;
       if (partialNorm) {
         const p = path.join(TEMPLATES_DIR, partialNorm);
         return {
@@ -317,14 +621,27 @@ export class ReportService {
       }
     }
 
+    // 4.5. Check persistent Postgres custom_template_blobs (survives ephemeral container restarts/deploys)
+    const dbRestored = await this.loadTemplateBlobFromDb(effectiveTarget);
+    if (dbRestored) {
+      return {
+        requestedName: effectiveTarget,
+        resolvedPath: dbRestored.path,
+        resolvedName: dbRestored.name,
+        resolutionMethod: dbRestored.matchType,
+        fallbackUsed: false,
+        fileSizeBytes: dbRestored.size,
+      };
+    }
+
     // 5. Look in inspection documents (if uploaded under Documents tab)
     if (inspection?.documents?.length > 0) {
-      const norm = effectiveTarget.toLowerCase().replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '');
+      const norm = this.normalizeTemplateKey(effectiveTarget);
       const docMatch = inspection.documents.find((d: any) => {
         const orig = (d.originalFilename || '').toLowerCase();
         return orig === effectiveTarget.toLowerCase() ||
                orig === docxName.toLowerCase() ||
-               orig.replace(/\.docx?$/i, '').replace(/[^a-z0-9]/g, '') === norm ||
+               this.normalizeTemplateKey(orig) === norm ||
                d.documentType === 'INSPECTION_REPORT';
       });
       if (docMatch && docMatch.storageKey) {
@@ -333,14 +650,23 @@ export class ReportService {
           p = path.join(STORAGE_DIR, docMatch.storageKey);
         }
         if (fs.existsSync(p)) {
-          return {
-            requestedName: effectiveTarget,
-            resolvedPath: p,
-            resolvedName: docMatch.originalFilename,
-            resolutionMethod: 'INSPECTION_DOCUMENT',
-            fallbackUsed: false,
-            fileSizeBytes: fs.statSync(p).size,
-          };
+          if (p.toLowerCase().endsWith('.doc') || !(await this.isValidOpenXmlDocx(p))) {
+            const convTarget = path.join(TEMPLATES_DIR, docMatch.originalFilename.replace(/\.doc$/i, '.docx'));
+            const converted = await this.convertDocToDocx(p, convTarget);
+            if (converted && fs.existsSync(converted)) {
+              p = converted;
+            }
+          }
+          if (await this.isValidOpenXmlDocx(p)) {
+            return {
+              requestedName: effectiveTarget,
+              resolvedPath: p,
+              resolvedName: path.basename(p),
+              resolutionMethod: 'INSPECTION_DOCUMENT',
+              fallbackUsed: false,
+              fileSizeBytes: fs.statSync(p).size,
+            };
+          }
         }
       }
     }
@@ -379,17 +705,26 @@ export class ReportService {
     const destPath = path.join(TEMPLATES_DIR, finalName);
     fs.copyFileSync(sourcePath, destPath);
 
-    if (ext === '.doc') {
-      const buffer = fs.readFileSync(destPath);
-      const docxPath = destPath.replace(/\.doc$/i, '.docx');
-      if (buffer.length > 4 && buffer[0] === 0x50 && buffer[1] === 0x4b) {
-        fs.copyFileSync(destPath, docxPath);
-        finalName = path.basename(docxPath);
+    if (ext === '.doc' || !(await this.isValidOpenXmlDocx(destPath))) {
+      const docxPath = destPath.toLowerCase().endsWith('.doc') ? destPath.replace(/\.doc$/i, '.docx') : destPath;
+      const converted = await this.convertDocToDocx(destPath, docxPath);
+      if (converted && (await this.isValidOpenXmlDocx(converted))) {
+        if (destPath !== converted && fs.existsSync(destPath)) {
+          try { fs.unlinkSync(destPath); } catch {}
+        }
+        finalName = path.basename(converted);
+      } else {
+        try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch {}
+        throw new Error(
+          `Legacy .doc file "${doc.originalFilename}" could not be converted to .docx on this server. Please save it as .docx in Microsoft Word or select a built-in template (e.g., Wood P5-DBN Official IR Format).`
+        );
       }
     }
 
-    const tplType = finalName.toLowerCase().includes('fr') ? 'FR' : 'IR';
-    await this.updateTemplateCategory(finalName, tplType);
+    const tplType = /\b(fr|fir)\b|flash/i.test(finalName) ? 'FR' : 'IR';
+    const finalDiskPath = path.join(TEMPLATES_DIR, finalName);
+    await this.updateTemplateCategory(finalName, tplType, true);
+    await this.saveTemplateBlobToDb(finalName, finalDiskPath, tplType);
 
     await prisma.inspection.update({
       where: { id: inspectionId },
@@ -407,6 +742,7 @@ export class ReportService {
   }
 
   async getTemplates(): Promise<{ name: string; path: string; size: number; type: 'IR' | 'FR' | 'TS'; displayName: string; description?: string }[]> {
+    await this.hydrateTemplatesFromDb();
     if (!fs.existsSync(TEMPLATES_DIR)) return [];
     const files = fs.readdirSync(TEMPLATES_DIR).filter(f => f.endsWith('.docx') || f.endsWith('.doc'));
     const metaPath = path.join(TEMPLATES_DIR, 'templates.json');
@@ -438,7 +774,7 @@ export class ReportService {
     return uniqueFiles.map(f => {
       const baseName = f.replace(/\.docx?$/i, '').toLowerCase();
       const match = meta.find(m => m.name === f || m.name.replace(/\.docx?$/i, '').toLowerCase() === baseName);
-      const isFR = f.toLowerCase().includes('22sept') || f.toLowerCase().includes('final') || f.toLowerCase().includes('fr') || f.toLowerCase().includes('flash') || f.toLowerCase().includes('fir');
+      const isFR = /(?:^|[\s._-])fr(?:$|[\s._-])|22sept|final|\bfir\b|flash/i.test(f);
       const defaultType: 'IR' | 'FR' = isFR ? 'FR' : 'IR';
       return {
         name: f,
@@ -451,7 +787,12 @@ export class ReportService {
     });
   }
 
-  async updateTemplateCategory(name: string, type: 'IR' | 'FR' | 'TS'): Promise<void> {
+  async updateTemplateCategory(
+    name: string,
+    type: 'IR' | 'FR' | 'TS',
+    skipDbSync = false,
+    overrideDisplayName?: string
+  ): Promise<void> {
     const metaPath = path.join(TEMPLATES_DIR, 'templates.json');
     let meta: any[] = [];
     if (fs.existsSync(metaPath)) {
@@ -462,22 +803,54 @@ export class ReportService {
     const idx = meta.findIndex(m => m.name === name);
     if (idx !== -1) {
       meta[idx].type = type;
+      if (overrideDisplayName) meta[idx].displayName = overrideDisplayName;
     } else {
       meta.push({
         name,
         type,
-        displayName: name.replace('.docx', '') + ` (${type})`,
+        displayName: overrideDisplayName || name.replace(/\.docx?$/i, '') + ` (${type})`,
         description: `${type === 'FR' ? 'Final' : type === 'TS' ? 'Timesheet' : 'Inspection'} report format`,
       });
     }
     fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+
+    if (!skipDbSync && (await this.ensureCustomTemplateTable()) && typeof (prisma as any)?.$executeRawUnsafe === 'function') {
+      try {
+        await prisma.$executeRawUnsafe(
+          `UPDATE custom_template_blobs SET type = $1, updated_at = NOW() WHERE name = $2`,
+          type,
+          name
+        );
+      } catch {}
+    }
   }
 
   async uploadTemplate(filePath: string, name: string, type: 'IR' | 'FR' | 'TS' = 'IR'): Promise<string> {
     const dest = path.join(TEMPLATES_DIR, name);
     fs.copyFileSync(filePath, dest);
-    await this.updateTemplateCategory(name, type);
+    await this.updateTemplateCategory(name, type, true);
+    await this.saveTemplateBlobToDb(name, dest, type);
     return dest;
+  }
+
+  async deleteTemplate(name: string): Promise<void> {
+    const filePath = path.join(TEMPLATES_DIR, name);
+    if (fs.existsSync(filePath)) {
+      try { fs.unlinkSync(filePath); } catch {}
+    }
+    const metaPath = path.join(TEMPLATES_DIR, 'templates.json');
+    if (fs.existsSync(metaPath)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        const filtered = Array.isArray(meta) ? meta.filter((m: any) => m.name !== name) : [];
+        fs.writeFileSync(metaPath, JSON.stringify(filtered, null, 2));
+      } catch {}
+    }
+    if ((await this.ensureCustomTemplateTable()) && typeof (prisma as any)?.$executeRawUnsafe === 'function') {
+      try {
+        await prisma.$executeRawUnsafe(`DELETE FROM custom_template_blobs WHERE name = $1`, name);
+      } catch {}
+    }
   }
 
   async renameTemplate(name: string, newDisplayName: string, newFileName?: string): Promise<{ name: string; displayName: string }> {
@@ -508,6 +881,10 @@ export class ReportService {
     }
 
     const idx = meta.findIndex(m => m.name === name || m.name === finalName);
+    const detectedType: 'IR' | 'FR' | 'TS' =
+      (idx !== -1 && (meta[idx].type === 'FR' || meta[idx].type === 'TS' ? meta[idx].type : 'IR')) ||
+      (/\b(fr|fir)\b|flash/i.test(finalName) ? 'FR' : 'IR');
+
     if (idx !== -1) {
       meta[idx].name = finalName;
       meta[idx].displayName = newDisplayName.trim();
@@ -515,13 +892,13 @@ export class ReportService {
       meta.push({
         name: finalName,
         displayName: newDisplayName.trim(),
-        type: finalName.toLowerCase().includes('fr') || finalName.toLowerCase().includes('flash') ? 'FR' : 'IR',
+        type: detectedType,
       });
     }
 
     fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
 
-    // Also sync to DB ReportTemplate
+    // Also sync to DB ReportTemplate & custom_template_blobs
     try {
       await prisma.reportTemplate.upsert({
         where: { name: finalName },
@@ -529,10 +906,22 @@ export class ReportService {
         create: {
           name: finalName,
           displayName: newDisplayName.trim(),
-          type: finalName.toLowerCase().includes('fr') || finalName.toLowerCase().includes('flash') ? 'FR' : 'IR',
+          type: detectedType,
         },
       });
     } catch {}
+
+    const finalDiskPath = path.join(TEMPLATES_DIR, finalName);
+    if (fs.existsSync(finalDiskPath)) {
+      if ((await this.ensureCustomTemplateTable()) && typeof (prisma as any)?.$executeRawUnsafe === 'function') {
+        try {
+          if (finalName !== name) {
+            await prisma.$executeRawUnsafe(`DELETE FROM custom_template_blobs WHERE name = $1`, name);
+          }
+          await this.saveTemplateBlobToDb(finalName, finalDiskPath, detectedType, newDisplayName.trim());
+        } catch {}
+      }
+    }
 
     return { name: finalName, displayName: newDisplayName.trim() };
   }
@@ -548,11 +937,32 @@ export class ReportService {
         activities: true,
         results: { include: { item: true, activity: true } },
         attendees: true,
-        photos: true,
+        photos: {
+          orderBy: { sortOrder: 'asc' },
+          select: {
+            id: true,
+            inspectionId: true,
+            itemId: true,
+            activityId: true,
+            resultId: true,
+            storageKey: true,
+            thumbnailKey: true,
+            originalFilename: true,
+            category: true,
+            caption: true,
+            sortOrder: true,
+            uploadedAt: true,
+          },
+        },
         observations: true,
         instruments: true,
-        rfiDocument: { include: { extractions: true } },
-        itpDocument: { include: { extractions: true } },
+        rfiDocument: { include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } } },
+        itpDocument: { include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } } },
+        offerDocument: { include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } } },
+        documents: {
+          include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+          orderBy: { uploadedAt: 'desc' },
+        },
       },
     });
 
@@ -571,8 +981,7 @@ export class ReportService {
 
     // 2. Load DOCX template using robust diagnostics
     const tplName = effectiveTplName || options?.templateName || (inspection as any).selectedTemplate || 'master-template.docx';
-    const isFR = String(tplName).toLowerCase().includes('fr') || String(tplName).toLowerCase().includes('flash') || String(tplName).toLowerCase().includes('fir');
-    const fallbackTemplate = isFR ? 'NPCC-ADNOC-Flash-Report-Template.docx' : 'master-template.docx';
+    const fallbackTemplate = this.selectFallbackTemplateName(tplName, inspection);
 
     const resolution = await this.resolveTemplateWithDiagnostics(tplName, inspection);
     this.lastResolution = resolution;
@@ -587,31 +996,236 @@ export class ReportService {
         throw new Error(`Template file "${path.basename(tplPath)}" is not a valid OpenXML document (missing ${docXmlPath})`);
       }
     } catch (zipErr: any) {
-      console.warn(`[ReportService] Failed to load template from "${tplPath}": ${zipErr?.message || zipErr}. Falling back to ${fallbackTemplate}`);
-      tplPath = path.join(TEMPLATES_DIR, fallbackTemplate);
-      const fallbackBuffer = fs.readFileSync(tplPath);
-      zip = await JSZip.loadAsync(fallbackBuffer);
-      resolution.resolvedPath = tplPath;
-      resolution.resolvedName = fallbackTemplate;
-      resolution.resolutionMethod = 'FALLBACK';
-      resolution.fallbackUsed = true;
-      resolution.fallbackReason = `Template file "${path.basename(tplPath)}" could not be opened as OpenXML Word (.docx) document: ${zipErr?.message || zipErr}. Safely fell back to "${fallbackTemplate}".`;
-      this.lastResolution = resolution;
+      // On-the-fly .doc -> .docx auto-conversion if a legacy binary .doc was stored as template
+      let recovered = false;
+      const failedTplName = path.basename(tplPath);
+      if (tplPath.toLowerCase().endsWith('.doc') && fs.existsSync(tplPath)) {
+        const convertedPath = await this.convertDocToDocx(
+          tplPath,
+          path.dirname(tplPath) === TEMPLATES_DIR
+            ? tplPath.replace(/\.doc$/i, '.docx')
+            : path.join(TEMPLATES_DIR, `${path.basename(tplPath, path.extname(tplPath))}.docx`)
+        );
+        if (convertedPath && fs.existsSync(convertedPath)) {
+          try {
+            const convZip = await JSZip.loadAsync(fs.readFileSync(convertedPath));
+            if (convZip.file(docXmlPath)) {
+              zip = convZip;
+              tplPath = convertedPath;
+              resolution.resolvedPath = convertedPath;
+              resolution.resolvedName = path.basename(convertedPath);
+              resolution.resolutionMethod = 'DOC_TO_DOCX_COUNTERPART';
+              resolution.fallbackUsed = false;
+              resolution.fallbackReason = undefined;
+              this.lastResolution = resolution;
+              recovered = true;
+            }
+          } catch {}
+        }
+      }
+
+      if (!recovered) {
+        console.warn(`[ReportService] Failed to load template from "${tplPath}": ${zipErr?.message || zipErr}. Falling back to ${fallbackTemplate}`);
+        tplPath = path.join(TEMPLATES_DIR, fallbackTemplate);
+        const fallbackBuffer = fs.readFileSync(tplPath);
+        zip = await JSZip.loadAsync(fallbackBuffer);
+        resolution.resolvedPath = tplPath;
+        resolution.resolvedName = fallbackTemplate;
+        resolution.resolutionMethod = 'FALLBACK';
+        resolution.fallbackUsed = true;
+        resolution.fallbackReason = `Template file "${failedTplName}" could not be opened as OpenXML Word (.docx) document: ${zipErr?.message || zipErr}. Safely fell back to "${fallbackTemplate}".`;
+        this.lastResolution = resolution;
+      }
     }
 
-    // 3. Parse Document AI extractions early
-    let rfiExtracted: any = {};
-    if (inspection.rfiDocument?.extractions?.[0]?.extractedData) {
+    // 3. Parse Document AI extractions early (latest extraction per document + project-level fallback)
+    const parseDocExt = (doc: any): any => {
+      const rawExt = doc?.extractions?.[0]?.extractedData;
+      if (!rawExt) return {};
       try {
-        rfiExtracted = JSON.parse(inspection.rfiDocument.extractions[0].extractedData);
-      } catch {}
+        return typeof rawExt === 'string' ? JSON.parse(rawExt) : rawExt;
+      } catch {
+        return {};
+      }
+    };
+
+    let rfiExtracted: any = parseDocExt(inspection.rfiDocument);
+    let itpExtracted: any = parseDocExt(inspection.itpDocument);
+    let offerExtracted: any = parseDocExt((inspection as any).offerDocument);
+    const inspectionDocs: any[] = Array.isArray((inspection as any).documents) ? [...(inspection as any).documents] : [];
+
+    // Fallback to project-level documents if inspection links are missing or lack items/clauses
+    const needsProjRfi = Object.keys(rfiExtracted).length === 0;
+    const needsProjItp = Object.keys(itpExtracted).length === 0 || (!itpExtracted.clauses?.length && !itpExtracted.activities?.length);
+    const needsProjOffer = Object.keys(offerExtracted).length === 0 || (!offerExtracted.newItems?.length && !offerExtracted.items?.length);
+    if (needsProjRfi || needsProjItp || needsProjOffer || inspectionDocs.length === 0) {
+      const projectDocs = await prisma.document.findMany({
+        where: { projectId: inspection.projectId },
+        include: { extractions: { orderBy: { extractedAt: 'desc' }, take: 1 } },
+        orderBy: { uploadedAt: 'desc' },
+      });
+
+      if (needsProjRfi) {
+        const rfiCandidates = projectDocs.filter(d => d.documentType === 'RFI');
+        const notifLower = String((inspection as any).notificationNo || inspection.reportNumber || '').toLowerCase();
+        const bestRfi = (notifLower && rfiCandidates.find(d =>
+          (d.originalFilename || '').toLowerCase().includes(notifLower) ||
+          JSON.stringify(parseDocExt(d)).toLowerCase().includes(notifLower)
+        )) || rfiCandidates.find(d => d.inspectionId === inspectionId) || rfiCandidates[0];
+        if (bestRfi) {
+          rfiExtracted = parseDocExt(bestRfi);
+          if (!(inspection as any).rfiDocument) (inspection as any).rfiDocument = bestRfi;
+        }
+      }
+
+      if (needsProjItp) {
+        const itpCandidates = projectDocs.filter(d => d.documentType === 'ITP');
+        const targetRef = String(inspection.itpNumber || rfiExtracted.itpReference || (inspection.project as any)?.itpNumber || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+        const bestItp = (targetRef && itpCandidates.find(d => {
+          const ext = parseDocExt(d);
+          const hay = `${ext.itpNumber || ''} ${d.originalFilename || ''} ${d.title || ''}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+          return hay.includes(targetRef) || (ext.itpNumber && targetRef.includes(String(ext.itpNumber).toLowerCase().replace(/[^a-z0-9]/g, '')));
+        })) || itpCandidates.find(d => d.inspectionId === inspectionId) || itpCandidates[0];
+        if (bestItp) {
+          itpExtracted = parseDocExt(bestItp);
+          if (!(inspection as any).itpDocument) (inspection as any).itpDocument = bestItp;
+        }
+      }
+
+      if (needsProjOffer) {
+        const offerCandidates = projectDocs.filter(d => d.documentType === 'OFFER_LIST' || d.documentType === 'OFFER_LETTER');
+        const bestOffer = offerCandidates.find(d => d.inspectionId === inspectionId) || offerCandidates[0];
+        if (bestOffer) {
+          offerExtracted = parseDocExt(bestOffer);
+        }
+      }
+
+      if (inspectionDocs.length === 0) {
+        const extraProjectDocs = projectDocs.filter(d =>
+          d.documentType !== 'INSPECTION_REPORT' &&
+          (d.inspectionId === inspectionId || !d.inspectionId)
+        );
+        inspectionDocs.push(...extraProjectDocs);
+        (inspection as any).documents = inspectionDocs;
+      }
     }
 
-    let itpExtracted: any = {};
-    if (inspection.itpDocument?.extractions?.[0]?.extractedData) {
-      try {
-        itpExtracted = JSON.parse(inspection.itpDocument.extractions[0].extractedData);
-      } catch {}
+    // Collect supporting document extractions (test reports, MTCs, calibration certs, datasheets, GADs, offer docs)
+    const supportingExtractions: Array<{ doc: any; data: any }> = inspectionDocs.map(d => ({
+      doc: d,
+      data: parseDocExt(d),
+    }));
+
+    // Merge fallback items from Offer List -> RFI -> Supporting Docs when inspection.items is blank or placeholder-only
+    const normalizeRawItem = (raw: any, idx: number) => ({
+      id: raw.id || `fallback-item-${idx + 1}`,
+      poItemNo: String(raw.poItemNo || raw.itemNo || raw.itemNumber || `'${idx + 1}`),
+      tagNumber: String(raw.tagNumber || raw.materialCode || raw.itemTag || raw.itemName || `Item-${idx + 1}`),
+      serialNumber: String(raw.serialNumber || ''),
+      jobNo: String(raw.jobNo || raw.heatNumber || ''),
+      itemName: String(raw.itemName || raw.description || raw.itemDescription || raw.tagNumber || ''),
+      description: String(raw.description || raw.itemDescription || raw.itemName || ''),
+      sizeInch: String(raw.sizeInch || ''),
+      rating: String(raw.rating || ''),
+      bodyMaterial: String(raw.bodyMaterial || raw.materialGrade || ''),
+      materialGrade: String(raw.materialGrade || raw.bodyMaterial || ''),
+      heatNumber: String(raw.heatNumber || ''),
+      orderedQty: Number(raw.orderedQty || raw.quantity || raw.presentedQty || 1) || 1,
+      presentedQty: Number(raw.presentedQty || raw.quantity || raw.orderedQty || 1) || 1,
+      acceptedThisVisit: Number(raw.acceptedThisVisit || raw.presentedQty || raw.quantity || 1) || 1,
+      acceptedToDate: Number(raw.acceptedToDate || raw.presentedQty || raw.quantity || 1) || 1,
+      itpStep: String(raw.itpStep || ''),
+      isPlaceholder: Boolean(raw.isPlaceholder),
+    });
+
+    const rawOfferItems = [
+      ...(Array.isArray(offerExtracted.newItems) ? offerExtracted.newItems : []),
+      ...(Array.isArray(offerExtracted.items) ? offerExtracted.items : []),
+    ].filter((i: any) => !i.isPlaceholder);
+
+    const rawSupportingItems: any[] = [];
+    for (const s of supportingExtractions) {
+      const sItems = s.data?.newItems?.length ? s.data.newItems : s.data?.items;
+      if (Array.isArray(sItems)) {
+        rawSupportingItems.push(...sItems.filter((i: any) => !i.isPlaceholder));
+      } else if (Array.isArray(s.data?.tagNumbers)) {
+        for (const t of s.data.tagNumbers) {
+          if (t && typeof t === 'string') {
+            rawSupportingItems.push({ tagNumber: t, itemName: s.data?.materialDescription || s.doc?.title || t, presentedQty: 1 });
+          }
+        }
+      }
+    }
+
+    const rawRfiItems = (Array.isArray(rfiExtracted.items) ? rfiExtracted.items : []).filter((i: any) => !i.isPlaceholder);
+    const bestFallbackItems = (
+      rawOfferItems.length > 0 ? rawOfferItems
+      : rawSupportingItems.length > 0 ? rawSupportingItems
+      : rawRfiItems
+    ).map((it: any, idx: number) => normalizeRawItem(it, idx));
+
+    const existingItems = Array.isArray(inspection.items) ? inspection.items : [];
+    const hasOnlyPlaceholderItems = existingItems.length === 0 || existingItems.every((i: any) =>
+      i.isPlaceholder || /ball\s*&\s*seat.*for\s*all|annexure\s*will\s*be\s*shared/i.test(`${i.tagNumber || ''} ${i.itemName || ''} ${i.remarks || ''}`)
+    );
+
+    if (hasOnlyPlaceholderItems && bestFallbackItems.length > 0) {
+      (inspection as any).items = bestFallbackItems;
+    } else if (existingItems.length > 0 && bestFallbackItems.length > 0) {
+      (inspection as any).items = existingItems.map((ei: any) => {
+        const match = bestFallbackItems.find((fi: any) =>
+          (ei.tagNumber && fi.tagNumber && ei.tagNumber.toLowerCase() === fi.tagNumber.toLowerCase()) ||
+          (ei.serialNumber && fi.serialNumber && ei.serialNumber.toLowerCase() === fi.serialNumber.toLowerCase())
+        );
+        if (!match) return ei;
+        return {
+          ...ei,
+          itemName: (!ei.itemName || /pre-inspection\s*meeting/i.test(ei.itemName)) && match.itemName ? match.itemName : ei.itemName,
+          sizeInch: ei.sizeInch || match.sizeInch,
+          rating: ei.rating || match.rating,
+          bodyMaterial: ei.bodyMaterial || match.bodyMaterial,
+          serialNumber: ei.serialNumber || match.serialNumber,
+          jobNo: ei.jobNo || match.jobNo,
+        };
+      });
+    }
+
+    // Fallback instruments from Calibration Certificates if inspection.instruments is empty
+    if (!inspection.instruments || inspection.instruments.length === 0) {
+      const calInstruments = supportingExtractions
+        .filter(s => s.doc?.documentType === 'CALIBRATION_CERTIFICATE' || s.data?.certificateNumber || s.data?.instrumentName)
+        .filter(s => s.data?.instrumentName || s.data?.certificateNumber)
+        .map((s, idx) => ({
+          id: `fallback-inst-${idx + 1}`,
+          instrumentName: s.data.instrumentName || s.doc?.originalFilename || 'Calibrated Instrument',
+          description: s.data.certificateNumber ? `Cert No: ${s.data.certificateNumber}` : (s.doc?.title || ''),
+          serialNumber: s.data.certificateNumber || '',
+          expiryDate: s.data.expiryDate || '',
+          calibrationDue: s.data.expiryDate || 'Valid',
+        }));
+      if (calInstruments.length > 0) {
+        (inspection as any).instruments = calInstruments;
+      }
+    }
+
+    // Merge standards & drawings from ITP & supporting docs when missing on inspection
+    const itpClausesList: any[] = Array.isArray(itpExtracted.clauses) && itpExtracted.clauses.length > 0
+      ? itpExtracted.clauses
+      : (Array.isArray(itpExtracted.activities) ? itpExtracted.activities : []);
+
+    if (!(inspection as any).applicableStandards && Array.isArray(itpExtracted.standards) && itpExtracted.standards.length > 0) {
+      const cleanedStds = itpExtracted.standards.filter((s: any) => {
+        const lbl = String(typeof s === 'string' ? s : (s?.docNo || s?.code || '')).trim();
+        return lbl && !/^ASME\s+(?:Authorized|AI)$/i.test(lbl);
+      });
+      if (cleanedStds.length > 0) {
+        (inspection as any).applicableStandards = JSON.stringify(cleanedStds);
+      }
+    }
+    if (!(inspection as any).applicableDrawings && Array.isArray(itpExtracted.drawings) && itpExtracted.drawings.length > 0) {
+      (inspection as any).applicableDrawings = JSON.stringify(itpExtracted.drawings);
     }
 
     // Active inspection date: prefer explicit inspectionDates from Inspection/RFI over startDate fallback
@@ -626,10 +1240,112 @@ export class ReportService {
     if (!docXmlEntry) {
       throw new Error(`Failed to load ${docXmlPath} from template "${tplPath}"`);
     }
-    let docXml = await docXmlEntry.async('string');
+    let docXml = stripInvalidXmlChars(await docXmlEntry.async('string'));
+    if (XMLValidator.validate(docXml) !== true && resolution.resolvedName !== fallbackTemplate) {
+      const brokenName = resolution.resolvedName;
+      console.warn(`[ReportService] Template "${brokenName}" has invalid base XML. Falling back to "${fallbackTemplate}".`);
+      const fbPath = path.join(TEMPLATES_DIR, fallbackTemplate);
+      zip = await JSZip.loadAsync(fs.readFileSync(fbPath));
+      const fbEntry = zip.file(docXmlPath);
+      if (fbEntry) {
+        docXml = stripInvalidXmlChars(await fbEntry.async('string'));
+        resolution.resolvedPath = fbPath;
+        resolution.resolvedName = fallbackTemplate;
+        resolution.resolutionMethod = 'FALLBACK';
+        resolution.fallbackUsed = true;
+        resolution.fallbackReason = `Template file "${brokenName}" contained malformed base XML. Safely fell back to "${fallbackTemplate}".`;
+        this.lastResolution = resolution;
+      }
+    }
 
     const project = inspection.project!;
 
+    // Fallback activities from RFI -> ITP when inspection.activities is empty, and enrich from ITP clauses
+    if (!inspection.activities || inspection.activities.length === 0) {
+      const rfiActs = Array.isArray(rfiExtracted.activities) ? rfiExtracted.activities : [];
+      if (rfiActs.length > 0) {
+        (inspection as any).activities = rfiActs.map((a: any, idx: number) => ({
+          id: `fallback-act-${idx + 1}`,
+          clauseNumber: String(a.clauseNumber || a.clause || `Scope-${idx + 1}`),
+          activityName: String(a.activityName || a.activityDescription || `Clause ${a.clauseNumber || idx + 1}`),
+          acceptanceCriteria: a.acceptanceCriteria || 'Conform to approved ITP & project specifications',
+          interventionTPIA: a.interventionTPIA || 'W',
+          status: 'ACCEPTABLE',
+          isMandatoryInRFI: true,
+        }));
+      } else if (itpClausesList.length > 0) {
+        (inspection as any).activities = itpClausesList.map((c: any, idx: number) => ({
+          id: `fallback-itp-act-${idx + 1}`,
+          clauseNumber: String(c.clauseNumber || c.clause || `${idx + 1}`),
+          activityName: String(c.activityName || c.activityDescription || `Clause ${c.clauseNumber || idx + 1}`),
+          acceptanceCriteria: c.acceptanceCriteria || c.referenceDocument || 'Conform to approved ITP & project specifications',
+          interventionTPIA: c.interventionTPIA || 'W',
+          status: 'ACCEPTABLE',
+          isMandatoryInRFI: false,
+        }));
+      }
+    }
+
+    // Enrich activities with matched ITP clause names & acceptance criteria and supporting test evidence
+    if (itpClausesList.length > 0 && Array.isArray(inspection.activities)) {
+      const normC = (s: any) => String(s || '').replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
+      for (const act of inspection.activities) {
+        const cNum = normC(act.clauseNumber);
+        const cBase = cNum.replace(/\([^)]*\)/g, '');
+        const match = itpClausesList.find((c: any) => normC(c.clauseNumber || c.clause) === cNum) ||
+          (cBase ? itpClausesList.find((c: any) => normC(c.clauseNumber || c.clause).replace(/\([^)]*\)/g, '') === cBase) : undefined);
+        if (match) {
+          const itpDesc = String(match.activityDescription || match.activityName || '').trim();
+          if ((/^clause\s+/i.test(act.activityName || '') || !act.activityName) && itpDesc) {
+            act.activityName = itpDesc;
+          }
+          if ((!act.acceptanceCriteria || act.acceptanceCriteria.startsWith('Conform to approved ITP')) && (match.acceptanceCriteria || match.referenceDocument)) {
+            act.acceptanceCriteria = match.acceptanceCriteria || match.referenceDocument;
+          }
+          if (!act.interventionTPIA && match.interventionTPIA) {
+            act.interventionTPIA = match.interventionTPIA;
+          }
+        }
+      }
+    }
+
+    let attendedActivities = (inspection.activities || []).filter((act: any) => {
+      const result = inspection.results?.find((r: any) => r.activityId === act.id);
+      const st = (act.status || '').toUpperCase();
+      return st === 'ACCEPTABLE' || st === 'ACCEPTED' || st === 'SATISFACTORY' ||
+             st === 'PASSED' || st === 'COMPLETED' || st === 'NOT_ACCEPTABLE' ||
+             st === 'ON_HOLD' || (result && result.status !== 'PENDING');
+    });
+    if (attendedActivities.length === 0 && (inspection.activities || []).length > 0) {
+      attendedActivities = inspection.activities || [];
+    }
+
+    const isOcaFlashReport =
+      docXml.includes('Inspection Notification No:') &&
+      docXml.includes('Delivery Impact:') &&
+      docXml.includes('FORMCHECKBOX');
+
+    if (isOcaFlashReport) {
+      docXml = await this.populateOcaFlashReport(
+        zip,
+        docXml,
+        inspection,
+        project,
+        rfiExtracted,
+        itpExtracted,
+        attendedActivities,
+        dateStr,
+        dateFormatted
+      );
+
+      docXml = stripInvalidXmlChars(docXml);
+      const xmlValidation = XMLValidator.validate(docXml);
+      if (xmlValidation !== true) {
+        console.error('XML Validation Error in OCA Flash Report:', xmlValidation.err);
+        throw new Error(`Generated document XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
+      }
+      zip.file(docXmlPath, docXml);
+    } else {
     // === 1. METADATA REPLACEMENTS ===
     // Strip template sample text and replace strictly with actual project/inspection metadata
     const replacements: [RegExp | string, string][] = [
@@ -655,9 +1371,10 @@ export class ReportService {
     // === 2. DYNAMIC ITP & MATERIAL EXTRACTION ===
 
     const itpNo = inspection.itpNumber || itpExtracted.itpNumber || rfiExtracted.itpReference || (project as any).itpNumber || '';
-    const itpRev = inspection.itpRevision || itpExtracted.revision || rfiExtracted.itpRevision || (project as any).itpRevision || '';
+    const itpRevRaw = String(inspection.itpRevision || itpExtracted.itpRevision || itpExtracted.revision || rfiExtracted.itpRevision || (project as any).itpRevision || '').trim();
+    const itpRev = itpRevRaw.replace(/^Rev\.?\s*/i, '').trim();
     let itpFullRef = itpNo;
-    if (itpNo && itpRev && !new RegExp(`Rev\\.?\\s*${itpRev}`, 'i').test(itpNo) && !itpNo.includes(itpRev)) {
+    if (itpNo && itpRev && !new RegExp(`Rev\\.?\\s*${itpRev.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(itpNo) && !itpNo.includes(itpRev)) {
       itpFullRef = `${itpNo} Rev ${itpRev}`;
     }
 
@@ -672,73 +1389,6 @@ export class ReportService {
     }
     const effectiveProjectName = project.projectName || rfiExtracted.projectName || itpExtracted.projectName || '';
 
-    // === 2.1 PAGE 1 FORM FIELD UPDATES (Robust Label Matching for Blank & Custom Templates) ===
-    const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
-    const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
-    const supplierJobs = listToRender.map((i: any) => i.jobNo).filter(Boolean).join(', ');
-
-    // PO Number
-    docXml = this.setCellValueAfterLabel(docXml, 'P.O. No:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'PO No:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'P.O. No.:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'PO No.:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No.:', project.poNumber || '');
-
-    // Requisition & Report No
-    docXml = this.setCellValueAfterLabel(docXml, 'Requisition No:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Requisition No.:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Report No:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Report No.:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No.:', inspection.reportNumber || '');
-
-    // Dates
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Order:', rfiExtracted.orderDate || dateLong);
-    docXml = this.setCellValueAfterLabel(docXml, 'Date(s) of Visit(s):', dateStr);
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Visit:', dateStr);
-    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Date:', dateStr);
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Previous Visit:', inspection.previousVisitDate ? new Date(inspection.previousVisitDate).toLocaleDateString('en-GB') : 'NA');
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Next Scheduled Visit:', inspection.nextVisitDate ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB') : 'NA');
-
-    // Supplier Job No & Project Name
-    docXml = this.setCellValueAfterLabel(docXml, 'Supplier Job No:', supplierJobs);
-    docXml = this.setCellValueAfterLabel(docXml, 'Job No:', supplierJobs);
-    docXml = this.setCellValueAfterLabel(docXml, 'Project Name:', effectiveProjectName);
-    docXml = this.setCellValueAfterLabel(docXml, 'Project:', effectiveProjectName);
-
-    // Supplier & Location
-    const supplierFull = [project.supplierName, project.supplierAddress].filter(Boolean).join('\n') || project.supplierName || rfiExtracted.supplierName || '';
-    docXml = this.setCellValueAfterLabel(docXml, 'Supplier:', supplierFull);
-    docXml = this.setCellValueAfterLabel(docXml, 'Vendor:', supplierFull);
-    docXml = this.setCellValueAfterLabel(docXml, 'Manufacturer:', supplierFull);
-    const effectiveLocation = inspection.location || project.supplierAddress || rfiExtracted.inspectionLocation || '';
-    docXml = this.setCellValueAfterLabel(docXml, 'Location:', effectiveLocation);
-    docXml = this.setCellValueAfterLabel(docXml, 'Place of Inspection:', effectiveLocation);
-
-    // Customer
-    if (project.customerName) {
-      docXml = this.setCellValueAfterLabel(docXml, 'Customer:', project.customerName);
-      docXml = this.setCellValueAfterLabel(docXml, 'Client:', project.customerName);
-      docXml = this.setCellValueAfterLabel(docXml, 'Customer Name:', project.customerName);
-      docXml = this.setCellValueAfterLabel(docXml, 'Client Name:', project.customerName);
-    }
-    if (project.customerAddress) {
-      docXml = this.setCellValueAfterLabel(docXml, 'Address:', project.customerAddress);
-    }
-
-    // Filter attended activities (or fall back to all inspection activities if none are graded yet)
-    let attendedActivities = (inspection.activities || []).filter((act: any) => {
-      const result = inspection.results?.find((r: any) => r.activityId === act.id);
-      const st = (act.status || '').toUpperCase();
-      return st === 'ACCEPTABLE' || st === 'ACCEPTED' || st === 'SATISFACTORY' ||
-             st === 'PASSED' || st === 'COMPLETED' || st === 'NOT_ACCEPTABLE' ||
-             st === 'ON_HOLD' || (result && result.status !== 'PENDING');
-    });
-    if (attendedActivities.length === 0 && (inspection.activities || []).length > 0) {
-      attendedActivities = inspection.activities || [];
-    }
-
     const isFlashReport = (tplName || '').toLowerCase().includes('flash') ||
       docXml.includes('Items Inspected / Activities / Results') ||
       docXml.includes('Flash Report No');
@@ -746,8 +1396,72 @@ export class ReportService {
     const isWoodTemplate = (tplName || '').toLowerCase().includes('p5') ||
       (tplName || '').toLowerCase().includes('wood') ||
       docXml.includes('P5-DBN') ||
-      docXml.includes('4.1- RESULTS OF TESTS AND INSPECTION') ||
-      docXml.includes('13- PHOTOS');
+      docXml.includes('RESULTS OF TESTS AND INSPECTION') ||
+      docXml.includes('13- PHOTOS') ||
+      docXml.includes('13. PHOTOS');
+
+    const isUnifiedIrFormat =
+      docXml.includes('ASK REPORT') ||
+      docXml.includes('ASK CONTRACT');
+
+    // === 2.1 PAGE 1 FORM FIELD UPDATES (Non-Wood / KTI & Custom Templates Only — avoids leaking into Wood NCR/Vendor rows) ===
+    const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
+    const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
+    const supplierJobs = listToRender.map((i: any) => i.jobNo).filter(Boolean).join(', ');
+    const effectiveLocation = inspection.location || project.supplierAddress || rfiExtracted.inspectionLocation || '';
+
+    if (!isWoodTemplate) {
+      // PO Number
+      docXml = this.setCellValueAfterLabel(docXml, 'P.O. No:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'PO No:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'P.O. No.:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'PO No.:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No.:', project.poNumber || '');
+
+      // Requisition & Report No
+      docXml = this.setCellValueAfterLabel(docXml, 'Requisition No:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Requisition No.:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Report No:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Report No.:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No.:', inspection.reportNumber || '');
+
+      // Dates
+      docXml = this.setCellValueAfterLabel(docXml, 'Date of Order:', rfiExtracted.orderDate || dateLong);
+      docXml = this.setCellValueAfterLabel(docXml, 'Date(s) of Visit(s):', dateStr);
+      docXml = this.setCellValueAfterLabel(docXml, 'Date of Visit:', dateStr);
+      docXml = this.setCellValueAfterLabel(docXml, 'Inspection Date:', dateStr);
+      docXml = this.setCellValueAfterLabel(docXml, 'Date of Previous Visit:', inspection.previousVisitDate ? new Date(inspection.previousVisitDate).toLocaleDateString('en-GB') : 'NA');
+      docXml = this.setCellValueAfterLabel(docXml, 'Date of Next Scheduled Visit:', inspection.nextVisitDate ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB') : 'NA');
+
+      // Supplier Job No & Project Name
+      docXml = this.setCellValueAfterLabel(docXml, 'Supplier Job No:', supplierJobs);
+      docXml = this.setCellValueAfterLabel(docXml, 'Job No:', supplierJobs);
+      docXml = this.setCellValueAfterLabel(docXml, 'Project Name:', effectiveProjectName);
+      docXml = this.setCellValueAfterLabel(docXml, 'Project:', effectiveProjectName);
+
+      // Supplier & Location
+      const supplierFull = [project.supplierName, project.supplierAddress].filter(Boolean).join('\n') || project.supplierName || rfiExtracted.supplierName || '';
+      docXml = this.setCellValueAfterLabel(docXml, 'Supplier:', supplierFull);
+      docXml = this.setCellValueAfterLabel(docXml, 'Vendor:', supplierFull);
+      docXml = this.setCellValueAfterLabel(docXml, 'Manufacturer:', supplierFull);
+      docXml = this.setCellValueAfterLabel(docXml, 'Location:', effectiveLocation);
+      docXml = this.setCellValueAfterLabel(docXml, 'Place of Inspection:', effectiveLocation);
+
+      // Customer
+      if (project.customerName) {
+        docXml = this.setCellValueAfterLabel(docXml, 'Customer:', project.customerName);
+        docXml = this.setCellValueAfterLabel(docXml, 'Client:', project.customerName);
+        docXml = this.setCellValueAfterLabel(docXml, 'Customer Name:', project.customerName);
+        docXml = this.setCellValueAfterLabel(docXml, 'Client Name:', project.customerName);
+      }
+      if (project.customerAddress) {
+        docXml = this.setCellValueAfterLabel(docXml, 'Address:', project.customerAddress);
+      }
+    }
+
+    // Filter attended activities (or fall back to all inspection activities if none are graded yet)
 
     // Resolve effective header values with fallback hierarchy (Inspection model -> Project model -> AI Extracted -> defaults)
     const effectiveNotificationNo = (inspection as any).notificationNo ||
@@ -788,9 +1502,13 @@ export class ReportService {
 
     const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted.inspectorName || '';
 
-    // Wood Template Table 1 Header Population
+    // Wood Template Table 1 / Unified Top Header Population
     if (isWoodTemplate) {
-      docXml = this.populateWoodTable1(docXml, inspection, project, dateStr, rfiExtracted, itpExtracted, attendedActivities);
+      if (isUnifiedIrFormat) {
+        docXml = this.populateWoodUnifiedHeader(docXml, inspection, project, dateStr, rfiExtracted, itpExtracted, attendedActivities);
+      } else {
+        docXml = this.populateWoodTable1(docXml, inspection, project, dateStr, rfiExtracted, itpExtracted, attendedActivities);
+      }
     }
 
     // Flash Report Table 1 & Table 2 Header Fields
@@ -910,30 +1628,34 @@ export class ReportService {
     // Update Materials/Items Inspected on Page 1 (lives inside the same cell in template)
     const matLabelIdx = this.findHeaderIndex(docXml, ['Materials/Items Inspected:', 'Materials/Items Inspected', 'Material Description:']);
     if (matLabelIdx !== -1) {
-      const tcStart = docXml.lastIndexOf('<w:tc', matLabelIdx);
-      const tcEnd = docXml.indexOf('</w:tc>', matLabelIdx) + 7;
-      if (tcStart !== -1 && tcEnd !== -1 && tcEnd > tcStart) {
+      const tcStart = this.findPrecedingTagStart(docXml, matLabelIdx, 'tc');
+      const tcClosePos = tcStart !== -1 ? this.findMatchingCellEnd(docXml, tcStart) : -1;
+      const tcEnd = tcClosePos !== -1 ? tcClosePos + 7 : -1;
+      if (tcStart !== -1 && tcEnd > tcStart) {
         const cellXml = docXml.substring(tcStart, tcEnd);
-        const p1Start = cellXml.indexOf('<w:p');
-        const p1End = cellXml.indexOf('</w:p>', p1Start) + 6;
-        if (p1Start !== -1 && p1End !== -1) {
+        const p1Start = cellXml.search(/<w:p[\s>]/);
+        const p1End = p1Start !== -1 ? cellXml.indexOf('</w:p>', p1Start) + 6 : -1;
+        if (p1Start !== -1 && p1End > p1Start) {
           const newMaterialP = `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(materialSummary)}</w:t></w:r></w:p>`;
           const updatedCell = cellXml.substring(0, p1End) + newMaterialP + '</w:tc>';
-          docXml = docXml.substring(0, tcStart) + updatedCell + docXml.substring(tcEnd);
+          const candidate = docXml.substring(0, tcStart) + updatedCell + docXml.substring(tcEnd);
+          if (this.hasBalancedWordStructure(candidate)) {
+            docXml = candidate;
+          }
         }
       }
     }
     docXml = this.setCellValueAfterLabel(docXml, 'RECOMMENDED ACTION:', inspection.recommendedAction || 'NA');
 
     // Yellow highlights: Inspector Name & Signature Date
-    docXml = docXml.replace(/<w:highlight w:val="yellow"\/>\s*<w:t>XXXXXXX<\/w:t>/g, `<w:t>${escapeXml(inspectorName)}</w:t>`);
-    docXml = docXml.replace(/<w:t>XXXXXXX<\/w:t>/g, `<w:t>${escapeXml(inspectorName)}</w:t>`);
-    docXml = docXml.replace(/<w:highlight w:val="yellow"\/>\s*<w:t>XXXXXXXX<\/w:t>/g, `<w:t>${escapeXml(dateLong)}</w:t>`);
-    docXml = docXml.replace(/<w:t>XXXXXXXX<\/w:t>/g, `<w:t>${escapeXml(dateLong)}</w:t>`);
+    docXml = docXml.replace(/<w:highlight w:val="yellow"\/>\s*<w:t>XXXXXXX<\/w:t>/g, () => `<w:t>${escapeXml(inspectorName)}</w:t>`);
+    docXml = docXml.replace(/<w:t>XXXXXXX<\/w:t>/g, () => `<w:t>${escapeXml(inspectorName)}</w:t>`);
+    docXml = docXml.replace(/<w:highlight w:val="yellow"\/>\s*<w:t>XXXXXXXX<\/w:t>/g, () => `<w:t>${escapeXml(dateLong)}</w:t>`);
+    docXml = docXml.replace(/<w:t>XXXXXXXX<\/w:t>/g, () => `<w:t>${escapeXml(dateLong)}</w:t>`);
 
     // Flash Report Inspector Name and Stamp/Sign
-    docXml = docXml.replace(/<w:t[^>]*>\s*Inspector Name:\s*<\/w:t>/g, `<w:t>Inspector Name: ${escapeXml(inspectorName)}</w:t>`);
-    docXml = docXml.replace(/<w:t>Inspector Name:<\/w:t>/g, `<w:t>Inspector Name: ${escapeXml(inspectorName)}</w:t>`);
+    docXml = docXml.replace(/<w:t[^>]*>\s*Inspector Name:\s*<\/w:t>/g, () => `<w:t>Inspector Name: ${escapeXml(inspectorName)}</w:t>`);
+    docXml = docXml.replace(/<w:t>Inspector Name:<\/w:t>/g, () => `<w:t>Inspector Name: ${escapeXml(inspectorName)}</w:t>`);
 
     // === 2.2 SUMMARY NARRATIVE (Page 1 / Table 3 for standard reports) ===
     if (!isFlashReport) {
@@ -1088,7 +1810,11 @@ export class ReportService {
       // Check appropriate CONCLUSIONS checkboxes based on inspection type, disposition, and activity/observation status
       const p5TblStart = this.findPrecedingTableStart(docXml, p5SummaryIdx);
       const p5TblEnd = p5TblStart !== -1 ? this.findMatchingTableEnd(docXml, p5TblStart) : -1;
-      const conclusionsBound = p5TblEnd !== -1 ? p5TblEnd : docXml.length;
+      const ncBoundIdx = docXml.indexOf('NON-CONFORMANCE', p5SummaryIdx);
+      const concSearchStart = Math.max(p5SummaryIdx, docXml.indexOf('CONCLUSION', p5SummaryIdx));
+      const conclusionsBound = ncBoundIdx !== -1 && ncBoundIdx > concSearchStart
+        ? ncBoundIdx
+        : (p5TblEnd > concSearchStart ? p5TblEnd : docXml.length);
 
       const dispLower = (inspection.disposition || '').toLowerCase();
       const hasNonAcceptable = attendedActivities.some((a: any) => {
@@ -1102,16 +1828,52 @@ export class ReportService {
         attendedActivities.some((a: any) => /release\s*note|before\s*shipment|final\s*inspection|final\s*release|dispatch|shipment/i.test(a.activityName || ''));
       const hasObservations = (inspection.observations || []).length > 0;
 
-      const checkRowBox = (targetText: string) => {
-        const idx = docXml.indexOf(targetText, p5SummaryIdx);
-        if (idx !== -1 && idx < conclusionsBound) {
-          const prevTr = docXml.lastIndexOf('<w:tr', idx);
-          const nextTr = docXml.indexOf('</w:tr>', idx);
-          const checkIdx = docXml.indexOf('<w:checkBox>', prevTr);
-          const checkEnd = docXml.indexOf('</w:checkBox>', checkIdx);
-          if (checkIdx !== -1 && checkEnd !== -1 && checkEnd < nextTr) {
-            const checkedXml = '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>';
-            docXml = docXml.substring(0, checkIdx) + checkedXml + docXml.substring(checkEnd + 13);
+      const checkRowBox = (targetText: string, afterText?: string) => {
+        let searchFrom = concSearchStart;
+        if (afterText) {
+          const afterIdx = docXml.indexOf(afterText, concSearchStart);
+          if (afterIdx !== -1 && afterIdx < conclusionsBound) {
+            searchFrom = afterIdx + afterText.length;
+          }
+        }
+        const idx = docXml.indexOf(targetText, searchFrom);
+        if (idx === -1 || idx >= conclusionsBound) return;
+
+        // 1. Word formField checkbox inside the same row (e.g. ( UPDATED ) P5-DBN)
+        const prevTr = docXml.lastIndexOf('<w:tr', idx);
+        const nextTr = docXml.indexOf('</w:tr>', idx);
+        const checkIdx = prevTr !== -1 ? docXml.indexOf('<w:checkBox>', prevTr) : -1;
+        const checkEnd = checkIdx !== -1 ? docXml.indexOf('</w:checkBox>', checkIdx) : -1;
+        if (checkIdx !== -1 && checkEnd !== -1 && nextTr !== -1 && checkEnd < nextTr) {
+          const checkedXml = '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>';
+          docXml = docXml.substring(0, checkIdx) + checkedXml + docXml.substring(checkEnd + 13);
+          return;
+        }
+
+        // 2. Wingdings symbol checkbox inside a standalone <w:p> paragraph (avoid matching <w:pPr>/<w:proofErr>)
+        let prevP = idx;
+        while (prevP >= 0) {
+          prevP = docXml.lastIndexOf('<w:p', prevP - 1);
+          if (prevP === -1) break;
+          const ch = docXml.charAt(prevP + 4);
+          if (ch === ' ' || ch === '>') break;
+        }
+        const symSearchStart = prevP !== -1 ? prevP : Math.max(concSearchStart, idx - 500);
+        const pSlice = docXml.substring(symSearchStart, idx);
+        if (pSlice.includes('w:char="F06F"')) {
+          const symPos = pSlice.lastIndexOf('w:char="F06F"');
+          docXml = docXml.substring(0, symSearchStart + symPos) + 'w:char="F0FE"' + docXml.substring(symSearchStart + symPos + 'w:char="F06F"'.length);
+          return;
+        }
+
+        // 3. Empty square left cell inside ARE RELEASED / ARE NOT RELEASED 2-col mini-table (IR_format.doc)
+        if (prevTr !== -1 && nextTr !== -1) {
+          const rowSlice = docXml.substring(prevTr, nextTr);
+          const tcs = [...rowSlice.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)];
+          if (tcs.length >= 2 && /w:w="284"/.test(tcs[0][0])) {
+            const updatedBox = this.fillCellPreservingStyle(tcs[0][0], 'X')
+              .replace('<w:pPr>', '<w:pPr><w:jc w:val="center"/>');
+            docXml = docXml.substring(0, prevTr) + rowSlice.replace(tcs[0][0], () => updatedBox) + docXml.substring(nextTr);
           }
         }
       };
@@ -1124,11 +1886,11 @@ export class ReportService {
       } else {
         checkRowBox('ARE RELEASED');
         if (isFinalInspection) {
-          checkRowBox('shipment.');
+          checkRowBox('shipment');
         } else if (hasObservations) {
           checkRowBox('subject to completion of the works listed in sect. 8');
         } else {
-          checkRowBox('further fabrication stages.');
+          checkRowBox('further fabrication stages', 'listed in sect. 8');
         }
       }
     }
@@ -1204,7 +1966,7 @@ export class ReportService {
         }
       }
 
-      // === 2.6 5-COLUMN MATERIALS OFFERED TABLE (Table 6) ===
+      // === 2.6 5-COLUMN MATERIALS OFFERED TABLE (Strictly clone template rows to preserve format!) ===
       const fiveColIdx = this.findHeaderIndex(docXml, [
         'Tag Number /  Material Code',
         'Tag Number / Material Code',
@@ -1212,15 +1974,48 @@ export class ReportService {
         'ITP Step No'
       ]);
       if (fiveColIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', fiveColIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          const materialRows = this.buildFiveColumnMaterialRowsXml(inspection.items || [], undefined, inspection);
-          docXml = docXml.substring(0, headerTrEnd) + materialRows + docXml.substring(innerTableEnd);
+        const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
+        const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
+        const clauseNums = Array.from(new Set(
+          (attendedActivities.length > 0 ? attendedActivities : (inspection.activities || [])).map((a: any) => {
+            const raw = (a.clauseNumber || '').trim();
+            return raw ? raw.replace(/^sl\s*(?:no\.?)?\s*/i, '').replace(/^clause\s*/i, '').replace(/^itp\s*/i, '').trim() : '';
+          }).filter(Boolean)
+        ));
+        const fallbackStep = clauseNums.length > 0 ? `ITP SL. NO. ${clauseNums.join(', ')}` : '';
+        const matDataRows: string[][] = listToRender.map((item: any, idx: number) => {
+          const itemNo = item.poItemNo || String(idx + 1);
+          const tag = item.tagNumber || item.materialCode || '';
+          const desc = item.itemName || item.itemDescription || '';
+          const qty = String(item.presentedQty || item.orderedQty || 1);
+          let itemStep = item.itpStep;
+          if (!itemStep || /visual\s*(?:and|&)?\s*dimension/i.test(itemStep)) {
+            if (item.results && item.results.length > 0) {
+              const cls = (item.results as any[]).map((r: any) => r.activity?.clauseNumber).filter(Boolean).map((c: string) => c.replace(/^sl\s*(?:no\.?)?\s*/i, '').replace(/^clause\s*/i, '').trim());
+              if (cls.length > 0) itemStep = `ITP SL. NO. ${Array.from(new Set(cls)).join(', ')}`;
+            }
+          }
+          const finalStep = (itemStep && !/visual\s*(?:and|&)?\s*dimension/i.test(itemStep))
+            ? (itemStep.startsWith('ITP') || itemStep.startsWith('Clause') ? itemStep : `ITP SL. NO. ${itemStep}`)
+            : fallbackStep;
+          return [String(itemNo), String(tag), String(desc), qty, finalStep];
+        });
+        if (isWoodTemplate) {
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, fiveColIdx, matDataRows, {
+            minDataRows: 1,
+            stopAtRowRegex: /P\.O\.\s*ITEMS\s*NOTIFIED|REPORT\s*SUMMARY/i,
+          });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', fiveColIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const materialRows = this.buildFiveColumnMaterialRowsXml(inspection.items || [], undefined, inspection);
+            docXml = docXml.substring(0, headerTrEnd) + materialRows + docXml.substring(innerTableEnd);
+          }
         }
       }
 
-      // === 2.7 APPLICABLE STANDARDS TABLE (Table 4) ===
+      // === 2.7 APPLICABLE STANDARDS TABLE (Table 4 / Section 3 — Clone template rows verbatim!) ===
       const standardsIdx = this.findHeaderIndex(docXml, [
         'Revision (Date)',
         'APPLICABLE STANDARDS',
@@ -1228,45 +2023,63 @@ export class ReportService {
         'REFERENCE STANDARDS'
       ]);
       if (standardsIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', standardsIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          let stdList: any[] = [];
-          if ((inspection as any).applicableStandards) {
-            try {
-              const parsed = typeof (inspection as any).applicableStandards === 'string'
-                ? JSON.parse((inspection as any).applicableStandards)
-                : (inspection as any).applicableStandards;
-              if (Array.isArray(parsed) && parsed.length > 0) stdList = parsed;
-            } catch {}
+        let stdList: any[] = [];
+        if ((inspection as any).applicableStandards) {
+          try {
+            const parsed = typeof (inspection as any).applicableStandards === 'string'
+              ? JSON.parse((inspection as any).applicableStandards)
+              : (inspection as any).applicableStandards;
+            if (Array.isArray(parsed) && parsed.length > 0) stdList = parsed;
+          } catch {}
+        }
+        if (stdList.length === 0 && itpExtracted.standards && Array.isArray(itpExtracted.standards) && itpExtracted.standards.length > 0) {
+          stdList = itpExtracted.standards.filter((s: any) => !/^ASME\s+(?:Authorized|AI)$/i.test(String(typeof s === 'string' ? s : (s?.docNo || s?.code || '')).trim()));
+        }
+        if (stdList.length === 0 && itpExtracted.applicableDocuments && Array.isArray(itpExtracted.applicableDocuments)) {
+          stdList = itpExtracted.applicableDocuments.filter((d: any) => {
+            const str = typeof d === 'string' ? d : (d.docNo || d.code || '');
+            return /ASME|API|ISO|ASTM|MSS|NACE|BS|EN/i.test(str) && !/^ASME\s+(?:Authorized|AI)$/i.test(str.trim());
+          });
+        }
+        if (stdList.length === 0) {
+          stdList = (inspection as any).standards || (project as any).standards || [];
+        }
+        if (isWoodTemplate) {
+          const stdRowsData = stdList.map((s: any) => typeof s === 'string'
+            ? [s, '', '']
+            : [String(s.docNo || s.code || ''), String(s.rev || s.revision || ''), String(s.description || '')]
+          );
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, standardsIdx, stdRowsData, { minDataRows: 2 });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', standardsIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const standardsRows = this.buildStandardsRowsXml(stdList);
+            docXml = docXml.substring(0, headerTrEnd) + standardsRows + docXml.substring(innerTableEnd);
           }
-          if (stdList.length === 0 && itpExtracted.standards && Array.isArray(itpExtracted.standards) && itpExtracted.standards.length > 0) {
-            stdList = itpExtracted.standards;
-          }
-          if (stdList.length === 0 && itpExtracted.applicableDocuments && Array.isArray(itpExtracted.applicableDocuments)) {
-            stdList = itpExtracted.applicableDocuments.filter((d: any) => {
-              const str = typeof d === 'string' ? d : (d.docNo || d.code || '');
-              return /ASME|API|ISO|ASTM|MSS|NACE|BS|EN/i.test(str);
-            });
-          }
-          if (stdList.length === 0) {
-            stdList = (inspection as any).standards || (project as any).standards || [];
-          }
-          const standardsRows = this.buildStandardsRowsXml(stdList);
-          docXml = docXml.substring(0, headerTrEnd) + standardsRows + docXml.substring(innerTableEnd);
         }
       }
 
-      // === 2.8 APPLICABLE DRAWINGS TABLE (Table 5) ===
+      // === 2.8 APPLICABLE DRAWINGS / VENDOR DOCUMENTS TABLE (Section 3.1 — Clone template rows verbatim!) ===
       const drawingsIdx = this.findHeaderIndex(docXml, [
         'Approval Status (NMDC)',
         'Approval Status (Company)',
         'Approval Status'
       ]);
       if (drawingsIdx !== -1) {
+        let headerTrStart = drawingsIdx;
+        while (headerTrStart >= 0) {
+          headerTrStart = docXml.lastIndexOf('<w:tr', headerTrStart - 1);
+          if (headerTrStart === -1) break;
+          const ch = docXml.charAt(headerTrStart + 5);
+          if (ch === ' ' || ch === '>') break;
+        }
         const headerTrEnd = docXml.indexOf('</w:tr>', drawingsIdx) + 7;
         const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+        if (headerTrStart !== -1 && headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+          const headerRowXml = docXml.substring(headerTrStart, headerTrEnd);
+          const colCount = (headerRowXml.match(/<w:tc[\s>]/g) || []).length;
+          const isFourCol = colCount === 4;
           let dwgList: any[] = [];
           if ((inspection as any).applicableDrawings) {
             try {
@@ -1279,70 +2092,116 @@ export class ReportService {
           if (dwgList.length === 0 && itpExtracted.drawings && Array.isArray(itpExtracted.drawings) && itpExtracted.drawings.length > 0) {
             dwgList = itpExtracted.drawings;
           }
+          if (dwgList.length === 0 && Array.isArray(rfiExtracted.applicableDocuments) && rfiExtracted.applicableDocuments.length > 0) {
+            dwgList = rfiExtracted.applicableDocuments;
+          }
           if (dwgList.length === 0) {
             dwgList = (inspection as any).drawings || (project as any).drawings || [];
           }
-          const drawingsRows = this.buildDrawingsRowsXml(dwgList, itpNo, itpRev);
-          docXml = docXml.substring(0, headerTrEnd) + drawingsRows + docXml.substring(innerTableEnd);
+          if (isWoodTemplate) {
+            const effList = dwgList.length > 0 ? dwgList : (itpNo ? [{ docNo: itpNo, revision: itpRev || '', approvalStatus: 'Code-2', description: 'ITP' }] : []);
+            const dwgRowsData = effList.map((d: any) => typeof d === 'string'
+              ? (isFourCol ? [d, '', '', ''] : [d, '', '', '', ''])
+              : (isFourCol
+                ? [String(d.docNo || d.no || ''), String(d.rev || d.revision || ''), String(d.approvalStatus || [d.statusNmdc, d.statusCompany].filter(Boolean).join(' / ') || ''), String(d.description || d.title || '')]
+                : [String(d.docNo || d.no || ''), String(d.rev || d.revision || ''), String(d.statusNmdc || d.approvalStatus || ''), String(d.statusCompany || d.approvalStatus || ''), String(d.description || d.title || '')])
+            );
+            docXml = this.replaceTableDataRowsPreservingTemplate(docXml, drawingsIdx, dwgRowsData, { minDataRows: 2 });
+          } else {
+            const drawingsRows = this.buildDrawingsRowsXml(dwgList, itpNo, itpRev, isFourCol);
+            docXml = docXml.substring(0, headerTrEnd) + drawingsRows + docXml.substring(innerTableEnd);
+          }
         }
       }
 
-      // === 2.9 ITP STAGES & RESULTS TABLE (Table 8) ===
-      // Autofill from accepted inspection activities and ITP clauses so summary table is never blank
+      // === 2.9 ITP STAGES & RESULTS TABLE (Section 4 — Clone template rows verbatim!) ===
       const itpStageIdx = this.findHeaderIndex(docXml, [
         'ITP No. with Rev.',
         'ITP No. with Rev'
       ]);
       if (itpStageIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', itpStageIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          let stageList: any[] = [];
-          if ((inspection as any).stages && Array.isArray((inspection as any).stages) && (inspection as any).stages.length > 0) {
-            stageList = (inspection as any).stages;
-          } else if (attendedActivities.length > 0) {
-            stageList = attendedActivities.map((act: any) => {
-              const result = inspection.results?.find((r: any) => r.activityId === act.id);
-              const resultText = result?.remarks || (act.status === 'ACCEPTABLE' || !act.status ? 'Acceptable' : act.status);
-              return {
-                itpRef: itpFullRef,
-                stage: act.clauseNumber || '',
-                description: act.activityName || '',
-                results: resultText,
-              };
-            });
+        let stageList: any[] = [];
+        if ((inspection as any).stages && Array.isArray((inspection as any).stages) && (inspection as any).stages.length > 0) {
+          stageList = (inspection as any).stages;
+        } else if (attendedActivities.length > 0) {
+          stageList = attendedActivities.map((act: any) => {
+            const matched = (inspection.results || []).filter((r: any) => r.activityId === act.id);
+            const resultText = matched.length > 0
+              ? (matched.length === 1 ? (matched[0]?.remarks || 'Acceptable') : `Acceptable (${matched.length} test reports verified; see Sect. 4.1)`)
+              : (act.status === 'ACCEPTABLE' || !act.status ? 'Acceptable' : act.status);
+            return {
+              itpRef: itpFullRef,
+              stage: act.clauseNumber || '',
+              description: act.activityName || '',
+              results: resultText,
+            };
+          });
+        }
+        if (isWoodTemplate) {
+          const stageRowsData = (stageList.length > 0 ? stageList : (itpFullRef ? [{ itpRef: itpFullRef, stage: '', description: '', results: '' }] : []))
+            .map((st: any) => typeof st === 'string'
+              ? [itpFullRef, '', st, 'Acceptable']
+              : [String(st.itpRef || itpFullRef || ''), String(st.stage || ''), String(st.description || ''), String(st.results || '')]
+            );
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, itpStageIdx, stageRowsData, { minDataRows: 2 });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', itpStageIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const itpStageRows = this.buildItpStageRowsXml(itpFullRef, stageList);
+            docXml = docXml.substring(0, headerTrEnd) + itpStageRows + docXml.substring(innerTableEnd);
           }
-          const itpStageRows = this.buildItpStageRowsXml(itpFullRef, stageList);
-          docXml = docXml.substring(0, headerTrEnd) + itpStageRows + docXml.substring(innerTableEnd);
         }
       }
 
-      // === 2.10 3-COLUMN MEASURING AND TEST EQUIPMENT TABLE (Table 11) ===
+      // === 2.10 3-COLUMN MEASURING AND TEST EQUIPMENT TABLE (Section 6 — Clone template rows verbatim!) ===
       const threeColInstIdx = this.findHeaderIndex(docXml, [
         'Calibration Due Date',
         'Calibration Due'
       ]);
       if (threeColInstIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', threeColInstIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          const instList = inspection.instruments || [];
-          const instRows = this.buildThreeColInstrumentRowsXml(instList);
-          docXml = docXml.substring(0, headerTrEnd) + instRows + docXml.substring(innerTableEnd);
+        const instList = inspection.instruments || [];
+        if (isWoodTemplate) {
+          const instRowsData = (instList.length > 0 ? instList : []).map((inst: any) => {
+            const idVal = inst.serialNumber || inst.identificationNo || inst.instrumentName || inst.name || '';
+            const descParts = [
+              inst.instrumentName || inst.name || '',
+              inst.description && inst.description !== inst.serialNumber ? inst.description : '',
+              inst.certificateNo ? `Cert: ${inst.certificateNo}` : '',
+            ].filter(Boolean);
+            let due = '';
+            if (inst.expiryDate) {
+              const d = new Date(inst.expiryDate);
+              due = !isNaN(d.getTime())
+                ? `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`
+                : String(inst.expiryDate);
+            } else {
+              due = inst.calibrationDue || 'NA';
+            }
+            return [String(idVal), descParts.join(' - ') || 'Calibrated Instrument', due];
+          });
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, threeColInstIdx, instRowsData, { minDataRows: 1 });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', threeColInstIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const instRows = this.buildThreeColInstrumentRowsXml(instList);
+            docXml = docXml.substring(0, headerTrEnd) + instRows + docXml.substring(innerTableEnd);
+          }
         }
       }
 
-      // === 2.11 RESULTS OF TESTS AND INSPECTION & CERTIFICATION REVIEWED (Table 11) ===
+      // === 2.11 RESULTS OF TESTS AND INSPECTION & CERTIFICATION REVIEWED (Boxed Table OR Standalone Paragraphs) ===
       let t11Start = -1;
       let t11End = -1;
-      let searchPos = 0;
+      let searchPos = Math.max(0, docXml.indexOf('APPLICABLE VENDOR DOCUMENTS'));
       while ((searchPos = docXml.indexOf('RESULTS OF TESTS', searchPos)) !== -1) {
         const tblStart = this.findPrecedingTableStart(docXml, searchPos);
         if (tblStart !== -1) {
           const tblEnd = this.findMatchingTableEnd(docXml, tblStart);
           if (tblEnd !== -1 && tblEnd > searchPos) {
             const tblXml = docXml.substring(tblStart, tblEnd);
-            if (tblXml.includes('4.1') && tblXml.includes('CERTIFICATION REVIEWED')) {
+            if (tblXml.includes('4.1') && tblXml.includes('CERTIFICATION REVIEWED') && this.extractDirectChildRows(tblXml).length <= 8) {
               t11Start = tblStart;
               t11End = tblEnd;
               break;
@@ -1354,17 +2213,98 @@ export class ReportService {
 
       if (t11Start !== -1 && t11End !== -1) {
         const tblXml = docXml.substring(t11Start, t11End);
-        const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+        const rows = this.extractDirectChildRows(tblXml);
         if (rows.length >= 4) {
-          const row0 = rows[0];
-          const row2 = rows[2];
-          const newRow1 = this.buildTestResultsRowXml(attendedActivities, inspection.items || [], inspection.results || []);
-          const newRow3 = this.buildCertificationReviewedRowXml((inspection as any).certificationNotes, inspection);
+          const testParasXml = this.buildTestResultsParagraphsXml(attendedActivities, inspection.items || [], inspection.results || []);
+          const certParasXml = this.buildCertificationReviewedParagraphsXml((inspection as any).certificationNotes, inspection);
+          const updatedRow1 = this.replaceCellParagraphsPreservingTcPr(rows[1].xml, testParasXml);
+          const updatedRow3 = this.replaceCellParagraphsPreservingTcPr(rows[3].xml, certParasXml);
+          const newTblXml =
+            tblXml.substring(0, rows[1].start) +
+            updatedRow1 +
+            tblXml.substring(rows[1].end, rows[3].start) +
+            updatedRow3 +
+            tblXml.substring(rows[3].end);
+          docXml = docXml.substring(0, t11Start) + newTblXml + docXml.substring(t11End);
+        }
+      } else if (isWoodTemplate) {
+        // Standalone paragraph sections in official IR_format.doc (P5-DBN-IR-Format.docx)
+        // Start scanning AFTER Section 3.1 ("APPLICABLE VENDOR DOCUMENTS") to skip Page 1 REPORT CHECK LIST!
+        const sec4MinIdx = Math.max(0, docXml.indexOf('APPLICABLE VENDOR DOCUMENTS'));
+        const testParasXml = this.buildTestResultsParagraphsXml(attendedActivities, inspection.items || [], inspection.results || []);
+        const certParasXml = this.buildCertificationReviewedParagraphsXml((inspection as any).certificationNotes, inspection);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /RESULTS\s+OF\s+TESTS\s+AND\s+INSPECTION/i, /CERTIFICATION\s+REVIEWED/i, testParasXml, sec4MinIdx);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /CERTIFICATION\s+REVIEWED/i, /MEASURING\s*&(?:amp;)?/i, certParasXml, sec4MinIdx);
+      }
 
-          const row0Start = tblXml.indexOf(row0);
-          const tablePrefix = tblXml.substring(0, row0Start);
-          const newTable11 = `${tablePrefix}${row0}${newRow1}${row2}${newRow3}</w:tbl>`;
-          docXml = docXml.substring(0, t11Start) + newTable11 + docXml.substring(t11End);
+      // === 2.12 WOOD P5-DBN BOTTOM SECTIONS: 9-TPI, 10-ATTACHMENTS, 11-DELIVERY, 12-HSSE, MAN-HOURS ===
+      const docNames = Array.from(new Set(
+        ((inspection as any).attachmentsList || (inspection as any).documents || [])
+          .filter((d: any) => d?.documentType !== 'INSPECTION_REPORT')
+          .map((d: any) => (typeof d === 'string' ? d : (d.title || d.originalFilename || ''))?.trim())
+          .filter(Boolean)
+      ));
+      const attText = docNames.length > 0
+        ? docNames.map((n, i) => `${i + 1}. ${n}`).join('; ')
+        : '1. Endorsed Inspection Notification (RFI/NOI); 2. Witnessed Test Reports / Calibration Certificates; 3. Inspection Photographs (Section 13).';
+      const hsseText = (inspection as any).hsseNotes ||
+        'Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; hydrostatic test barricade and safe pressure-testing exclusion zone verified with zero HSSE incidents.';
+
+      const attHeaderIdx = this.findHeaderIndex(docXml, ['10- ATTACHMENTS', '10-ATTACHMENTS']);
+      if (attHeaderIdx !== -1) {
+        const attTblStart = this.findPrecedingTableStart(docXml, attHeaderIdx);
+        const attTblEnd = attTblStart !== -1 ? this.findMatchingTableEnd(docXml, attTblStart) : -1;
+        if (attTblStart !== -1 && attTblEnd !== -1) {
+          const tblXml = docXml.substring(attTblStart, attTblEnd);
+          const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+          if (rows.length >= 2) {
+            const updatedRow1 = this.fillCellParagraph(rows[1], attText, 0, false);
+            docXml = docXml.substring(0, attTblStart) + tblXml.replace(rows[1], () => updatedRow1) + docXml.substring(attTblEnd);
+          }
+        }
+      } else if (isUnifiedIrFormat) {
+        const sec9MinIdx = Math.max(0, docXml.indexOf('OUTSTANDING MATTERS'), docXml.indexOf('AREAS OF CRITICAL CONCERN'));
+        const tpiPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml((inspection as any).tpiAuthority || 'NA (Inspected by Wood / OCA Global TPI)')}</w:t></w:r></w:p>`;
+        const attPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(attText)}</w:t></w:r></w:p>`;
+        const hssePara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(hsseText)}</w:t></w:r></w:p>`;
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /T\.P\.I\.\s+OR\s+STATUTORY/i, /ATTACHMENTS/i, tpiPara, sec9MinIdx);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /signed\s+ITP,\s*etc\.\)/i, /PRESENT\s+DELIVERY/i, attPara, sec9MinIdx);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /HEALTH,\s*SAFETY,\s*SECURITY/i, /PHOTOS/i, hssePara, sec9MinIdx);
+      }
+
+      const hsseLastIdx = docXml.lastIndexOf('HEALTH, SAFETY, SECURITY AND ENVIRONMENTAL (HSSE) TOPICS');
+      const hsseIdx = hsseLastIdx > docXml.length * 0.30
+        ? hsseLastIdx
+        : this.findHeaderIndex(docXml, ['HEALTH, SAFETY, SECURITY AND ENVIRONMENTAL (HSSE) TOPICS']);
+      if (hsseIdx !== -1 && !isUnifiedIrFormat) {
+        const hTblStart = this.findPrecedingTableStart(docXml, hsseIdx);
+        const hTblEnd = hTblStart !== -1 ? this.findMatchingTableEnd(docXml, hTblStart) : -1;
+        if (hTblStart !== -1 && hTblEnd !== -1) {
+          const tblXml = docXml.substring(hTblStart, hTblEnd);
+          const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+          if (rows.length >= 2) {
+            const updatedRow1 = this.fillCellParagraph(rows[1], hsseText, 0, false);
+            docXml = docXml.substring(0, hTblStart) + tblXml.replace(rows[1], () => updatedRow1) + docXml.substring(hTblEnd);
+          }
+        }
+      }
+
+      const mhIdx = docXml.indexOf('MAN-HOURS');
+      if (mhIdx !== -1) {
+        const mTblStart = this.findPrecedingTableStart(docXml, mhIdx);
+        const mTblEnd = mTblStart !== -1 ? this.findMatchingTableEnd(docXml, mTblStart) : -1;
+        if (mTblStart !== -1 && mTblEnd !== -1) {
+          const tblXml = docXml.substring(mTblStart, mTblEnd);
+          const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+          if (rows.length >= 2) {
+            const cells = [...rows[1].matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+            const hoursVal = (inspection as any).durationHours ? String((inspection as any).durationHours) : '8';
+            if (cells.length >= 2) {
+              const newCell1 = this.fillCellParagraph(cells[1], `${hoursVal} HRS`, 0, true);
+              const updatedRow1 = rows[1].replace(cells[1], () => newCell1);
+              docXml = docXml.substring(0, mTblStart) + tblXml.replace(rows[1], () => updatedRow1) + docXml.substring(mTblEnd);
+            }
+          }
         }
       }
     }
@@ -1525,11 +2465,26 @@ export class ReportService {
     } else {
       const flashAttIdx = this.findHeaderIndex(docXml, ['Attendee Name', 'Organization  Name', 'Organization Name', 'Contact Details']);
       if (flashAttIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', flashAttIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          const attendeeRows = this.buildFlashAttendeesXml(inspection.attendees || [], inspection.inspector, project);
-          docXml = docXml.substring(0, headerTrEnd) + attendeeRows + docXml.substring(innerTableEnd);
+        if (isWoodTemplate) {
+          const attRowsData = (inspection.attendees || []).map((a: any) => {
+            const nameVal = String(a.name || a.fullName || '');
+            const titleVal = String(a.title || a.roleTitle || '');
+            const compVal = String(a.company || a.companyName || '');
+            const org = compVal ? (a.representedOrg ? `${compVal} (OBO ${a.representedOrg})` : compVal) : String(a.representedOrg || '');
+            const contact = [a.email, a.phone].filter(Boolean).join(' / ') || 'NA';
+            return [nameVal, titleVal, org, contact];
+          });
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, flashAttIdx, attRowsData, {
+            minDataRows: 2,
+            stopAtRowRegex: /MATERIAL\s+READY\s+FOR\s+TEST/i,
+          });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', flashAttIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const attendeeRows = this.buildFlashAttendeesXml(inspection.attendees || [], inspection.inspector, project);
+            docXml = docXml.substring(0, headerTrEnd) + attendeeRows + docXml.substring(innerTableEnd);
+          }
         }
       } else {
         const attendeeHeaderIdx = this.findHeaderIndex(docXml, ['COMPANY REPRESENTED', 'PERSONS ATTENDING', 'ATTENDEES', 'ATTENDANCE LIST']);
@@ -1580,23 +2535,23 @@ export class ReportService {
       'ATTACHMENT: PHOTOS',
       'PHOTO',
       'PICTURES',
-      'ATTACHMENTS',
     ];
 
     let photoHeaderIdx = -1;
     for (const h of possiblePhotoHeaders) {
       let idx = this.findHeaderIndex(docXml, [h]);
       if (idx !== -1) {
-        // If this match is in the early part (< 35%) of the document (e.g. Table of Contents) and there's another occurrence later, use the later one
-        if (idx < docXml.length * 0.35) {
+        // Ignore matches inside Page 1 Table-of-Contents / Report Checklist (< 30% of doc) if a later section exists
+        if (idx < docXml.length * 0.30) {
           const laterIdx = docXml.lastIndexOf(h);
-          if (laterIdx > docXml.length * 0.35) {
+          if (laterIdx > docXml.length * 0.30) {
             idx = laterIdx;
+          } else {
+            continue;
           }
         }
-        if (photoHeaderIdx === -1 || idx < photoHeaderIdx) {
-          photoHeaderIdx = idx;
-        }
+        photoHeaderIdx = idx;
+        break;
       }
     }
 
@@ -1624,15 +2579,25 @@ export class ReportService {
         }
       }
 
-      const photoResult = await this.embedUploadedPhotos(zip, photos);
-
-      if (isInsideTable && !isBannerTable) {
-        // Multi-row table (e.g. Table 13 in master-template): Keep Row 0 and replace rows 1..N
-        const row0End = docXml.indexOf('</w:tr>', photoHeaderIdx) + 7;
-        if (row0End > photoHeaderIdx && row0End < tblEnd) {
-          docXml = docXml.substring(0, row0End) + photoResult.rowsXml + docXml.substring(tblEnd - 8);
+      // For standalone Wood sections (`isUnifiedIrFormat`), when there are 0 photos preserve the template's empty 2x2 photo box untouched
+      if (isWoodTemplate && photos.length === 0 && !isInsideTable) {
+        // Leave original 13. PHOTOS grid untouched without disturbing MAN-HOURS below it
+      } else if (isInsideTable && !isBannerTable) {
+        // Multi-row table (e.g. Table 13 in master-template): use direct child rows so nested tables never misalign </w:tr>
+        const photoResult = await this.embedUploadedPhotos(zip, photos);
+        const tblXml = docXml.substring(tblStart, tblEnd);
+        const directRows = this.extractDirectChildRows(tblXml);
+        const relPhotoIdx = photoHeaderIdx - tblStart;
+        const hdrRowIdx = directRows.findIndex(r => relPhotoIdx >= r.start && relPhotoIdx < r.end);
+        const absRow0End = hdrRowIdx !== -1 ? tblStart + directRows[hdrRowIdx].end : (docXml.indexOf('</w:tr>', photoHeaderIdx) + 7);
+        const removedSlice = absRow0End > photoHeaderIdx && absRow0End <= tblEnd - 8
+          ? docXml.substring(absRow0End, tblEnd - 8)
+          : '';
+        if (absRow0End > photoHeaderIdx && absRow0End <= tblEnd - 8 && this.hasBalancedWordStructure(removedSlice)) {
+          docXml = docXml.substring(0, absRow0End) + photoResult.rowsXml + docXml.substring(tblEnd - 8);
         }
       } else {
+        const photoResult = await this.embedUploadedPhotos(zip, photos);
         // Standalone photo section (after a 1-row banner table or after a paragraph header like in 03 Appendix03)
         let replaceStart = -1;
         if (isBannerTable) {
@@ -1643,8 +2608,14 @@ export class ReportService {
           replaceStart = pEnd !== -1 ? pEnd + 6 : photoHeaderIdx;
         }
 
+        // If replaceStart sits inside an enclosing table cell (e.g. 1-row banner table nested inside an outer cell),
+        // clamp replaceEnd strictly inside that cell's closing </w:tc>.
+        const enclosingTcStart = this.findPrecedingTagStart(docXml, replaceStart, 'tc');
+        const enclosingTcEnd = enclosingTcStart !== -1 ? this.findMatchingCellEnd(docXml, enclosingTcStart) : -1;
+
         // Determine where photo content ends: look for subsequent major section markers
         const nextMarkers = [
+          'MAN-HOURS',
           'Inspection results',
           'KTI Middle East Inspector',
           'Inspector Name',
@@ -1659,9 +2630,16 @@ export class ReportService {
           const markerIdx = docXml.indexOf(marker, replaceStart);
           if (markerIdx !== -1) {
             const markerTblStart = this.findPrecedingTableStart(docXml, markerIdx);
+            let pOpen = markerIdx;
+            while (pOpen >= 0) {
+              pOpen = docXml.lastIndexOf('<w:p', pOpen - 1);
+              if (pOpen === -1) break;
+              const ch = docXml.charAt(pOpen + 4);
+              if (ch === ' ' || ch === '>') break;
+            }
             const candidateStart = (markerTblStart !== -1 && markerTblStart >= replaceStart)
               ? markerTblStart
-              : docXml.lastIndexOf('<w:p', markerIdx);
+              : pOpen;
             if (candidateStart !== -1 && candidateStart >= replaceStart) {
               if (nextSectionStart === -1 || candidateStart < nextSectionStart) {
                 nextSectionStart = candidateStart;
@@ -1670,8 +2648,11 @@ export class ReportService {
           }
         }
 
-        // If no subsequent section marker is found, replace up to the document's final <w:sectPr or </w:body>
+        // If no subsequent section marker is found, replace up to enclosing cell end (if any), final <w:sectPr, or </w:body>
         let replaceEnd = nextSectionStart;
+        if (enclosingTcEnd !== -1 && enclosingTcEnd >= replaceStart && (replaceEnd === -1 || replaceEnd > enclosingTcEnd)) {
+          replaceEnd = enclosingTcEnd;
+        }
         if (replaceEnd === -1) {
           const lastSectPr = docXml.lastIndexOf('<w:sectPr');
           if (lastSectPr > replaceStart) {
@@ -1682,8 +2663,13 @@ export class ReportService {
           }
         }
 
-        // Replace the entire photo section (removes ALL sample photo tables/drawings)
-        docXml = docXml.substring(0, replaceStart) + photoResult.tableXml + docXml.substring(replaceEnd);
+        // Replace only if the removed slice is structurally balanced (never leave an unclosed <w:tc>/<w:tr>/<w:tbl>)
+        if (replaceStart !== -1 && replaceEnd >= replaceStart) {
+          const removedSlice = docXml.substring(replaceStart, replaceEnd);
+          if (this.hasBalancedWordStructure(removedSlice)) {
+            docXml = docXml.substring(0, replaceStart) + photoResult.tableXml + docXml.substring(replaceEnd);
+          }
+        }
       }
 
       // Ensure DrawingML namespaces are present on <w:document>
@@ -1707,18 +2693,49 @@ export class ReportService {
       }
     }
 
-    // KTI Results & Signature (Table 9)
-    const ktiResultsIdx = this.findHeaderIndex(docXml, ['Inspection results', 'KTI Middle East Inspector']);
-    if (ktiResultsIdx !== -1) {
-      docXml = this.setCellValueAfterLabel(docXml, 'Name', inspectorName);
-      docXml = this.setCellValueAfterLabel(docXml, 'Date', dateStr);
+    // Strip Wood template author instruction note tables ("REPORTING - GUIDELINES", "INSPECTION GUIDELINE TO TPI INSPECTOR" -> "#This is just guildline")
+    if (isWoodTemplate) {
+      for (const marker of ['REPORTING - GUIDELINES', 'INSPECTION GUIDELINE TO TPI INSPECTOR']) {
+        const gIdx = docXml.indexOf(marker);
+        if (gIdx !== -1) {
+          const gTblStart = this.findPrecedingTableStart(docXml, gIdx);
+          const gTblEnd = gTblStart !== -1 ? this.findMatchingTableEnd(docXml, gTblStart) : -1;
+          if (gTblStart !== -1 && gTblEnd !== -1) {
+            const gBlock = docXml.substring(gTblStart, gTblEnd);
+            if (gBlock.includes('guildline') || gBlock.includes('REPORTING - GUIDELINES') || gBlock.includes('INSPECTION GUIDELINE TO TPI INSPECTOR')) {
+              // Also remove immediately preceding trailing empty/page-break paragraphs so no blank last page remains
+              let trimStart = gTblStart;
+              const prefix = docXml.substring(Math.max(0, gTblStart - 600), gTblStart);
+              const trailingEmptyParas = prefix.match(/(?:<w:p\b[^>]*>(?:(?!(?:<w:t\b|<w:drawing\b|<w:pict\b|<\/w:p>))[\s\S])*?<\/w:p>\s*)+$/);
+              if (trailingEmptyParas && /<w:br\s+w:type="page"/.test(trailingEmptyParas[0])) {
+                trimStart -= trailingEmptyParas[0].length;
+              }
+              docXml = docXml.substring(0, trimStart) + docXml.substring(gTblEnd);
+            }
+          }
+        }
+      }
+      docXml = docXml.replace(/<w:p\b[^>]*>(?:(?!<\/w:p>)[\s\S])*?#This is just guildline[\s\S]*?<\/w:p>/g, '');
+      // Strip any stray trailing empty/page-break paragraph right before </w:body> or final <w:sectPr>
+      docXml = docXml.replace(/(?:<w:p\b[^>]*>(?:(?!(?:<w:t\b|<w:drawing\b|<w:pict\b|<\/w:p>))[\s\S])*?<w:br\s+w:type="page"\s*\/>(?:(?!<\/w:p>)[\s\S])*?<\/w:p>\s*)+(?=<w:sectPr)/g, '');
     }
+
+    // KTI Results & Signature (Table 9 — KTI Flash Report only; never mutate Wood P5-DBN Attendee Name / NCR Date!)
+    if (!isWoodTemplate) {
+      const ktiResultsIdx = this.findHeaderIndex(docXml, ['Inspection results', 'KTI Middle East Inspector']);
+      if (ktiResultsIdx !== -1) {
+        docXml = this.setCellValueAfterLabel(docXml, 'Name', inspectorName);
+        docXml = this.setCellValueAfterLabel(docXml, 'Date', dateStr);
+      }
+    }
+
+    // Strip any illegal XML 1.0 control characters copied from source documents before saving
+    docXml = stripInvalidXmlChars(docXml);
 
     // Validate XML integrity to ensure generated document is not corrupted
     const xmlValidation = XMLValidator.validate(docXml);
     if (xmlValidation !== true) {
       console.error('XML Validation Error in generated report:', xmlValidation.err);
-      fs.writeFileSync('debug_docXml.xml', docXml);
       throw new Error(`Generated document XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
     }
 
@@ -1730,6 +2747,7 @@ export class ReportService {
 
     // === 9. UPDATE HEADERS & FOOTERS ===
     await this.updateHeadersAndFooters(zip, inspection, project, dateLong, dateStr);
+    }
 
     // 10. Generate output file (.docx is the modern standard Word format supported across all devices)
     const outputFilename = `IR-${inspection.reportNumber}-${Date.now()}.docx`;
@@ -1856,58 +2874,63 @@ export class ReportService {
       }
     }
 
-    const nextTrEnd = docXml.indexOf('</w:tr>', labelIdx);
-    const labelTcEnd = docXml.indexOf('</w:tc>', labelIdx);
+    const labelTcStart = this.findPrecedingTagStart(docXml, labelIdx, 'tc');
+    const labelTcEnd = labelTcStart !== -1 ? this.findMatchingCellEnd(docXml, labelTcStart) : docXml.indexOf('</w:tc>', labelIdx);
+    const nextTrEnd = docXml.indexOf('</w:tr>', labelTcEnd !== -1 ? labelTcEnd : labelIdx);
     if (labelTcEnd === -1) return docXml;
 
     // 1. Check if the cell containing the label has a subsequent paragraph (<w:p>) for the value (like P.O. No)
     const labelPEnd = docXml.indexOf('</w:p>', labelIdx);
     if (labelPEnd !== -1 && labelPEnd < labelTcEnd) {
       const remainingInCell = docXml.substring(labelPEnd + 6, labelTcEnd);
-      if (remainingInCell.includes('<w:p')) {
+      if (remainingInCell.includes('<w:p') && !remainingInCell.includes('<w:tbl')) {
         const lines = String(newText || '').split(/\r?\n/).filter(l => l.trim().length > 0);
         const paragraphs = lines.length > 0 ? lines.map(line =>
           `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(line)}</w:t></w:r></w:p>`
         ).join('') : `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:t></w:t></w:r></w:p>`;
-        return docXml.substring(0, labelPEnd + 6) + paragraphs + docXml.substring(labelTcEnd);
+        const candidate = docXml.substring(0, labelPEnd + 6) + paragraphs + docXml.substring(labelTcEnd);
+        return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
       }
     }
 
-    const valTcStart = docXml.indexOf('<w:tc', labelTcEnd);
-    const valTcEnd = docXml.indexOf('</w:tc>', valTcStart);
+    const valTcStart = docXml.indexOf('<w:tc', labelTcEnd + 7);
+    const valTcEnd = valTcStart !== -1 ? this.findMatchingCellEnd(docXml, valTcStart) : -1;
 
     // If next cell is on the SAME row
     if (valTcStart !== -1 && valTcEnd !== -1 && (nextTrEnd === -1 || valTcStart < nextTrEnd)) {
       const valCellXml = docXml.substring(valTcStart, valTcEnd);
       // Ensure the next cell is NOT another label (e.g. "Change No:", "Requisition No:", "P.O. Status:")
       const isAnotherLabel = /<w:t[^>]*>\s*(Change No:|Requisition No:|P\.O\. Status:|Phone:|Date|E-Mail|Primary Contact)/i.test(valCellXml);
-      if (!isAnotherLabel) {
-        const pStart = valCellXml.indexOf('<w:p');
+      if (!isAnotherLabel && !valCellXml.includes('<w:tbl')) {
+        const pStart = valCellXml.search(/<w:p[\s>]/);
         const pEnd = valCellXml.lastIndexOf('</w:p>') + 6;
-        if (pStart !== -1 && pEnd !== -1) {
+        if (pStart !== -1 && pEnd > pStart) {
           const lines = String(newText || '').split(/\r?\n/).filter(l => l.trim().length > 0);
           const paragraphs = lines.length > 0 ? lines.map(line =>
             `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(line)}</w:t></w:r></w:p>`
           ).join('') : `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:t></w:t></w:r></w:p>`;
 
           const updatedCellXml = valCellXml.substring(0, pStart) + paragraphs + valCellXml.substring(pEnd);
-          return docXml.substring(0, valTcStart) + updatedCellXml + docXml.substring(valTcEnd);
+          const candidate = docXml.substring(0, valTcStart) + updatedCellXml + docXml.substring(valTcEnd);
+          return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
         }
-      } else {
+      } else if (isAnotherLabel) {
         // Next cell is another label; insert the value as a new paragraph inside the current cell
         const newPara = `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(newText)}</w:t></w:r></w:p>`;
-        return docXml.substring(0, labelTcEnd) + newPara + docXml.substring(labelTcEnd);
+        const candidate = docXml.substring(0, labelTcEnd) + newPara + docXml.substring(labelTcEnd);
+        return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
       }
     } else {
       // In-cell label & value (same cell): append value to the cell's last paragraph
-      const cellStart = docXml.lastIndexOf('<w:tc', labelIdx);
+      const cellStart = labelTcStart;
       if (cellStart !== -1 && labelTcEnd > cellStart) {
         const cellXml = docXml.substring(cellStart, labelTcEnd);
         const lastP = cellXml.lastIndexOf('</w:p>');
         if (lastP !== -1) {
           const insertRun = `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve"> ${escapeXml(String(newText || ''))}</w:t></w:r>`;
           const updatedCell = cellXml.substring(0, lastP) + insertRun + cellXml.substring(lastP);
-          return docXml.substring(0, cellStart) + updatedCell + docXml.substring(labelTcEnd);
+          const candidate = docXml.substring(0, cellStart) + updatedCell + docXml.substring(labelTcEnd);
+          return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
         }
       }
     }
@@ -1916,17 +2939,47 @@ export class ReportService {
   }
 
   /**
-   * Find table start <w:tbl preceding a given character position
+   * Find the truly enclosing <w:tbl or <w:tc opening tag start preceding `pos` (tracking nested open/close depth).
+   * Returns -1 if `pos` is outside all such elements.
+   */
+  private findPrecedingTagStart(docXml: string, pos: number, tagName: 'tbl' | 'tc'): number {
+    const openRe = tagName === 'tbl' ? /<w:tbl[\s>]/g : /<w:tc[\s>]/g;
+    const closeRe = tagName === 'tbl' ? /<\/w:tbl>/g : /<\/w:tc>/g;
+    const events: { index: number; isOpen: boolean }[] = [];
+    let m;
+    while ((m = openRe.exec(docXml)) !== null) {
+      if (m.index >= pos) break;
+      events.push({ index: m.index, isOpen: true });
+    }
+    while ((m = closeRe.exec(docXml)) !== null) {
+      if (m.index >= pos) break;
+      events.push({ index: m.index, isOpen: false });
+    }
+    events.sort((a, b) => a.index - b.index);
+    const stack: number[] = [];
+    for (const ev of events) {
+      if (ev.isOpen) stack.push(ev.index);
+      else if (stack.length > 0) stack.pop();
+    }
+    return stack.length > 0 ? stack[stack.length - 1] : -1;
+  }
+
+  private hasBalancedWordStructure(slice: string): boolean {
+    for (const tag of ['tbl', 'tr', 'tc'] as const) {
+      const openRe = new RegExp(`<w:${tag}[\\s>]`, 'g');
+      const closeRe = new RegExp(`<\\/w:${tag}>`, 'g');
+      const opens = (slice.match(openRe) || []).length;
+      const closes = (slice.match(closeRe) || []).length;
+      if (opens !== closes) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Find enclosing table start <w:tbl containing a given character position (respecting nested tables)
    */
   private findPrecedingTableStart(docXml: string, pos: number): number {
-    const re = /<w:tbl[\s>]/g;
-    let m;
-    let last = -1;
-    while ((m = re.exec(docXml)) !== null) {
-      if (m.index < pos) last = m.index;
-      else break;
-    }
-    return last;
+    return this.findPrecedingTagStart(docXml, pos, 'tbl');
   }
 
   /**
@@ -1986,16 +3039,19 @@ export class ReportService {
     const labelIdx = this.findHeaderIndex(docXml, possibleHeaders);
     if (labelIdx === -1) return docXml;
 
-    const labelTcEnd = docXml.indexOf('</w:tc>', labelIdx);
+    const labelTcStart = this.findPrecedingTagStart(docXml, labelIdx, 'tc');
+    const labelTcEnd = labelTcStart !== -1 ? this.findMatchingCellEnd(docXml, labelTcStart) : docXml.indexOf('</w:tc>', labelIdx);
     if (labelTcEnd === -1) return docXml;
 
-    const nextTcStart = docXml.indexOf('<w:tc', labelTcEnd);
-    const nextTcEnd = docXml.indexOf('</w:tc>', nextTcStart);
+    const nextTcStart = docXml.indexOf('<w:tc', labelTcEnd + 7);
+    const nextTcEnd = nextTcStart !== -1 ? this.findMatchingCellEnd(docXml, nextTcStart) : -1;
     if (nextTcStart === -1 || nextTcEnd === -1) return docXml;
 
     const cellXml = docXml.substring(nextTcStart, nextTcEnd);
+    const tcOpenMatch = cellXml.match(/^<w:tc(?:\s[^>]*)?>/);
+    const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
     const tcPrEnd = cellXml.indexOf('</w:tcPr>');
-    const tcPr = tcPrEnd !== -1 ? cellXml.substring(0, tcPrEnd + 9) : '<w:tcPr><w:vAlign w:val="center"/></w:tcPr>';
+    const tcPr = tcPrEnd !== -1 ? cellXml.substring(0, tcPrEnd + 9) : `${tcOpen}<w:tcPr><w:vAlign w:val="center"/></w:tcPr>`;
 
     const lines = String(newText || '').split(/\r?\n/).filter(l => l.trim().length > 0);
     const newParas = (lines.length > 0 ? lines : ['']).map(line =>
@@ -2003,15 +3059,20 @@ export class ReportService {
     ).join('');
 
     const updatedCell = tcPr + newParas;
-    return docXml.substring(0, nextTcStart) + updatedCell + docXml.substring(nextTcEnd);
+    const candidate = docXml.substring(0, nextTcStart) + updatedCell + docXml.substring(nextTcEnd);
+    return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
   }
 
   /**
-   * Check whether a summary narrative was auto-generated by synthesizeInspectionSummary
+   * Check whether a summary narrative was a basic deterministic boilerplate draft
+   * (so AI-enriched narratives with specific report numbers, pressures, or gauges are preserved).
    */
   public isAutoSynthesizedSummary(text?: string | null): boolean {
     if (!text) return false;
-    return /^conducted\s+below\b/i.test(text.trim());
+    const t = text.trim();
+    if (!/^conducted\s+below\b/i.test(t)) return false;
+    const hasRichEvidence = /\b(?:report\s*no|bar\s*g|kg\/cm|cal(?:ibration)?\s*due|gauge|s\/n|holding\s*(?:time|duration)|psig|mpa)\b/i.test(t);
+    return !hasRichEvidence;
   }
 
   /**
@@ -2030,7 +3091,7 @@ export class ReportService {
       return this.synthesizeInspectionSummary(inspection, project, itpFullRef);
     }
 
-    if (this.isAutoSynthesizedSummary(raw)) {
+    if (/^conducted\s+below\b/i.test(raw)) {
       const normalizeClause = (c: string) =>
         (c || '').trim().replace(/^sl\s*(?:no\.?)?\s*/i, '').replace(/^clause\s*/i, '').toLowerCase();
 
@@ -2277,19 +3338,22 @@ export class ReportService {
 </w:tr>`;
 
     const rows = listToRender.map(a => {
-      const org = a.company ? (a.representedOrg ? `${escapeXml(a.company)} (OBO ${escapeXml(a.representedOrg)})` : escapeXml(a.company)) : (escapeXml(a.representedOrg || ''));
+      const nameVal = a.name || a.fullName || '';
+      const titleVal = a.title || a.roleTitle || '';
+      const compVal = a.company || a.companyName || '';
+      const org = compVal ? (a.representedOrg ? `${escapeXml(compVal)} (OBO ${escapeXml(a.representedOrg)})` : escapeXml(compVal)) : (escapeXml(a.representedOrg || ''));
       const contact = [a.email, a.phone].filter(Boolean).join(' / ') || 'NA';
 
       return `<w:tr w:rsidR="00716511" w:rsidTr="00EB3EEF">
   <w:trPr><w:trHeight w:val="340"/></w:trPr>
   <w:tc><w:tcPr><w:tcW w:w="2615" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
     <w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(a.name || '')}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(nameVal)}</w:t></w:r>
     </w:p>
   </w:tc>
   <w:tc><w:tcPr><w:tcW w:w="2479" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
     <w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(a.title || '')}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(titleVal)}</w:t></w:r>
     </w:p>
   </w:tc>
   <w:tc><w:tcPr><w:tcW w:w="3040" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
@@ -2865,8 +3929,13 @@ export class ReportService {
     }
 
     return list.map((inst: any) => {
-      const name = escapeXml(inst.instrumentName || inst.name || '');
-      const desc = escapeXml(inst.description || inst.model || inst.serialNumber || '');
+      const idVal = escapeXml(inst.serialNumber || inst.identificationNo || inst.instrumentName || inst.name || '');
+      const descParts = [
+        inst.instrumentName || inst.name || '',
+        inst.description && inst.description !== inst.serialNumber ? inst.description : '',
+        inst.certificateNo ? `Cert: ${inst.certificateNo}` : '',
+      ].filter(Boolean);
+      const desc = escapeXml(descParts.join(' - ') || inst.model || 'Calibrated Instrument');
       let due = '';
       if (inst.expiryDate) {
         const d = new Date(inst.expiryDate);
@@ -2881,7 +3950,7 @@ export class ReportService {
   <w:trPr><w:cantSplit/><w:trHeight w:val="350"/></w:trPr>
   <w:tc><w:tcPr><w:tcW w:w="4281" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
     <w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${name}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${idVal}</w:t></w:r>
     </w:p>
   </w:tc>
   <w:tc><w:tcPr><w:tcW w:w="4153" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>
@@ -2925,22 +3994,33 @@ export class ReportService {
   /**
    * Build Applicable Drawings / Documents table rows (Table 5)
    */
-  private buildDrawingsRowsXml(drawings?: any[], itpNo?: string, itpRev?: string): string {
+  private buildDrawingsRowsXml(drawings?: any[], itpNo?: string, itpRev?: string, fourCol: boolean = false): string {
     const defaultList: any[] = itpNo
-      ? [{ docNo: itpNo, rev: itpRev || '', statusNmdc: '', statusCompany: '', description: 'ITP' }]
+      ? [{ docNo: itpNo, rev: itpRev || '', approvalStatus: 'Code-2', statusNmdc: '', statusCompany: '', description: 'ITP' }]
       : [];
     const rawList = drawings && drawings.length > 0 ? [...drawings] : defaultList;
-    const list = rawList.map(d => typeof d === 'string' ? { docNo: d, rev: '', statusNmdc: '', statusCompany: '', description: '' } : d);
+    const list = rawList.map(d => typeof d === 'string' ? { docNo: d, rev: '', approvalStatus: '', statusNmdc: '', statusCompany: '', description: '' } : d);
     while (list.length < 2) {
-      list.push({ docNo: '', rev: '', statusNmdc: '', statusCompany: '', description: '' });
+      list.push({ docNo: '', rev: '', approvalStatus: '', statusNmdc: '', statusCompany: '', description: '' });
     }
 
     return list.map(d => {
       const docNo = escapeXml(d.docNo || d.no || '');
       const rev = escapeXml(d.rev || d.revision || '');
-      const statusNmdc = escapeXml(d.statusNmdc || '');
-      const statusCompany = escapeXml(d.statusCompany || '');
+      const statusCombined = escapeXml(d.approvalStatus || [d.statusNmdc, d.statusCompany].filter(Boolean).join(' / ') || '');
+      const statusNmdc = escapeXml(d.statusNmdc || d.approvalStatus || '');
+      const statusCompany = escapeXml(d.statusCompany || d.approvalStatus || '');
       const desc = escapeXml(d.description || d.title || '');
+
+      if (fourCol) {
+        return `<w:tr w:rsidR="00932337" w:rsidTr="00932337">
+  <w:trPr><w:cantSplit/><w:trHeight w:val="269"/></w:trPr>
+  <w:tc><w:tcPr><w:tcW w:w="2690" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${docNo}</w:t></w:r></w:p></w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="2690" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${rev}</w:t></w:r></w:p></w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="2691" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${statusCombined}</w:t></w:r></w:p></w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="2691" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>${desc}</w:t></w:r></w:p></w:tc>
+</w:tr>`;
+      }
 
       return `<w:tr w:rsidR="00932337" w:rsidTr="00932337">
   <w:trPr><w:cantSplit/><w:trHeight w:val="269"/></w:trPr>
@@ -2993,44 +4073,49 @@ export class ReportService {
       for (const act of activities) {
         const clause = act.clauseNumber ? `Clause ${act.clauseNumber}` : 'Clause / ITP Stage';
         const actName = act.activityName || 'Inspection Activity';
-        const res = (results || []).find((r: any) => r.activityId === act.id);
+        const matchedResults = (results || []).filter((r: any) => r.activityId === act.id);
+        const res = matchedResults[0];
         const effStatus = ((res?.status || act.status) || 'ACCEPTABLE').toUpperCase();
         const resultLabel = effStatus === 'NOT_ACCEPTABLE' ? 'NOT ACCEPTABLE'
           : effStatus === 'ON_HOLD' ? 'ON HOLD'
           : 'ACCEPTABLE';
 
-        let findingsText = '';
-        if (res && res.remarks) {
-          findingsText = res.remarks;
+        const remarksList = matchedResults.map((r: any) => String(r?.remarks || '').trim()).filter(Boolean);
+        let findingsParagraphs: string[] = [];
+        if (remarksList.length > 0) {
+          findingsParagraphs = remarksList;
         } else if (/PMI|Positive Material/i.test(actName)) {
-          findingsText = `Witnessed Positive Material Identification (PMI) on presented components for Item(s): ${defaultItemsText}. Material chemical composition and alloy grades were verified against approved Material Test Certificates (MTCs) and applicable project specifications. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Witnessed Positive Material Identification (PMI) on presented components for Item(s): ${defaultItemsText}. Material chemical composition and alloy grades were verified against approved Material Test Certificates (MTCs) and applicable project specifications. Results: ${resultLabel}.`];
         } else if (/Hydro|Pressure|Leak/i.test(actName)) {
           const params = [
             res?.testMedium ? `Medium: ${res.testMedium}` : '',
             res?.testPressure ? `Pressure: ${res.testPressure} ${res.pressureUnit || 'kg/cm²'}` : '',
             res?.holdingTimeMin ? `Hold: ${res.holdingTimeMin} min` : '',
           ].filter(Boolean).join(', ');
-          findingsText = `Witnessed pressure / leak testing for Item(s): ${defaultItemsText} in accordance with approved test procedures and project specifications.${params ? ` (${params}).` : ''} Results: ${resultLabel}.`;
+          findingsParagraphs = [`Witnessed pressure / leak testing for Item(s): ${defaultItemsText} in accordance with approved test procedures and project specifications.${params ? ` (${params}).` : ''} Results: ${resultLabel}.`];
         } else if (/Visual|Dimension/i.test(actName)) {
-          findingsText = `Carried out visual and dimensional examination on Item(s): ${defaultItemsText} against approved fabrication drawings and project specifications. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Carried out visual and dimensional examination on Item(s): ${defaultItemsText} against approved fabrication drawings and project specifications. Results: ${resultLabel}.`];
         } else if (/Hardness/i.test(actName)) {
-          findingsText = `Witnessed hardness testing on Item(s): ${defaultItemsText}. Recorded hardness values were verified against project specified limits. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Witnessed hardness testing on Item(s): ${defaultItemsText}. Recorded hardness values were verified against project specified limits. Results: ${resultLabel}.`];
         } else if (/Loose ship|spare|special tool/i.test(actName)) {
-          findingsText = `Verified ${actName} for Item(s): ${defaultItemsText} against approved packing list, BOM, and ITP requirements. Quantities, tagging, and preservation checked. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Verified ${actName} for Item(s): ${defaultItemsText} against approved packing list, BOM, and ITP requirements. Quantities, tagging, and preservation checked. Results: ${resultLabel}.`];
         } else if (/release note|before shipment|final release/i.test(actName)) {
-          findingsText = `Completed final inspection and review of release documentation for ${actName} (${defaultItemsText}) in accordance with approved ITP and client release requirements. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Completed final inspection and review of release documentation for ${actName} (${defaultItemsText}) in accordance with approved ITP and client release requirements. Results: ${resultLabel}.`];
         } else {
-          findingsText = `Witnessed and verified ${actName} for Item(s): ${defaultItemsText} in accordance with approved ITP requirements and project specifications. Results: ${resultLabel}.`;
+          findingsParagraphs = [`Witnessed and verified ${actName} for Item(s): ${defaultItemsText} in accordance with approved ITP requirements and project specifications. Results: ${resultLabel}.`];
         }
 
         paras.push(`<w:p>
   <w:pPr><w:spacing w:after="40" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
   <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t xml:space="preserve">${escapeXml(clause)} - ${escapeXml(actName)}: </w:t></w:r>
-</w:p>
-<w:p>
-  <w:pPr><w:spacing w:after="100" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
-  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(findingsText)}</w:t></w:r>
 </w:p>`);
+        findingsParagraphs.forEach((fp, fpIdx) => {
+          const isLast = fpIdx === findingsParagraphs.length - 1;
+          paras.push(`<w:p>
+  <w:pPr><w:spacing w:after="${isLast ? '100' : '40'}" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(fp)}</w:t></w:r>
+</w:p>`);
+        });
       }
     } else {
       paras.push(`<w:p>
@@ -3044,6 +4129,468 @@ export class ReportService {
   ${paras.join('\n')}
   </w:tc>
 </w:tr>`;
+  }
+
+  private extractDirectChildRows(tblXml: string): Array<{ start: number; end: number; xml: string }> {
+    const rows: Array<{ start: number; end: number; xml: string }> = [];
+    const firstTagEnd = tblXml.indexOf('>');
+    if (firstTagEnd === -1) return rows;
+    let pos = firstTagEnd + 1;
+    let tblDepth = 0;
+
+    while (pos < tblXml.length) {
+      const nextSubTblOpen = tblXml.indexOf('<w:tbl', pos);
+      const nextSubTblClose = tblXml.indexOf('</w:tbl>', pos);
+      const nextTrOpen = tblXml.indexOf('<w:tr', pos);
+
+      const candidates = [
+        nextSubTblOpen !== -1 ? nextSubTblOpen : Infinity,
+        nextSubTblClose !== -1 ? nextSubTblClose : Infinity,
+        nextTrOpen !== -1 ? nextTrOpen : Infinity,
+      ];
+      const nextMin = Math.min(...candidates);
+      if (!Number.isFinite(nextMin)) break;
+
+      if (nextMin === nextSubTblOpen) {
+        const ch = tblXml.charAt(nextSubTblOpen + 6);
+        if (ch === ' ' || ch === '>') tblDepth++;
+        pos = nextSubTblOpen + 6;
+      } else if (nextMin === nextSubTblClose) {
+        tblDepth = Math.max(0, tblDepth - 1);
+        pos = nextSubTblClose + 8;
+      } else {
+        const ch = tblXml.charAt(nextTrOpen + 5);
+        if ((ch === ' ' || ch === '>') && tblDepth === 0) {
+          // Walk balanced <w:tr ... </w:tr> (and inner tables) to find exact closing </w:tr>
+          let trPos = nextTrOpen + 5;
+          let trDepth = 1;
+          let innerTblDepth = 0;
+          let trEnd = -1;
+          while (trPos < tblXml.length) {
+            const oTbl = tblXml.indexOf('<w:tbl', trPos);
+            const cTbl = tblXml.indexOf('</w:tbl>', trPos);
+            const oTr = tblXml.indexOf('<w:tr', trPos);
+            const cTr = tblXml.indexOf('</w:tr>', trPos);
+            const m = Math.min(
+              oTbl !== -1 ? oTbl : Infinity,
+              cTbl !== -1 ? cTbl : Infinity,
+              oTr !== -1 ? oTr : Infinity,
+              cTr !== -1 ? cTr : Infinity
+            );
+            if (!Number.isFinite(m)) break;
+            if (m === oTbl) {
+              const ch2 = tblXml.charAt(oTbl + 6);
+              if (ch2 === ' ' || ch2 === '>') innerTblDepth++;
+              trPos = oTbl + 6;
+            } else if (m === cTbl) {
+              innerTblDepth = Math.max(0, innerTblDepth - 1);
+              trPos = cTbl + 8;
+            } else if (m === oTr) {
+              const ch2 = tblXml.charAt(oTr + 5);
+              if ((ch2 === ' ' || ch2 === '>') && innerTblDepth === 0) trDepth++;
+              trPos = oTr + 5;
+            } else {
+              if (innerTblDepth === 0) {
+                trDepth--;
+                if (trDepth === 0) {
+                  trEnd = cTr + 7;
+                  break;
+                }
+              }
+              trPos = cTr + 7;
+            }
+          }
+          if (trEnd !== -1) {
+            rows.push({ start: nextTrOpen, end: trEnd, xml: tblXml.substring(nextTrOpen, trEnd) });
+            pos = trEnd;
+          } else {
+            pos = nextTrOpen + 5;
+          }
+        } else {
+          pos = nextTrOpen + 5;
+        }
+      }
+    }
+    return rows;
+  }
+
+  private fillCellPreservingStyle(tcXml: string, text: string): string {
+    const tcPrMatch = tcXml.match(/<w:tcPr[\s\S]*?<\/w:tcPr>/);
+    const tcPr = tcPrMatch ? tcPrMatch[0] : '';
+    const tcOpenMatch = tcXml.match(/<w:tc(\s[^>]*)?>/);
+    const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
+
+    const firstP = tcXml.match(/<w:p[\s>][\s\S]*?<\/w:p>/)?.[0] || '';
+    const pPrMatch = firstP.match(/<w:pPr[\s\S]*?<\/w:pPr>/);
+    const pPr = pPrMatch ? pPrMatch[0] : '<w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr>';
+    const rPrMatch = firstP.match(/<w:r\b[^>]*>[\s\S]*?(<w:rPr[\s\S]*?<\/w:rPr>)/);
+    const rPr = rPrMatch ? rPrMatch[1] : '<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>';
+
+    const lines = String(text ?? '').split(/\r?\n/);
+    const pXml = lines.map(ln =>
+      `<w:p>${pPr}<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(ln)}</w:t></w:r></w:p>`
+    ).join('');
+    return `${tcOpen}${tcPr}${pXml}</w:tc>`;
+  }
+
+  private replaceCellParagraphsPreservingTcPr(trXml: string, paragraphsXml: string): string {
+    const tcs = [...trXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)];
+    if (tcs.length === 0) return trXml;
+    const firstTc = tcs[0][0];
+    const tcPrMatch = firstTc.match(/<w:tcPr[\s\S]*?<\/w:tcPr>/);
+    const tcPr = tcPrMatch ? tcPrMatch[0] : '';
+    const tcOpenMatch = firstTc.match(/<w:tc(\s[^>]*)?>/);
+    const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
+    const newTc = `${tcOpen}${tcPr}${paragraphsXml}</w:tc>`;
+    return trXml.replace(firstTc, () => newTc);
+  }
+
+  private insertParagraphsBetweenHeadings(
+    docXml: string,
+    startHeadingRe: RegExp,
+    endHeadingRe: RegExp,
+    paragraphsXml: string,
+    minStartIndex = 0
+  ): string {
+    const searchSlice = docXml.substring(minStartIndex);
+    const sMatch = startHeadingRe.exec(searchSlice);
+    if (!sMatch) return docXml;
+    const absStart = minStartIndex + sMatch.index;
+    const startPClose = docXml.indexOf('</w:p>', absStart);
+    if (startPClose === -1) return docXml;
+    const insertStart = startPClose + 6;
+
+    const restXml = docXml.substring(insertStart);
+    const eMatch = endHeadingRe.exec(restXml);
+    if (!eMatch) return docXml;
+    const endHeadingPos = insertStart + eMatch.index;
+    let endPOpen = endHeadingPos;
+    while (endPOpen >= 0) {
+      endPOpen = docXml.lastIndexOf('<w:p', endPOpen - 1);
+      if (endPOpen === -1) break;
+      const ch = docXml.charAt(endPOpen + 4);
+      if (ch === ' ' || ch === '>') break;
+    }
+    if (endPOpen === -1 || endPOpen < insertStart) return docXml;
+    const removedSlice = docXml.substring(insertStart, endPOpen);
+    if (!this.hasBalancedWordStructure(removedSlice)) return docXml;
+
+    return docXml.substring(0, insertStart) + paragraphsXml + docXml.substring(endPOpen);
+  }
+
+  private replaceTableDataRowsPreservingTemplate(
+    docXml: string,
+    headerSearchIdx: number,
+    rowsData: string[][],
+    opts?: { minDataRows?: number; stopAtRowRegex?: RegExp }
+  ): string {
+    const tblStart = this.findPrecedingTableStart(docXml, headerSearchIdx);
+    const tblEnd = tblStart !== -1 ? this.findMatchingTableEnd(docXml, tblStart) : -1;
+    if (tblStart === -1 || tblEnd === -1) return docXml;
+
+    const tblXml = docXml.substring(tblStart, tblEnd);
+    const relHeaderIdx = headerSearchIdx - tblStart;
+    const directRows = this.extractDirectChildRows(tblXml);
+    if (directRows.length < 2) return docXml;
+
+    const hdrRowIdx = directRows.findIndex(r => relHeaderIdx >= r.start && relHeaderIdx < r.end);
+    if (hdrRowIdx === -1 || hdrRowIdx + 1 >= directRows.length) return docXml;
+
+    let endRowIdx = directRows.length;
+    if (opts?.stopAtRowRegex) {
+      for (let i = hdrRowIdx + 1; i < directRows.length; i++) {
+        const plain = directRows[i].xml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+        if (opts.stopAtRowRegex.test(plain)) {
+          endRowIdx = i;
+          break;
+        }
+      }
+    }
+
+    const templateRowXml = directRows[hdrRowIdx + 1].xml;
+    const trPrMatch = templateRowXml.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
+    const trPr = trPrMatch ? trPrMatch[0] : '';
+    const trOpenMatch = templateRowXml.match(/<w:tr(\s[^>]*)?>/);
+    const trOpen = trOpenMatch ? trOpenMatch[0] : '<w:tr>';
+    const templateCells = [...templateRowXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+    if (templateCells.length === 0) return docXml;
+
+    const minRows = opts?.minDataRows ?? 1;
+    const effectiveData: string[][] = [...rowsData];
+    while (effectiveData.length < minRows) {
+      effectiveData.push(new Array(templateCells.length).fill(''));
+    }
+
+    const clonedRowsXml = effectiveData.map(vals => {
+      const filledTcs = templateCells.map((tcXml, ci) =>
+        this.fillCellPreservingStyle(tcXml, vals[ci] ?? '')
+      );
+      return `${trOpen}${trPr}${filledTcs.join('')}</w:tr>`;
+    }).join('');
+
+    const replaceFrom = directRows[hdrRowIdx + 1].start;
+    const replaceTo = endRowIdx < directRows.length ? directRows[endRowIdx].start : directRows[directRows.length - 1].end;
+    const newTblXml = tblXml.substring(0, replaceFrom) + clonedRowsXml + tblXml.substring(replaceTo);
+    return docXml.substring(0, tblStart) + newTblXml + docXml.substring(tblEnd);
+  }
+
+  private buildTestResultsParagraphsXml(activities: any[], items: any[], results: any[]): string {
+    const defaultItemsText = (items || []).map((i: any) => i.tagNumber || i.itemName).filter(Boolean).join(', ') || 'offered equipment / materials';
+    const paras: string[] = [];
+
+    if (activities && activities.length > 0) {
+      for (const act of activities) {
+        const clause = act.clauseNumber ? `Clause ${act.clauseNumber}` : 'Clause / ITP Stage';
+        const actName = act.activityName || 'Inspection Activity';
+        const matchedResults = (results || []).filter((r: any) => r.activityId === act.id);
+        const res = matchedResults[0];
+        const effStatus = ((res?.status || act.status) || 'ACCEPTABLE').toUpperCase();
+        const resultLabel = effStatus === 'NOT_ACCEPTABLE' ? 'NOT ACCEPTABLE'
+          : effStatus === 'ON_HOLD' ? 'ON HOLD'
+          : 'ACCEPTABLE';
+
+        const remarksList = matchedResults.map((r: any) => String(r?.remarks || '').trim()).filter(Boolean);
+        let findingsParagraphs: string[] = [];
+        if (remarksList.length > 0) {
+          findingsParagraphs = remarksList;
+        } else if (/PMI|Positive Material/i.test(actName)) {
+          findingsParagraphs = [`Witnessed Positive Material Identification (PMI) on presented components for Item(s): ${defaultItemsText}. Material chemical composition and alloy grades were verified against approved Material Test Certificates (MTCs) and applicable project specifications. Results: ${resultLabel}.`];
+        } else if (/Hydro|Pressure|Leak/i.test(actName)) {
+          const params = [
+            res?.testMedium ? `Medium: ${res.testMedium}` : '',
+            res?.testPressure ? `Pressure: ${res.testPressure} ${res.pressureUnit || 'kg/cm²'}` : '',
+            res?.holdingTimeMin ? `Hold: ${res.holdingTimeMin} min` : '',
+          ].filter(Boolean).join(', ');
+          findingsParagraphs = [`Witnessed pressure / leak testing for Item(s): ${defaultItemsText} in accordance with approved test procedures and project specifications.${params ? ` (${params}).` : ''} Results: ${resultLabel}.`];
+        } else if (/Visual|Dimension/i.test(actName)) {
+          findingsParagraphs = [`Carried out visual and dimensional examination on Item(s): ${defaultItemsText} against approved fabrication drawings and project specifications. Results: ${resultLabel}.`];
+        } else if (/Hardness/i.test(actName)) {
+          findingsParagraphs = [`Witnessed hardness testing on Item(s): ${defaultItemsText}. Recorded hardness values were verified against project specified limits. Results: ${resultLabel}.`];
+        } else if (/Loose ship|spare|special tool/i.test(actName)) {
+          findingsParagraphs = [`Verified ${actName} for Item(s): ${defaultItemsText} against approved packing list, BOM, and ITP requirements. Quantities, tagging, and preservation checked. Results: ${resultLabel}.`];
+        } else if (/release note|before shipment|final release/i.test(actName)) {
+          findingsParagraphs = [`Completed final inspection and review of release documentation for ${actName} (${defaultItemsText}) in accordance with approved ITP and client release requirements. Results: ${resultLabel}.`];
+        } else {
+          findingsParagraphs = [`Witnessed and verified ${actName} for Item(s): ${defaultItemsText} in accordance with approved ITP requirements and project specifications. Results: ${resultLabel}.`];
+        }
+
+        paras.push(`<w:p>
+  <w:pPr><w:spacing w:after="40" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t xml:space="preserve">${escapeXml(clause)} - ${escapeXml(actName)}: </w:t></w:r>
+</w:p>`);
+        findingsParagraphs.forEach((fp, fpIdx) => {
+          const isLast = fpIdx === findingsParagraphs.length - 1;
+          paras.push(`<w:p>
+  <w:pPr><w:spacing w:after="${isLast ? '100' : '40'}" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(fp)}</w:t></w:r>
+</w:p>`);
+        });
+      }
+    } else {
+      paras.push(`<w:p>
+  <w:pPr><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>Witnessed inspection and testing of presented materials and equipment in accordance with approved ITP clauses and project specifications. All parameters, dimensions, and test results were verified and found acceptable.</w:t></w:r>
+</w:p>`);
+    }
+
+    return paras.join('\n');
+  }
+
+  private buildCertificationReviewedParagraphsXml(certNotes?: string, inspection?: any): string {
+    const instNames = (inspection?.instruments || [])
+      .map((i: any) => [i.instrumentName, i.serialNumber ? `(S/N: ${i.serialNumber})` : ''].filter(Boolean).join(' '))
+      .filter(Boolean)
+      .join(', ');
+    const itpLabel = inspection?.itpNumber ? `ITP (${inspection.itpNumber})` : 'Inspection & Test Plan (ITP)';
+    const rfiLabel = inspection?.rfiDocument?.originalFilename ? ` / RFI (${inspection.rfiDocument.originalFilename})` : '';
+
+    const generatedNotes: string[] = [
+      `1. Reviewed applicable quality control records, material/test documentation, and inspection dossiers against ${itpLabel}${rfiLabel} and approved project specifications.`,
+      instNames
+        ? `2. Reviewed valid calibration certificates of measuring & test equipment used (${instNames}).`
+        : `2. Reviewed calibration status and validity of measuring & test equipment where applicable to the witnessed activities.`,
+      `3. Verified applicable inspection and test reports and endorsed ${itpLabel} stage sign-off.`
+    ];
+
+    const notesList = certNotes ? String(certNotes).split(/\r?\n/).filter(l => l.trim().length > 0) : generatedNotes;
+    return notesList.map(n => `<w:p>
+  <w:pPr><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(n)}</w:t></w:r>
+</w:p>`).join('\n');
+  }
+
+  /**
+   * Populate Table 0 header rows for official Wood P5-DBN IR_format.doc (P5-DBN-IR-Format.docx)
+   * Strictly preserves every row height, width, border, and heading; only fills cell values and strips ASK prompts.
+   */
+  private populateWoodUnifiedHeader(
+    docXml: string,
+    inspection: any,
+    project: any,
+    dateStr: string,
+    rfiExtracted: any,
+    itpExtracted: any = {},
+    attendedActivities?: any[]
+  ): string {
+    const reportNoIdx = this.findHeaderIndex(docXml, ['REPORT NO.', 'ASK REPORT', 'CONTRACT']);
+    if (reportNoIdx === -1) return docXml;
+    const tblStart = this.findPrecedingTableStart(docXml, reportNoIdx);
+    const tblEnd = this.findMatchingTableEnd(docXml, tblStart);
+    if (tblStart === -1 || tblEnd === -1) return docXml;
+
+    const tblXml = docXml.substring(tblStart, tblEnd);
+    const rows = this.extractDirectChildRows(tblXml);
+    if (rows.length < 15) return docXml;
+
+    const effectiveNotificationNo = (inspection as any).notificationNo ||
+      (inspection as any).noiNumber ||
+      rfiExtracted.notificationNo ||
+      rfiExtracted.rfiNumber ||
+      '';
+    const effectiveReportNo = (inspection.reportNumber && inspection.reportNumber !== '001')
+      ? inspection.reportNumber
+      : (effectiveNotificationNo || inspection.reportNumber || '');
+    const effectiveContractNo = (project.projectNumber && project.projectNumber !== 'Not specified' ? project.projectNumber : '') ||
+      rfiExtracted.projectNumber ||
+      itpExtracted.projectNumber ||
+      project.projectName ||
+      '';
+    const effectiveClientName = project.customerName ||
+      rfiExtracted.clientName ||
+      rfiExtracted.customerName ||
+      itpExtracted.clientName ||
+      itpExtracted.customerName ||
+      '';
+    const equipmentDesc = inspection.materialDescription ||
+      rfiExtracted.materialDescription ||
+      itpExtracted.materialDescription ||
+      (inspection.items && inspection.items.length > 0
+        ? inspection.items.map((i: any) => i.itemName || i.tagNumber).filter(Boolean).join(', ')
+        : '');
+    const mrNo = (inspection as any).mrNumber || rfiExtracted.mrNumber || itpExtracted.mrNumber || 'NA';
+    const inspClass = (inspection as any).inspectionClass || 'NA';
+    const effectiveVendor = project.supplierName || rfiExtracted.vendorName || rfiExtracted.supplierName || itpExtracted.supplier || '';
+    let effectiveOrderNo = (project.poNumber && project.poNumber !== 'Not specified' ? project.poNumber : '') ||
+      (rfiExtracted.poNumber && rfiExtracted.poNumber !== 'Not specified' ? rfiExtracted.poNumber : '') ||
+      (itpExtracted.poNumber || '');
+    if (!effectiveOrderNo) {
+      const poMatch = (inspection.reportNumber || effectiveNotificationNo).match(/PO\.?([0-9A-Za-z_-]+)/i);
+      effectiveOrderNo = poMatch ? poMatch[1] : '';
+    }
+    const effectiveSubVendor = (project as any).subSupplierName || rfiExtracted.subVendor || 'NA';
+    const orderDate = rfiExtracted.orderDate || '';
+    const addressForOrder = project.supplierAddress || rfiExtracted.supplierAddress || inspection.location || '';
+    const subOrderNo = rfiExtracted.subOrderNo || 'NA';
+    const inspectionLocation = inspection.location || rfiExtracted.inspectionLocation || project.supplierAddress || '';
+    const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted.inspectorName || '';
+    const inspectionAgency = inspection.inspector?.organization || (inspection as any).inspectionAgency || rfiExtracted.inspectionAgency || '';
+    const stageActs = (attendedActivities && attendedActivities.length > 0) ? attendedActivities : (inspection.activities || []);
+    const stageInspection = stageActs.length > 0
+      ? stageActs.map((a: any) => a.activityName).filter(Boolean).slice(0, 2).join(' / ')
+      : (inspection.inspectionType || rfiExtracted.stageInspection || '');
+    const nextVisitDate = inspection.nextVisitDate
+      ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB')
+      : 'NA';
+
+    const updateRowCells = (rowXml: string, updater: (cells: string[]) => string[]): string => {
+      const cells = [...rowXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+      const updated = updater(cells);
+      const trPrMatch = rowXml.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
+      const trPr = trPrMatch ? trPrMatch[0] : '';
+      const trOpenMatch = rowXml.match(/<w:tr(\s[^>]*)?>/);
+      const trOpen = trOpenMatch ? trOpenMatch[0] : '<w:tr>';
+      return `${trOpen}${trPr}${updated.join('')}</w:tr>`;
+    };
+
+    const setLabelWithValueCell = (tcXml: string, label: string, val: string): string => {
+      const tcPrMatch = tcXml.match(/<w:tcPr[\s\S]*?<\/w:tcPr>/);
+      const tcPr = tcPrMatch ? tcPrMatch[0] : '';
+      const tcOpenMatch = tcXml.match(/<w:tc(\s[^>]*)?>/);
+      const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
+      return `${tcOpen}${tcPr}` +
+        `<w:p><w:pPr><w:spacing w:after="20" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr><w:t>${escapeXml(label)}</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(val)}</w:t></w:r></w:p>` +
+        `</w:tc>`;
+    };
+
+    const replacements = new Map<number, string>();
+    // R0: replace placeholder text in C0 cleanly; R1: strip ASK fields and show actual values cleanly
+    replacements.set(0, updateRowCells(rows[0].xml, (c) => {
+      if (c.length >= 3) {
+        c[0] = setLabelWithValueCell(c[0], 'REPORT NO.', '');
+        c[1] = setLabelWithValueCell(c[1], 'CONTRACT', '');
+        c[2] = setLabelWithValueCell(c[2], 'CLIENT', '');
+      }
+      return c;
+    }));
+    replacements.set(1, updateRowCells(rows[1].xml, (c) => {
+      if (c.length >= 3) {
+        c[0] = this.fillCellPreservingStyle(c[0], effectiveReportNo);
+        c[1] = this.fillCellPreservingStyle(c[1], effectiveContractNo);
+        c[2] = this.fillCellPreservingStyle(c[2], effectiveClientName);
+      }
+      return c;
+    }));
+    replacements.set(2, updateRowCells(rows[2].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = setLabelWithValueCell(c[0], 'Equipment description', equipmentDesc);
+        c[1] = setLabelWithValueCell(c[1], `MR NO.: ${mrNo}`, `INSPECTION CLASS: ${inspClass}`);
+      }
+      return c;
+    }));
+    replacements.set(4, updateRowCells(rows[4].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = this.fillCellPreservingStyle(c[0], effectiveVendor);
+        c[1] = this.fillCellPreservingStyle(c[1], effectiveOrderNo);
+      }
+      return c;
+    }));
+    replacements.set(6, updateRowCells(rows[6].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = this.fillCellPreservingStyle(c[0], effectiveSubVendor);
+        c[1] = this.fillCellPreservingStyle(c[1], orderDate);
+      }
+      return c;
+    }));
+    replacements.set(8, updateRowCells(rows[8].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = this.fillCellPreservingStyle(c[0], addressForOrder);
+        c[1] = this.fillCellPreservingStyle(c[1], subOrderNo);
+      }
+      return c;
+    }));
+    replacements.set(10, updateRowCells(rows[10].xml, (c) => {
+      if (c.length >= 1) c[0] = this.fillCellPreservingStyle(c[0], inspectionLocation);
+      return c;
+    }));
+    replacements.set(12, updateRowCells(rows[12].xml, (c) => {
+      if (c.length >= 4) {
+        c[0] = this.fillCellPreservingStyle(c[0], inspectorName);
+        c[1] = this.fillCellPreservingStyle(c[1], dateStr);
+        c[2] = this.fillCellPreservingStyle(c[2], nextVisitDate);
+        c[3] = this.fillCellPreservingStyle(c[3], inspectionAgency);
+      }
+      return c;
+    }));
+    replacements.set(14, updateRowCells(rows[14].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = this.fillCellPreservingStyle(c[0], effectiveNotificationNo || effectiveReportNo);
+        c[1] = this.fillCellPreservingStyle(c[1], stageInspection);
+      }
+      return c;
+    }));
+
+    let rebuilt = '';
+    let cursor = 0;
+    for (let i = 0; i < rows.length; i++) {
+      rebuilt += tblXml.substring(cursor, rows[i].start);
+      rebuilt += replacements.get(i) ?? rows[i].xml;
+      cursor = rows[i].end;
+    }
+    rebuilt += tblXml.substring(cursor);
+    rebuilt = rebuilt.replace(/<w:highlight w:val="yellow"\/>/g, '');
+
+    return docXml.substring(0, tblStart) + rebuilt + docXml.substring(tblEnd);
   }
 
   /**
@@ -3270,7 +4817,7 @@ export class ReportService {
     const boldXml = isBold ? '<w:b/><w:bCs/>' : '';
     const newP = `<w:p>${pPr}<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${boldXml}<w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r></w:p>`;
 
-    return tcXml.replace(targetPXml, newP);
+    return tcXml.replace(targetPXml, () => newP);
   }
 
   private appendToLastParagraph(tcXml: string, text: string, isBold: boolean = true): string {
@@ -3283,7 +4830,7 @@ export class ReportService {
     const boldXml = isBold ? '<w:b/><w:bCs/>' : '';
     const runXml = `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${boldXml}<w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve"> ${escapeXml(text)}</w:t></w:r>`;
     const newP = targetPXml.substring(0, pEndIdx) + runXml + '</w:p>';
-    return tcXml.replace(targetPXml, newP);
+    return tcXml.replace(targetPXml, () => newP);
   }
 
   /**
@@ -3849,23 +5396,30 @@ ${rowsXml}
         let buf: Buffer | null = null;
         let ext = 'jpeg';
 
-        // 1. Try persistent database fileData first (survives container restarts)
-        if (p.fileData) {
+        // 1. Try disk storage path first (fast, zero DB memory bloat)
+        const filePath = this.resolvePhotoPath(p.storageKey);
+        if (filePath && fs.existsSync(filePath)) {
           try {
-            buf = Buffer.from(p.fileData, 'base64');
-            const origExt = path.extname(p.originalFilename || p.storageKey || '').toLowerCase().replace('.', '');
-            if (origExt) ext = origExt;
+            buf = fs.readFileSync(filePath);
+            const fileExt = path.extname(filePath).toLowerCase().replace('.', '');
+            if (fileExt) ext = fileExt;
           } catch {}
         }
 
-        // 2. Try disk storage path
+        // 2. Fallback to persistent database fileData fetched one-by-one (survives container restarts)
         if (!buf) {
-          const filePath = this.resolvePhotoPath(p.storageKey);
-          if (filePath && fs.existsSync(filePath)) {
+          let fileData = p.fileData;
+          if (!fileData && p.id) {
             try {
-              buf = fs.readFileSync(filePath);
-              const fileExt = path.extname(filePath).toLowerCase().replace('.', '');
-              if (fileExt) ext = fileExt;
+              const photoRow = await prisma.photo.findUnique({ where: { id: p.id }, select: { fileData: true } });
+              fileData = photoRow?.fileData || null;
+            } catch {}
+          }
+          if (fileData) {
+            try {
+              buf = Buffer.from(fileData, 'base64');
+              const origExt = path.extname(p.originalFilename || p.storageKey || '').toLowerCase().replace('.', '');
+              if (origExt) ext = origExt;
             } catch {}
           }
         }
@@ -3902,7 +5456,13 @@ ${rowsXml}
 
           photoCards.push({
             rId,
-            caption: p.caption || p.category || `Inspection Photo ${i + 1}`,
+            caption: buildCleanPhotoCaption({
+              rawCaption: p.caption,
+              originalFilename: p.originalFilename,
+              category: p.aiSuggestedCategory || p.category,
+              index: i,
+              total: photos.length,
+            }),
             widthPt,
             heightPt,
           });
@@ -4053,15 +5613,86 @@ ${rowsXml}
           content = this.updateFooterXml(content, dateStr, inspection.inspector?.fullName || '');
         }
 
-        zip.file(file, content);
+        zip.file(file, stripInvalidXmlChars(content));
       } catch (err) {
         console.error(`Error updating header/footer ${file}:`, err);
       }
     }
   }
 
+  /**
+   * Normalize legacy Word RTL (<w:bidiVisual/>) + position:absolute VML shapes in KTI headers
+   * (e.g. KTI Flash Inspection Report & KTI Timesheet header2.xml) into a clean LTR inline
+   * 5-column table so Word, LibreOffice PDF, and docx-preview browser preview align identically.
+   */
+  public normalizeKtiFloatingHeader(xml: string): string {
+    if (!xml.includes('position:absolute') || !xml.includes('<v:shape')) {
+      return xml;
+    }
+
+    // Only target tables with the KTI 5-logo VML Row-1 header pattern (has bidiVisual or split 2985+7497 header row with rId1..rId5)
+    const tblStart = xml.indexOf('<w:tbl>');
+    const firstTrEnd = xml.indexOf('</w:tr>', tblStart);
+    if (tblStart === -1 || firstTrEnd === -1) return xml;
+
+    const headerTop = xml.substring(tblStart, firstTrEnd + 7);
+    const hasKtiFiveLogos =
+      headerTop.includes('r:id="rId1"') &&
+      headerTop.includes('r:id="rId2"') &&
+      headerTop.includes('r:id="rId3"') &&
+      headerTop.includes('r:id="rId4"') &&
+      headerTop.includes('r:id="rId5"') &&
+      headerTop.includes('position:absolute');
+
+    if (!hasKtiFiveLogos) return xml;
+
+    const shapetypeMatch = headerTop.match(/<v:shapetype[\s\S]*?<\/v:shapetype>/);
+    const shapetypeXml = shapetypeMatch
+      ? shapetypeMatch[0]
+      : '<v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" o:preferrelative="t" path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f"><v:stroke joinstyle="miter"/><v:path o:extrusionok="f" gradientshapeok="t" o:connecttype="rect"/><o:lock v:ext="edit" aspectratio="t"/></v:shapetype>';
+
+    const buildLogoCell = (
+      colW: number,
+      jc: 'left' | 'center' | 'right',
+      shapeId: string,
+      rId: string,
+      wPt: string,
+      hPt: string,
+      includeShapeType = false
+    ) =>
+      `<w:tc><w:tcPr><w:tcW w:w="${colW}" w:type="dxa"/><w:tcBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/></w:tcBorders><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="${jc}"/></w:pPr><w:r><w:rPr><w:noProof/></w:rPr><w:pict>${includeShapeType ? shapetypeXml : ''}<v:shape id="${shapeId}" type="#_x0000_t75" style="width:${wPt};height:${hPt};visibility:visible"><v:imagedata r:id="${rId}" o:title=""/></v:shape></w:pict></w:r></w:p></w:tc>`;
+
+    const logoRowNestedTbl =
+      `<w:tbl>` +
+      `<w:tblPr><w:tblW w:w="10482" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr>` +
+      `<w:tblGrid><w:gridCol w:w="3400"/><w:gridCol w:w="960"/><w:gridCol w:w="1480"/><w:gridCol w:w="1340"/><w:gridCol w:w="3302"/></w:tblGrid>` +
+      `<w:tr><w:trPr><w:trHeight w:val="1440"/></w:trPr>` +
+      buildLogoCell(3400, 'left', 'Picture 2', 'rId4', '158pt', '62pt', true) +
+      buildLogoCell(960, 'center', 'Picture 5', 'rId1', '38.85pt', '35.45pt') +
+      buildLogoCell(1480, 'center', 'Picture 3', 'rId3', '62.1pt', '62.35pt') +
+      buildLogoCell(1340, 'center', 'Picture 4', 'rId2', '51.05pt', '21.55pt') +
+      buildLogoCell(3302, 'right', 'Picture 1', 'rId5', '153pt', '62.5pt') +
+      `</w:tr></w:tbl>`;
+
+    const normalizedRow1 =
+      `<w:tr><w:trPr><w:trHeight w:val="1530"/><w:jc w:val="center"/></w:trPr>` +
+      `<w:tc><w:tcPr><w:tcW w:w="10482" w:type="dxa"/><w:gridSpan w:val="3"/>` +
+      `<w:tcBorders><w:bottom w:val="single" w:sz="36" w:space="0" w:color="0070C0"/></w:tcBorders>` +
+      `<w:tcMar><w:top w:w="40" w:type="dxa"/><w:left w:w="60" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tcMar>` +
+      `<w:vAlign w:val="center"/></w:tcPr>` +
+      logoRowNestedTbl +
+      `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>` +
+      `</w:tc></w:tr>`;
+
+    const row1Start = xml.indexOf('<w:tr', tblStart);
+    if (row1Start === -1) return xml;
+
+    const tblHeadCleaned = xml.substring(tblStart, row1Start).replace(/<w:bidiVisual\s*\/>/g, '');
+    return xml.substring(0, tblStart) + tblHeadCleaned + normalizedRow1 + xml.substring(firstTrEnd + 7);
+  }
+
   private updateHeaderXml(xml: string, values: { reportNumber: string; reportDate: string; customerName: string; jobNo: string; rev?: string; poNumber?: string; vendorName?: string }): string {
-    let result = xml;
+    let result = this.normalizeKtiFloatingHeader(xml);
 
     function setCellAfter(labelRegex: RegExp, newValue: string) {
       const match = labelRegex.exec(result);
@@ -4089,15 +5720,48 @@ ${rowsXml}
     setCellAfter(/(EVO\s*)?Job\s*No\s*:/i, values.jobNo);
 
     // Safe direct text replacements for Wood P5-DBN and standard templates
-    result = result.replace(/<w:t>IR-XXXX<\/w:t>/g, `<w:t>${escapeXml(values.reportNumber)}</w:t>`);
-    result = result.replace(/<w:t>IR-XX<\/w:t>/g, `<w:t>${escapeXml(values.reportNumber)}</w:t>`);
+    result = result.replace(/<w:t([^>]*)>IR-XXXX<\/w:t>/g, `<w:t$1>${escapeXml(values.reportNumber)}</w:t>`);
+    result = result.replace(/<w:t([^>]*)>IR\s*<\/w:t>([\s\S]{0,450})<w:t([^>]*)>-XXXX<\/w:t>/g, `<w:t$1>${escapeXml(values.reportNumber)}</w:t>$2<w:t$3></w:t>`);
+    result = result.replace(/<w:t([^>]*)>IR-XX<\/w:t>/g, `<w:t$1>${escapeXml(values.reportNumber)}</w:t>`);
+
+    // Wood header2 top-right IR NO box ("P5-DBN- Vendor PO # - Vendor Name -IR-XXXX"): avoid duplicating P5-DBN prefix
+    const fullIrLine = values.reportNumber && /P5[-.]?DBN/i.test(values.reportNumber)
+      ? values.reportNumber
+      : `P5-DBN-${values.poNumber || 'PO'}-${values.vendorName || 'Vendor'}-${values.reportNumber || 'IR-001'}`;
+    result = result.replace(/<w:p\b[\s\S]*?<\/w:p>/g, (pXml) => {
+      const plain = pXml.replace(/<[^>]+>/g, '');
+      if (plain.includes('P5-DBN') && (plain.includes('Vendor PO') || plain.includes('Vendor Name') || plain.includes('-IR-XXXX'))) {
+        return this.fillCellParagraph(`<w:tc>${pXml}</w:tc>`, fullIrLine, 0, true).replace(/^<w:tc>|<\/w:tc>$/g, '');
+      }
+      return pXml;
+    });
+
     if (values.poNumber) {
-      result = result.replace(/<w:t>Vendor PO #<\/w:t>/g, `<w:t>${escapeXml(values.poNumber)}</w:t>`);
+      result = result.replace(/<w:t([^>]*)>Vendor PO #<\/w:t>/g, `<w:t$1>${escapeXml(values.poNumber)}</w:t>`);
     }
     if (values.vendorName) {
-      result = result.replace(/<w:t>Vendor Name<\/w:t>/g, `<w:t>${escapeXml(values.vendorName)}</w:t>`);
+      result = result.replace(/<w:t([^>]*)>Vendor Name<\/w:t>/g, `<w:t$1>${escapeXml(values.vendorName)}</w:t>`);
     }
-    result = result.replace(/<w:t>-IR-XXXX<\/w:t>/g, `<w:t>-${escapeXml(values.reportNumber)}</w:t>`);
+    result = result.replace(/<w:t([^>]*)>-IR-XXXX<\/w:t>/g, `<w:t$1>-${escapeXml(values.reportNumber)}</w:t>`);
+
+    // Wood continuation header1.xml: Row 0 = [ORDER NO. | CONTRACT | CLIENT | ''], Row 1 = data cells by exact column index
+    if (result.includes('INSPECTION REPORT (continuation)')) {
+      const rows = [...result.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+      if (rows.length >= 2) {
+        const r1Tcs = [...rows[1].matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+        if (r1Tcs.length >= 3) {
+          let newRow1 = rows[1];
+          const updated0 = this.fillCellPreservingStyle(r1Tcs[0], values.poNumber || '');
+          const updated1 = this.fillCellPreservingStyle(r1Tcs[1], values.jobNo || '');
+          const updated2 = this.fillCellPreservingStyle(r1Tcs[2], values.customerName || '');
+          const trOpenMatch = newRow1.match(/<w:tr(\s[^>]*)?>/);
+          const trPrMatch = newRow1.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
+          const restCells = r1Tcs.slice(3).join('');
+          newRow1 = `${trOpenMatch ? trOpenMatch[0] : '<w:tr>'}${trPrMatch ? trPrMatch[0] : ''}${updated0}${updated1}${updated2}${restCells}</w:tr>`;
+          result = result.replace(rows[1], newRow1);
+        }
+      }
+    }
     // Remove yellow highlights from header runs
     result = result.replace(/<w:highlight w:val="yellow"\/>/g, '');
 
@@ -4166,6 +5830,19 @@ ${rowsXml}
           }
         }
       }
+    }
+
+    // Wood footer1.xml / footer2.xml: replace Word REF ISSUED / REF DATE field prompts cleanly (scoped strictly per <w:p>)
+    if (result.includes('REF ISSUED') || result.includes('REF DATE')) {
+      result = result.replace(/<w:p\b[\s\S]*?<\/w:p>/g, (pXml) => {
+        if (/REF\s+ISSUED\b/i.test(pXml)) {
+          return this.fillCellParagraph(`<w:tc>${pXml}</w:tc>`, inspectorName || '', 0, false).replace(/^<w:tc>|<\/w:tc>$/g, '');
+        }
+        if (/REF\s+DATE\b/i.test(pXml)) {
+          return this.fillCellParagraph(`<w:tc>${pXml}</w:tc>`, footerDate || '', 0, false).replace(/^<w:tc>|<\/w:tc>$/g, '');
+        }
+        return pXml;
+      });
     }
 
     // 2. Date replacement
@@ -4277,15 +5954,19 @@ ${rowsXml}
       }
     }
 
-    // 2. Try LibreOffice headless if available
-    try {
-      const { execSync } = require('child_process');
-      const outDir = path.dirname(pdfPath);
-      execSync(`soffice --headless --convert-to pdf --outdir "${outDir}" "${docPath}"`, { timeout: 60000, stdio: 'pipe' });
-      if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 1000) {
-        return pdfPath;
-      }
-    } catch {}
+    // 2. Try LibreOffice headless if available (execFileSync avoids shell quoting issues with parens/spaces)
+    const outDir = path.dirname(pdfPath);
+    const loBins = process.platform === 'win32'
+      ? ['soffice', 'C:\\Program Files\\LibreOffice\\program\\soffice.exe', 'C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe']
+      : ['soffice', 'libreoffice', '/usr/bin/soffice', '/usr/bin/libreoffice'];
+    for (const bin of loBins) {
+      try {
+        execFileSync(bin, ['--headless', '--norestore', '--invisible', '--convert-to', 'pdf', '--outdir', outDir, docPath], { timeout: 60000, stdio: 'pipe' });
+        if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 1000) {
+          return pdfPath;
+        }
+      } catch {}
+    }
 
     throw new Error('PDF conversion failed: Neither Microsoft Word COM nor LibreOffice is available on the server.');
   }
@@ -4676,9 +6357,19 @@ ${rowsXml}
       }
     }
 
+    docXml = stripInvalidXmlChars(docXml);
     const xmlValidation = XMLValidator.validate(docXml);
     if (xmlValidation !== true) {
       throw new Error(`Generated timesheet XML is invalid: ${xmlValidation.err.msg} at line ${xmlValidation.err.line}, col ${xmlValidation.err.col}`);
+    }
+
+    // Normalize any KTI floating/RTL VML header shapes so Preview, Word, and PDF render identically
+    for (const hdrFile of Object.keys(zip.files).filter(f => f.includes('header') && f.endsWith('.xml'))) {
+      const hdrXml = await zip.files[hdrFile].async('text');
+      const normalizedHdr = stripInvalidXmlChars(this.normalizeKtiFloatingHeader(hdrXml));
+      if (normalizedHdr !== hdrXml) {
+        zip.file(hdrFile, normalizedHdr);
+      }
     }
 
     zip.file('word/document.xml', docXml);
@@ -4720,6 +6411,324 @@ ${rowsXml}
     } catch {}
 
     return outputPath;
+  }
+
+  /**
+   * Dedicated, isolated renderer for OCA Global Flash Report (FF-3005-0106).
+   * Preserves original branding, checkboxes (FORMCHECKBOX), and footer fields while building
+   * dynamic Inspection Details (clause narrative + nested summary table + outcome bullets).
+   */
+  private async populateOcaFlashReport(
+    zip: JSZip,
+    docXml: string,
+    inspection: any,
+    project: any,
+    rfiExtracted: any,
+    itpExtracted: any,
+    attendedActivities: any[],
+    dateStr: string,
+    dateFormatted: string
+  ): Promise<string> {
+    const rowMatches = [...docXml.matchAll(/<w:tr\b[\s\S]*?<\/w:tr>/g)];
+    if (rowMatches.length < 9) {
+      return docXml;
+    }
+
+    const effectiveProject = [
+      project?.projectName || rfiExtracted?.projectName || itpExtracted?.projectName || '',
+      project?.projectCode || rfiExtracted?.projectNumber ? `(${project?.projectCode || rfiExtracted?.projectNumber})` : '',
+    ].filter(Boolean).join(' ');
+    const effectivePo = project?.poNumber || rfiExtracted?.poNumber || '';
+    const effectiveNotification =
+      (inspection as any).notificationNo ||
+      (inspection as any).noiNumber ||
+      rfiExtracted?.rfiNumber ||
+      inspection.reportNumber ||
+      '';
+    const effectiveVendor = [
+      project?.supplierName || rfiExtracted?.supplierName || rfiExtracted?.vendorName || '',
+      rfiExtracted?.subSupplier || '',
+    ].filter(Boolean).join(' / ');
+    const effectiveLocation = inspection.location || project?.supplierAddress || rfiExtracted?.inspectionLocation || '';
+    const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted?.inspectorName || '';
+
+    const itpNo = inspection.itpNumber || itpExtracted?.itpNumber || rfiExtracted?.itpReference || '';
+    const itpRev = inspection.itpRevision || itpExtracted?.revision || rfiExtracted?.itpRevision || '';
+    const itpFullRef = itpNo && itpRev && !itpNo.includes(itpRev) ? `${itpNo} Rev ${itpRev}` : itpNo;
+
+    const setRowCellText = (rowXml: string, cellIdx: number, text: string, bold = false): string => {
+      const cells = [...rowXml.matchAll(/<w:tc\b[\s\S]*?<\/w:tc>/g)];
+      if (cellIdx < 0 || cellIdx >= cells.length) return rowXml;
+      const m = cells[cellIdx];
+      const cellXml = m[0];
+      const tcPrEnd = cellXml.indexOf('</w:tcPr>');
+      const tcPr = tcPrEnd !== -1 ? cellXml.substring(0, tcPrEnd + 9) : '<w:tcPr/>';
+      const boldTag = bold ? '<w:b/>' : '';
+      const rPr = `<w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:cstheme="minorHAnsi"/>${boldTag}<w:sz w:val="20"/><w:lang w:val="en-GB"/></w:rPr>`;
+      const lines = String(text || '').split(/\r?\n/);
+      const paras = (lines.length ? lines : ['']).map(ln =>
+        `<w:p><w:pPr>${rPr}</w:pPr><w:r>${rPr}<w:t xml:space="preserve">${escapeXml(ln)}</w:t></w:r></w:p>`
+      ).join('');
+      const newCell = `${tcPr}${paras}</w:tc>`;
+      return rowXml.slice(0, m.index!) + newCell + rowXml.slice(m.index! + cellXml.length);
+    };
+
+    const setCheckboxState = (cellXml: string, checked: boolean): string => {
+      const val = checked ? '1' : '0';
+      return cellXml.replace(/<w:checkBox>[\s\S]*?<\/w:checkBox>/g, () =>
+        checked
+          ? `<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked w:val="1"/></w:checkBox>`
+          : `<w:checkBox><w:sizeAuto/><w:default w:val="${val}"/></w:checkBox>`
+      );
+    };
+
+    const setRowCheckboxes = (rowXml: string, activeCellIdx: number): string => {
+      const cells = [...rowXml.matchAll(/<w:tc\b[\s\S]*?<\/w:tc>/g)];
+      let out = '';
+      let cursor = 0;
+      cells.forEach((m, idx) => {
+        out += rowXml.slice(cursor, m.index!);
+        const cellXml = m[0];
+        out += cellXml.includes('<w:checkBox>') ? setCheckboxState(cellXml, idx === activeCellIdx) : cellXml;
+        cursor = m.index! + cellXml.length;
+      });
+      return out + rowXml.slice(cursor);
+    };
+
+    const ocaRun = (text: string, opts?: { bold?: boolean; underline?: boolean; sz?: number }) => {
+      const sz = opts?.sz ?? 20;
+      const bTag = opts?.bold ? '<w:b/>' : '';
+      const uTag = opts?.underline ? '<w:u w:val="single"/>' : '';
+      return `<w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:cstheme="minorHAnsi"/>${bTag}${uTag}<w:sz w:val="${sz}"/><w:lang w:val="en-GB"/></w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+    };
+
+    const ocaBullet = (text: string, sz = 19) =>
+      `<w:p><w:pPr><w:spacing w:before="30" w:after="25" w:line="225" w:lineRule="auto"/><w:ind w:left="360" w:hanging="220"/></w:pPr>${ocaRun('➢ ', { sz })}${ocaRun(text, { sz })}</w:p>`;
+
+    const parseTag = (remarks: string, key: string): string => {
+      const m = remarks.match(new RegExp(`\\[${key}:\\s*([^\\]]+)\\]`, 'i'));
+      return m ? m[1].trim() : '';
+    };
+    const stripTags = (remarks: string): string =>
+      remarks.replace(/\[(?:Report|Drg|Std|Gauge|Project|Mat):[^\]]+\]\s*/gi, '').trim();
+
+    // Build Row 5 Inspection Details XML strictly from DB data
+    const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
+    const results = Array.isArray(inspection.results) ? inspection.results : [];
+
+    const tableEntries: Array<{
+      title: string;
+      projectNo: string;
+      tagNo: string;
+      drawingNo: string;
+      reportNo: string;
+      pressure: string;
+      holding: string;
+      remarks: string;
+    }> = [];
+
+    if (results.length > 0) {
+      for (const r of results) {
+        const rem = String(r.remarks || '');
+        const rep = parseTag(rem, 'Report');
+        const drg = parseTag(rem, 'Drg') || r.item?.areaLocation || '';
+        const proj = parseTag(rem, 'Project') || r.item?.jobNo || project?.projectCode || '';
+        const press = r.testPressure !== null && r.testPressure !== undefined
+          ? `${r.testPressure}${r.pressureUnit ? ' ' + r.pressureUnit : ''}`
+          : '';
+        const hold = r.holdingTimeMin !== null && r.holdingTimeMin !== undefined
+          ? `${r.holdingTimeMin} Minutes`
+          : '';
+        const stLabel = r.status === 'NOT_ACCEPTABLE' ? 'Not Acceptable' : r.status === 'ON_HOLD' ? 'On Hold' : 'Accepted / Satisfactory';
+        tableEntries.push({
+          title: r.item?.itemName || r.activity?.activityName || 'Inspected Item',
+          projectNo: proj,
+          tagNo: r.item?.tagNumber || '',
+          drawingNo: drg,
+          reportNo: rep,
+          pressure: press,
+          holding: hold,
+          remarks: stLabel,
+        });
+      }
+    } else {
+      for (const it of offeredItems) {
+        tableEntries.push({
+          title: it.itemName || it.tagNumber || 'Material / Equipment',
+          projectNo: it.jobNo || project?.projectCode || '',
+          tagNo: it.tagNumber || '',
+          drawingNo: it.areaLocation || '',
+          reportNo: '',
+          pressure: '',
+          holding: '',
+          remarks: 'Offered / Inspected',
+        });
+      }
+    }
+
+    const colWidths = [480, 2200, 860, 1640, 1150, 850, 1000, 820, 880]; // sum = 9880 dxa inside 10188 dxa cell
+    const headers = ['S.No', 'Title / Item Description', 'Project No', 'Tag No', 'Drawing No', 'Report No', 'Test Pressure', 'Holding Time', 'Remarks'];
+    const borderXml = `<w:tcBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tcBorders>`;
+    const cellMar = `<w:tcMar><w:top w:w="50" w:type="dxa"/><w:bottom w:w="50" w:type="dxa"/><w:left w:w="70" w:type="dxa"/><w:right w:w="70" w:type="dxa"/></w:tcMar>`;
+
+    const buildNestedCell = (txt: string, w: number, isHeader = false) => {
+      const shd = isHeader ? `<w:shd w:val="clear" w:color="auto" w:fill="E9EDF4"/>` : '';
+      return `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${borderXml}${shd}${cellMar}<w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="20" w:after="20" w:line="210" w:lineRule="auto"/><w:jc w:val="${isHeader ? 'center' : 'left'}"/></w:pPr>${ocaRun(txt || '-', { bold: isHeader, sz: 17 })}</w:p></w:tc>`;
+    };
+
+    const nestedTblRows: string[] = [];
+    nestedTblRows.push(`<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>${headers.map((h, i) => buildNestedCell(h, colWidths[i], true)).join('')}</w:tr>`);
+    tableEntries.forEach((row, idx) => {
+      const vals = [String(idx + 1), row.title, row.projectNo, row.tagNo, row.drawingNo, row.reportNo, row.pressure, row.holding, row.remarks];
+      nestedTblRows.push(`<w:tr><w:trPr><w:cantSplit/></w:trPr>${vals.map((v, i) => buildNestedCell(v, colWidths[i], false)).join('')}</w:tr>`);
+    });
+
+    const nestedTableXml = tableEntries.length > 0
+      ? `<w:tbl><w:tblPr><w:tblW w:w="9880" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>${colWidths.map(w => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>${nestedTblRows.join('')}</w:tbl>`
+      : '';
+
+    const clausesText = attendedActivities.map((a: any, idx: number) => {
+      const cl = String(a.clauseNumber || `${idx + 1}`).replace(/^(?:clause|itp|sl\.?\s*no\.?)\s*/i, '').trim();
+      const name = String(a.activityName || '').trim();
+      return `${idx + 1}. ITP Clause No ${cl}${name ? ` – ${name}` : ''}:`;
+    });
+
+    const stdSet = new Set<string>();
+    const drgSet = new Set<string>();
+    for (const r of results) {
+      const rem = String(r.remarks || '');
+      const std = parseTag(rem, 'Std');
+      const drg = parseTag(rem, 'Drg');
+      if (std) stdSet.add(std);
+      if (drg) drgSet.add(drg);
+    }
+
+    const detailParas: string[] = [];
+    detailParas.push(`<w:p><w:pPr><w:spacing w:before="40" w:after="60"/></w:pPr>${ocaRun('INSPECTION DETAILS:', { bold: true, underline: true, sz: 20 })}</w:p>`);
+    detailParas.push(ocaBullet(
+      `An inspection visit was carried out${effectiveNotification ? ` in reference to Notification No: ${effectiveNotification}` : ''}${effectivePo ? ` (PO: ${effectivePo})` : ''}${effectiveLocation ? ` at ${effectiveLocation}` : ''}${dateStr ? ` on ${dateStr}` : ''}${effectiveVendor ? ` (Vendor/Sub-Vendor: ${effectiveVendor})` : ''}. The following inspection activities were witnessed and below are the outcomes:`
+    ));
+
+    if (clausesText.length > 0) {
+      detailParas.push(`<w:p><w:pPr><w:spacing w:before="80" w:after="60"/></w:pPr>${ocaRun(clausesText.join('  |  '), { bold: true, underline: true, sz: 19 })}</w:p>`);
+    }
+
+    if (nestedTableXml) {
+      detailParas.push(nestedTableXml);
+      detailParas.push(`<w:p><w:pPr><w:spacing w:before="40" w:after="20"/></w:pPr></w:p>`);
+    }
+
+    if (itpFullRef) {
+      detailParas.push(ocaBullet(`ITP / Document Reference: ${itpFullRef}.`));
+    }
+    if (drgSet.size > 0) {
+      detailParas.push(ocaBullet(`Reference Drawing(s): ${Array.from(drgSet).join(', ')}.`));
+    }
+    if (stdSet.size > 0) {
+      detailParas.push(ocaBullet(`Testing Procedure / Standard(s): ${Array.from(stdSet).join(', ')}.`));
+    }
+
+    const instruments = Array.isArray(inspection.instruments) ? inspection.instruments : [];
+    if (instruments.length > 0) {
+      const instSummary = instruments.map((inst: any) => {
+        const exp = inst.expiryDate ? new Date(inst.expiryDate).toLocaleDateString('en-GB').replace(/\//g, '-') : '';
+        return `${inst.instrumentName} (S/N: ${inst.serialNumber}${exp ? `, Cal Due: ${exp}` : ''})`;
+      }).join('; ');
+      detailParas.push(ocaBullet(`Calibrated Instruments Verified: ${instSummary}.`));
+    }
+
+    for (const r of results) {
+      const rem = String(r.remarks || '');
+      const rep = parseTag(rem, 'Report');
+      const obs = stripTags(rem) || r.leakageObserved || '';
+      const press = r.testPressure !== null && r.testPressure !== undefined ? `${r.testPressure}${r.pressureUnit ? ' ' + r.pressureUnit : ''}` : '';
+      const hold = r.holdingTimeMin !== null && r.holdingTimeMin !== undefined ? `${r.holdingTimeMin} minutes` : '';
+      const partsLine = [
+        `${r.item?.itemName || 'Test Item'}${rep ? ` (Report No. ${rep})` : ''}:`,
+        press ? `Tested at ${press}` : '',
+        r.testMedium ? `using ${r.testMedium}` : '',
+        hold ? `with holding duration of ${hold}` : '',
+        obs ? `${obs}` : '',
+        `Result: ${r.status === 'NOT_ACCEPTABLE' ? 'Not Acceptable' : 'Accepted'}.`,
+      ].filter(Boolean).join(' ');
+      detailParas.push(ocaBullet(partsLine));
+    }
+
+    if (inspection.summaryNarrative) {
+      const narrativeLines = inspection.summaryNarrative
+        .split(/\r?\n/)
+        .map((l: string) => l.trim())
+        .filter((l: string) => l && !/^conducted\s+below\b/i.test(l) && !/^\d+\.\s+/.test(l) && !/^[•\-]\s*itp\s+/i.test(l));
+      const uniqueNarLines = narrativeLines.filter((ln: string) =>
+        results.length === 0 || (!ln.toLowerCase().includes('report no.') && ln.length > 25)
+      );
+      uniqueNarLines.slice(0, results.length === 0 ? 14 : 6).forEach((line: string) => {
+        detailParas.push(ocaBullet(line));
+      });
+    }
+
+    // Update each of the 9 outer rows cleanly
+    const disp = String(inspection.disposition || 'ACCEPTABLE').toUpperCase();
+    const resultActiveCell = disp.includes('NOT') || disp.includes('UNSAT') || disp.includes('REJECT') ? 3
+      : disp.includes('PARTIAL') || disp.includes('HOLD') || disp.includes('CONDITIONAL') ? 2
+      : 1;
+
+    const negObs = (inspection.observations || []).filter((o: any) => o.obsType === 'NEGATIVE');
+    const punchListItems = negObs.filter((o: any) => o.criticality !== 'CRITICAL');
+    const ncrItems = negObs.filter((o: any) => o.criticality === 'CRITICAL');
+    const hasPL = punchListItems.length > 0;
+    const hasNCR = ncrItems.length > 0;
+    const hasDeliveryImpact = Boolean((inspection as any).deliveryImpact);
+
+    let updatedDoc = '';
+    let docCursor = 0;
+    rowMatches.slice(0, 9).forEach((rm, idx) => {
+      updatedDoc += docXml.slice(docCursor, rm.index!);
+      let rXml = rm[0];
+      if (idx === 0) {
+        rXml = setRowCellText(rXml, 1, effectiveProject, true);
+        rXml = setRowCellText(rXml, 3, effectivePo);
+      } else if (idx === 1) {
+        rXml = setRowCellText(rXml, 1, dateStr);
+        rXml = setRowCellText(rXml, 3, effectiveVendor);
+      } else if (idx === 2) {
+        rXml = setRowCellText(rXml, 1, effectiveNotification);
+        rXml = setRowCellText(rXml, 3, effectiveLocation);
+      } else if (idx === 3) {
+        rXml = setRowCheckboxes(rXml, resultActiveCell);
+      } else if (idx === 5) {
+        const tcStart = rXml.indexOf('<w:tc');
+        const tcPrEnd = rXml.indexOf('</w:tcPr>', tcStart);
+        const tcEnd = rXml.lastIndexOf('</w:tc>');
+        if (tcStart !== -1 && tcPrEnd !== -1 && tcEnd !== -1) {
+          rXml = rXml.slice(0, tcPrEnd + 9) + detailParas.join('') + rXml.slice(tcEnd);
+        }
+      } else if (idx === 6) {
+        rXml = setRowCheckboxes(rXml, hasPL ? 1 : 2);
+        rXml = setRowCellText(rXml, 4, hasPL ? punchListItems.map((o: any) => o.comments || o.itemDescription || '').filter(Boolean).join('; ') : 'NA');
+      } else if (idx === 7) {
+        rXml = setRowCheckboxes(rXml, hasNCR ? 1 : 2);
+        rXml = setRowCellText(rXml, 4, hasNCR ? ncrItems.map((o: any) => o.comments || o.itemDescription || '').filter(Boolean).join('; ') : 'NA');
+      } else if (idx === 8) {
+        rXml = setRowCheckboxes(rXml, hasDeliveryImpact ? 1 : 2);
+        rXml = setRowCellText(rXml, 4, hasDeliveryImpact ? String((inspection as any).deliveryDate || '') : 'NA');
+      }
+      updatedDoc += rXml;
+      docCursor = rm.index! + rm[0].length;
+    });
+    updatedDoc += docXml.slice(docCursor);
+
+    // Update footer1.xml placeholders cleanly
+    const footerFile = zip.file('word/footer1.xml');
+    if (footerFile) {
+      let ftrXml = await footerFile.async('string');
+      ftrXml = ftrXml
+        .replace(/Inspector[’']s name/g, escapeXml(inspectorName || 'Inspector'))
+        .replace(/DD\/MM\/YYYY/g, escapeXml(dateFormatted));
+      zip.file('word/footer1.xml', stripInvalidXmlChars(ftrXml));
+    }
+
+    return updatedDoc;
   }
 }
 
