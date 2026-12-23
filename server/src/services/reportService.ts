@@ -1192,21 +1192,49 @@ export class ReportService {
       });
     }
 
-    // Fallback instruments from Calibration Certificates if inspection.instruments is empty
+    // Fallback instruments from Calibration Certificates & supporting document extractions if inspection.instruments is empty
     if (!inspection.instruments || inspection.instruments.length === 0) {
-      const calInstruments = supportingExtractions
-        .filter(s => s.doc?.documentType === 'CALIBRATION_CERTIFICATE' || s.data?.certificateNumber || s.data?.instrumentName)
-        .filter(s => s.data?.instrumentName || s.data?.certificateNumber)
-        .map((s, idx) => ({
-          id: `fallback-inst-${idx + 1}`,
-          instrumentName: s.data.instrumentName || s.doc?.originalFilename || 'Calibrated Instrument',
-          description: s.data.certificateNumber ? `Cert No: ${s.data.certificateNumber}` : (s.doc?.title || ''),
-          serialNumber: s.data.certificateNumber || '',
-          expiryDate: s.data.expiryDate || '',
-          calibrationDue: s.data.expiryDate || 'Valid',
-        }));
-      if (calInstruments.length > 0) {
-        (inspection as any).instruments = calInstruments;
+      const seenInst = new Set<string>();
+      const collectedInsts: any[] = [];
+      for (const s of supportingExtractions) {
+        const list = Array.isArray(s.data?.instruments) ? s.data.instruments : [];
+        for (const item of list) {
+          const name = String(item?.instrumentName || item?.name || '').trim();
+          const serial = String(item?.serialNumber || item?.serialNo || item?.identificationNo || '').trim();
+          const key = `${serial.toLowerCase()}|${name.toLowerCase()}`;
+          if ((name || serial) && !seenInst.has(key)) {
+            seenInst.add(key);
+            collectedInsts.push({
+              id: `fallback-inst-${collectedInsts.length + 1}`,
+              instrumentName: name || 'Calibrated Instrument',
+              description: item?.description || (item?.certificateNo ? `Cert No: ${item.certificateNo}` : ''),
+              serialNumber: serial || item?.certificateNo || '',
+              certificateNo: item?.certificateNo || '',
+              expiryDate: item?.expiryDate || item?.calibrationDue || '',
+              calibrationDue: item?.expiryDate || item?.calibrationDue || 'Valid',
+            });
+          }
+        }
+        if ((s.doc?.documentType === 'CALIBRATION_CERTIFICATE' || s.data?.certificateNumber || s.data?.instrumentName) && (s.data?.instrumentName || s.data?.certificateNumber)) {
+          const name = String(s.data.instrumentName || s.doc?.originalFilename || 'Calibrated Instrument').trim();
+          const serial = String(s.data.serialNumber || s.data.certificateNumber || '').trim();
+          const key = `${serial.toLowerCase()}|${name.toLowerCase()}`;
+          if (!seenInst.has(key)) {
+            seenInst.add(key);
+            collectedInsts.push({
+              id: `fallback-inst-${collectedInsts.length + 1}`,
+              instrumentName: name,
+              description: s.data.certificateNumber ? `Cert No: ${s.data.certificateNumber}` : (s.doc?.title || ''),
+              serialNumber: serial,
+              certificateNo: s.data.certificateNumber || '',
+              expiryDate: s.data.expiryDate || '',
+              calibrationDue: s.data.expiryDate || 'Valid',
+            });
+          }
+        }
+      }
+      if (collectedInsts.length > 0) {
+        (inspection as any).instruments = collectedInsts;
       }
     }
 
@@ -2066,6 +2094,33 @@ export class ReportService {
         }
       }
 
+      // === 2.6b 2.1 P.O. ITEMS NOTIFIED BUT NOT READY FOR INSPECTION (4-Column Table) ===
+      if (isWoodTemplate) {
+        const notReadyIdx = this.findHeaderIndex(docXml, [
+          'P.O. ITEMS NOTIFIED BUT NOT READY FOR INSPECTION',
+          'NOTIFIED BUT NOT READY FOR INSPECTION',
+        ]);
+        if (notReadyIdx !== -1) {
+          const sliceAfter = docXml.substring(notReadyIdx, notReadyIdx + 8000);
+          const poColRel = this.findHeaderIndex(sliceAfter, ['PO Item No.', 'PO Item No', 'PO Item', 'Tag Number']);
+          if (poColRel !== -1) {
+            const unofferedItems = (inspection.items || []).filter((i: any) => i.presentedQty === 0);
+            const notReadyRows: string[][] = unofferedItems.length > 0
+              ? unofferedItems.map((item: any, idx: number) => [
+                  String(item.poItemNo || idx + 1),
+                  String(item.tagNumber || item.materialCode || ''),
+                  String(item.itemName || item.itemDescription || ''),
+                  String(item.orderedQty || 1),
+                ])
+              : [['NA', '', '', '']];
+            docXml = this.replaceTableDataRowsPreservingTemplate(docXml, notReadyIdx + poColRel, notReadyRows, {
+              minDataRows: 1,
+              stopAtRowRegex: /REPORT\s*SUMMARY/i,
+            });
+          }
+        }
+      }
+
       // === 2.7 APPLICABLE STANDARDS TABLE (Table 4 / Section 3 — Clone template rows verbatim!) ===
       const standardsIdx = this.findHeaderIndex(docXml, [
         'Revision (Date)',
@@ -2242,6 +2297,63 @@ export class ReportService {
         }
       }
 
+      // === 2.10b SECTIONS 7.1, 7.2, 8.1, 8.2 & 11 (Wood P5-DBN NA / Observations / Delivery % Cleanup) ===
+      if (isWoodTemplate) {
+        const obsList = (inspection.observations || []) as any[];
+        const sec7MinIdx = Math.max(0, docXml.indexOf('Deviation Against') - 600);
+
+        const ncrTblIdx = docXml.indexOf('Deviation Against');
+        if (ncrTblIdx !== -1) {
+          const ncrObs = obsList.filter(o => /ncr|critical|non.?conform|major/i.test(`${o.category || ''} ${o.severity || ''}`));
+          const ncrRows: string[][] = ncrObs.length > 0
+            ? ncrObs.map((o, i) => [String(o.ncrNo || `NCR-${i + 1}`), String(o.description || o.comments || ''), String(o.clauseNumber || o.deviation || 'ITP'), String(o.status || 'OPEN')])
+            : [['NA', '', '', '']];
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, ncrTblIdx, ncrRows, {
+            minDataRows: 1,
+            stopAtRowRegex: /7\.2\s*REJECTION|REJECTION\s+R?\s*EASON/i,
+          });
+        }
+
+        const rejSearchBase = Math.max(sec7MinIdx, docXml.indexOf('7.2'));
+        const rejSlice = docXml.substring(rejSearchBase, rejSearchBase + 8000);
+        const rejRel = this.findHeaderIndex(rejSlice, ['REJECTION EASON', 'REJECTION REASON']);
+        if (rejRel !== -1) {
+          const rejectedItems = (inspection.items || []).filter((i: any) => /reject|not.?accept/i.test(`${i.result || ''} ${i.status || ''}`));
+          const rejRows: string[][] = rejectedItems.length > 0
+            ? rejectedItems.map((i: any) => [String(i.tagNumber || i.poItemNo || ''), String(i.itemName || ''), String(i.remarks || 'Failed inspection'), 'Rejected'])
+            : [['NA', '', '', '']];
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, rejSearchBase + rejRel, rejRows, { minDataRows: 1 });
+        }
+
+        const outIdx = docXml.indexOf('Outstanding matters / Action');
+        if (outIdx !== -1) {
+          const openObs = obsList.filter(o => !/ncr|reject/i.test(o.category || ''));
+          const outRows: string[][] = openObs.length > 0
+            ? openObs.map((o, i) => [String(i + 1), String(o.description || o.comments || ''), String(o.actionBy || 'Vendor'), dateStr, String(o.status || 'OPEN')])
+            : [['NA', '', '', '', '']];
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, outIdx, outRows, { minDataRows: 1 });
+        }
+
+        const implIdx = docXml.indexOf('IMPLEMENTATION');
+        if (implIdx !== -1) {
+          const recText = (inspection as any).recommendedAction && !/^na$/i.test(String((inspection as any).recommendedAction).trim())
+            ? String((inspection as any).recommendedAction).trim()
+            : '';
+          const recRows: string[][] = recText
+            ? [['1', recText, 'Vendor', dateStr, 'Pending']]
+            : [['NA', '', '', '', '']];
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, implIdx, recRows, { minDataRows: 1 });
+        }
+
+        const delivIdx = this.findHeaderIndex(docXml, ['Actual % Completed:', 'Actual % Completed']);
+        if (delivIdx !== -1) {
+          const pctCompleted = (inspection as any).actualPercentCompleted || '100%';
+          const poDelivDate = (inspection as any).poDeliveryDate || '';
+          const promisedDelivDate = (inspection as any).promisedDeliveryDate || '';
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, delivIdx, [[String(pctCompleted), String(poDelivDate), String(promisedDelivDate)]], { minDataRows: 1 });
+        }
+      }
+
       // === 2.11 RESULTS OF TESTS AND INSPECTION & CERTIFICATION REVIEWED (Boxed Table OR Standalone Paragraphs) ===
       let t11Start = -1;
       let t11End = -1;
@@ -2302,8 +2414,8 @@ export class ReportService {
         /hydro|pressure/i.test(inspection.summaryNarrative || '');
       const hsseText = (inspection as any).hsseNotes ||
         (isHydroScope
-          ? 'Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; hydrostatic test barricade and safe pressure-testing exclusion zone verified with zero HSSE incidents.'
-          : 'Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; work area safety, lifting/handling clearances, and safe access verified with zero HSSE incidents.');
+          ? 'Found satisfactory. Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; hydrostatic test barricade and safe pressure-testing exclusion zone verified with zero HSSE incidents.'
+          : 'Found satisfactory. Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; work area safety, lifting/handling clearances, and safe access verified with zero HSSE incidents.');
 
       // Clear stale template NCR placeholders (e.g., "//" or "Time: 20 HOURS") when there are zero observations
       if ((inspection.observations || []).length === 0) {
@@ -3284,6 +3396,23 @@ export class ReportService {
 
       lines.push(bulletTitle);
       lines.push(` ${narrative}`);
+    }
+
+    // Append concise bullets for items notified but not offered during this visit (presentedQty === 0)
+    const omittedItems = (inspection?.items || []).filter((i: any) => i.presentedQty === 0);
+    if (omittedItems.length > 0) {
+      const seenTags = new Set<string>();
+      for (const item of omittedItems) {
+        const tag = String(item.tagNumber || item.materialCode || item.itemName || '').trim();
+        const serial = String(item.serialNumber || item.serialNo || item.heatNumber || '').trim();
+        const label = serial && !tag.toLowerCase().includes(serial.toLowerCase())
+          ? `${tag}, Heat no ${serial}`
+          : tag;
+        if (label && !seenTags.has(label.toLowerCase())) {
+          seenTags.add(label.toLowerCase());
+          lines.push(`•\tTag:- ${label}:- Not offered`);
+        }
+      }
     }
 
     return lines.join('\n');
@@ -4624,21 +4753,31 @@ export class ReportService {
       if (/REPORT\s*CHECK\s*LIST|LIST\s*OF\s*ATTENDEES/i.test(pText)) break;
 
       if (/REPORT\s*NO\.?|ASK\s*REPORT/i.test(pText) && /CONTRACT|CLIENT|ASK\s*CONTRACT/i.test(pText)) {
-        replacements.set(i, updateRowCells(rows[i].xml, (c) => {
-          if (c.length >= 3) {
-            c[0] = setLabelWithValueCell(c[0], 'REPORT NO.', '');
-            c[1] = setLabelWithValueCell(c[1], 'CONTRACT', '');
-            c[2] = setLabelWithValueCell(c[2], 'CLIENT', '');
-          }
-          return c;
-        }));
         const nextText = i + 1 < rows.length ? plainText(rows[i + 1].xml) : '';
         if (i + 1 < rows.length && !/Equipment\s*description|\bVENDOR\b|\bMR\s*NO/i.test(nextText)) {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 3) {
+              c[0] = setLabelWithValueCell(c[0], 'REPORT NO.', '');
+              c[1] = setLabelWithValueCell(c[1], 'CONTRACT', '');
+              c[2] = setLabelWithValueCell(c[2], 'CLIENT', '');
+            }
+            return c;
+          }));
           replacements.set(i + 1, updateRowCells(rows[i + 1].xml, (c) => {
             if (c.length >= 3) {
               c[0] = this.fillCellPreservingStyle(c[0], effectiveReportNo);
               c[1] = this.fillCellPreservingStyle(c[1], effectiveContractNo);
               c[2] = this.fillCellPreservingStyle(c[2], effectiveClientName);
+            }
+            return c;
+          }));
+          i++;
+        } else {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 3) {
+              c[0] = setLabelWithValueCell(c[0], 'REPORT NO.', effectiveReportNo);
+              c[1] = setLabelWithValueCell(c[1], 'CONTRACT', effectiveContractNo);
+              c[2] = setLabelWithValueCell(c[2], 'CLIENT', effectiveClientName);
             }
             return c;
           }));
@@ -4669,6 +4808,7 @@ export class ReportService {
             }
             return c;
           }));
+          i++;
         }
       } else if (/SUB\s*VENDOR/i.test(pText) && /ORDER\s*DATE/i.test(pText)) {
         replacements.set(i, updateRowCells(rows[i].xml, (c) => {
@@ -4686,6 +4826,7 @@ export class ReportService {
             }
             return c;
           }));
+          i++;
         }
       } else if (/ADDRESS\s*FOR\s*ORDER/i.test(pText)) {
         replacements.set(i, updateRowCells(rows[i].xml, (c) => {
@@ -4703,6 +4844,7 @@ export class ReportService {
             }
             return c;
           }));
+          i++;
         }
       } else if (/INSPECTION\s*LOCATION/i.test(pText)) {
         replacements.set(i, updateRowCells(rows[i].xml, (c) => {
@@ -4714,6 +4856,7 @@ export class ReportService {
             if (c.length >= 1) c[0] = this.fillCellPreservingStyle(c[0], inspectionLocation);
             return c;
           }));
+          i++;
         }
       } else if (/INSPECTOR\s*NAME/i.test(pText)) {
         replacements.set(i, updateRowCells(rows[i].xml, (c) => {
@@ -4739,6 +4882,7 @@ export class ReportService {
             }
             return c;
           }));
+          i++;
         }
       } else if (/NOTIFICATION\s*NUMBER/i.test(pText)) {
         replacements.set(i, updateRowCells(rows[i].xml, (c) => {
@@ -4756,6 +4900,7 @@ export class ReportService {
             }
             return c;
           }));
+          i++;
         }
       }
     }
