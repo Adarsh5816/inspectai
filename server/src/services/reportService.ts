@@ -1568,7 +1568,7 @@ export class ReportService {
           if (tcs.length >= 2 && /w:w="284"/.test(tcs[0][0])) {
             const updatedBox = this.fillCellPreservingStyle(tcs[0][0], 'X')
               .replace('<w:pPr>', '<w:pPr><w:jc w:val="center"/>');
-            docXml = docXml.substring(0, prevTr) + rowSlice.replace(tcs[0][0], updatedBox) + docXml.substring(nextTr);
+            docXml = docXml.substring(0, prevTr) + rowSlice.replace(tcs[0][0], () => updatedBox) + docXml.substring(nextTr);
           }
         }
       };
@@ -1762,7 +1762,13 @@ export class ReportService {
         'Approval Status'
       ]);
       if (drawingsIdx !== -1) {
-        const headerTrStart = docXml.lastIndexOf('<w:tr', drawingsIdx);
+        let headerTrStart = drawingsIdx;
+        while (headerTrStart >= 0) {
+          headerTrStart = docXml.lastIndexOf('<w:tr', headerTrStart - 1);
+          if (headerTrStart === -1) break;
+          const ch = docXml.charAt(headerTrStart + 5);
+          if (ch === ' ' || ch === '>') break;
+        }
         const headerTrEnd = docXml.indexOf('</w:tr>', drawingsIdx) + 7;
         const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
         if (headerTrStart !== -1 && headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
@@ -1883,14 +1889,14 @@ export class ReportService {
       // === 2.11 RESULTS OF TESTS AND INSPECTION & CERTIFICATION REVIEWED (Boxed Table OR Standalone Paragraphs) ===
       let t11Start = -1;
       let t11End = -1;
-      let searchPos = 0;
+      let searchPos = Math.max(0, docXml.indexOf('APPLICABLE VENDOR DOCUMENTS'));
       while ((searchPos = docXml.indexOf('RESULTS OF TESTS', searchPos)) !== -1) {
         const tblStart = this.findPrecedingTableStart(docXml, searchPos);
         if (tblStart !== -1) {
           const tblEnd = this.findMatchingTableEnd(docXml, tblStart);
           if (tblEnd !== -1 && tblEnd > searchPos) {
             const tblXml = docXml.substring(tblStart, tblEnd);
-            if (tblXml.includes('4.1') && tblXml.includes('CERTIFICATION REVIEWED')) {
+            if (tblXml.includes('4.1') && tblXml.includes('CERTIFICATION REVIEWED') && this.extractDirectChildRows(tblXml).length <= 8) {
               t11Start = tblStart;
               t11End = tblEnd;
               break;
@@ -1948,7 +1954,7 @@ export class ReportService {
           const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
           if (rows.length >= 2) {
             const updatedRow1 = this.fillCellParagraph(rows[1], attText, 0, false);
-            docXml = docXml.substring(0, attTblStart) + tblXml.replace(rows[1], updatedRow1) + docXml.substring(attTblEnd);
+            docXml = docXml.substring(0, attTblStart) + tblXml.replace(rows[1], () => updatedRow1) + docXml.substring(attTblEnd);
           }
         }
       } else if (isUnifiedIrFormat) {
@@ -1973,7 +1979,7 @@ export class ReportService {
           const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
           if (rows.length >= 2) {
             const updatedRow1 = this.fillCellParagraph(rows[1], hsseText, 0, false);
-            docXml = docXml.substring(0, hTblStart) + tblXml.replace(rows[1], updatedRow1) + docXml.substring(hTblEnd);
+            docXml = docXml.substring(0, hTblStart) + tblXml.replace(rows[1], () => updatedRow1) + docXml.substring(hTblEnd);
           }
         }
       }
@@ -1990,8 +1996,8 @@ export class ReportService {
             const hoursVal = (inspection as any).durationHours ? String((inspection as any).durationHours) : '8';
             if (cells.length >= 2) {
               const newCell1 = this.fillCellParagraph(cells[1], `${hoursVal} HRS`, 0, true);
-              const updatedRow1 = rows[1].replace(cells[1], newCell1);
-              docXml = docXml.substring(0, mTblStart) + tblXml.replace(rows[1], updatedRow1) + docXml.substring(mTblEnd);
+              const updatedRow1 = rows[1].replace(cells[1], () => newCell1);
+              docXml = docXml.substring(0, mTblStart) + tblXml.replace(rows[1], () => updatedRow1) + docXml.substring(mTblEnd);
             }
           }
         }
@@ -2224,7 +2230,6 @@ export class ReportService {
       'ATTACHMENT: PHOTOS',
       'PHOTO',
       'PICTURES',
-      'ATTACHMENTS',
     ];
 
     let photoHeaderIdx = -1;
@@ -2273,11 +2278,18 @@ export class ReportService {
       if (isWoodTemplate && photos.length === 0 && !isInsideTable) {
         // Leave original 13. PHOTOS grid untouched without disturbing MAN-HOURS below it
       } else if (isInsideTable && !isBannerTable) {
-        // Multi-row table (e.g. Table 13 in master-template): Keep Row 0 and replace rows 1..N
+        // Multi-row table (e.g. Table 13 in master-template): use direct child rows so nested tables never misalign </w:tr>
         const photoResult = await this.embedUploadedPhotos(zip, photos);
-        const row0End = docXml.indexOf('</w:tr>', photoHeaderIdx) + 7;
-        if (row0End > photoHeaderIdx && row0End < tblEnd) {
-          docXml = docXml.substring(0, row0End) + photoResult.rowsXml + docXml.substring(tblEnd - 8);
+        const tblXml = docXml.substring(tblStart, tblEnd);
+        const directRows = this.extractDirectChildRows(tblXml);
+        const relPhotoIdx = photoHeaderIdx - tblStart;
+        const hdrRowIdx = directRows.findIndex(r => relPhotoIdx >= r.start && relPhotoIdx < r.end);
+        const absRow0End = hdrRowIdx !== -1 ? tblStart + directRows[hdrRowIdx].end : (docXml.indexOf('</w:tr>', photoHeaderIdx) + 7);
+        const removedSlice = absRow0End > photoHeaderIdx && absRow0End <= tblEnd - 8
+          ? docXml.substring(absRow0End, tblEnd - 8)
+          : '';
+        if (absRow0End > photoHeaderIdx && absRow0End <= tblEnd - 8 && this.hasBalancedWordStructure(removedSlice)) {
+          docXml = docXml.substring(0, absRow0End) + photoResult.rowsXml + docXml.substring(tblEnd - 8);
         }
       } else {
         const photoResult = await this.embedUploadedPhotos(zip, photos);
@@ -2290,6 +2302,11 @@ export class ReportService {
           const pEnd = docXml.indexOf('</w:p>', photoHeaderIdx);
           replaceStart = pEnd !== -1 ? pEnd + 6 : photoHeaderIdx;
         }
+
+        // If replaceStart sits inside an enclosing table cell (e.g. 1-row banner table nested inside an outer cell),
+        // clamp replaceEnd strictly inside that cell's closing </w:tc>.
+        const enclosingTcStart = this.findPrecedingTagStart(docXml, replaceStart, 'tc');
+        const enclosingTcEnd = enclosingTcStart !== -1 ? this.findMatchingCellEnd(docXml, enclosingTcStart) : -1;
 
         // Determine where photo content ends: look for subsequent major section markers
         const nextMarkers = [
@@ -2308,9 +2325,16 @@ export class ReportService {
           const markerIdx = docXml.indexOf(marker, replaceStart);
           if (markerIdx !== -1) {
             const markerTblStart = this.findPrecedingTableStart(docXml, markerIdx);
+            let pOpen = markerIdx;
+            while (pOpen >= 0) {
+              pOpen = docXml.lastIndexOf('<w:p', pOpen - 1);
+              if (pOpen === -1) break;
+              const ch = docXml.charAt(pOpen + 4);
+              if (ch === ' ' || ch === '>') break;
+            }
             const candidateStart = (markerTblStart !== -1 && markerTblStart >= replaceStart)
               ? markerTblStart
-              : docXml.lastIndexOf('<w:p', markerIdx);
+              : pOpen;
             if (candidateStart !== -1 && candidateStart >= replaceStart) {
               if (nextSectionStart === -1 || candidateStart < nextSectionStart) {
                 nextSectionStart = candidateStart;
@@ -2319,8 +2343,11 @@ export class ReportService {
           }
         }
 
-        // If no subsequent section marker is found, replace up to the document's final <w:sectPr or </w:body>
+        // If no subsequent section marker is found, replace up to enclosing cell end (if any), final <w:sectPr, or </w:body>
         let replaceEnd = nextSectionStart;
+        if (enclosingTcEnd !== -1 && enclosingTcEnd >= replaceStart && (replaceEnd === -1 || replaceEnd > enclosingTcEnd)) {
+          replaceEnd = enclosingTcEnd;
+        }
         if (replaceEnd === -1) {
           const lastSectPr = docXml.lastIndexOf('<w:sectPr');
           if (lastSectPr > replaceStart) {
@@ -2331,8 +2358,13 @@ export class ReportService {
           }
         }
 
-        // Replace the entire photo section (removes ALL sample photo tables/drawings)
-        docXml = docXml.substring(0, replaceStart) + photoResult.tableXml + docXml.substring(replaceEnd);
+        // Replace only if the removed slice is structurally balanced (never leave an unclosed <w:tc>/<w:tr>/<w:tbl>)
+        if (replaceStart !== -1 && replaceEnd >= replaceStart) {
+          const removedSlice = docXml.substring(replaceStart, replaceEnd);
+          if (this.hasBalancedWordStructure(removedSlice)) {
+            docXml = docXml.substring(0, replaceStart) + photoResult.tableXml + docXml.substring(replaceEnd);
+          }
+        }
       }
 
       // Ensure DrawingML namespaces are present on <w:document>
@@ -2597,17 +2629,47 @@ export class ReportService {
   }
 
   /**
-   * Find table start <w:tbl preceding a given character position
+   * Find the truly enclosing <w:tbl or <w:tc opening tag start preceding `pos` (tracking nested open/close depth).
+   * Returns -1 if `pos` is outside all such elements.
+   */
+  private findPrecedingTagStart(docXml: string, pos: number, tagName: 'tbl' | 'tc'): number {
+    const openRe = tagName === 'tbl' ? /<w:tbl[\s>]/g : /<w:tc[\s>]/g;
+    const closeRe = tagName === 'tbl' ? /<\/w:tbl>/g : /<\/w:tc>/g;
+    const events: { index: number; isOpen: boolean }[] = [];
+    let m;
+    while ((m = openRe.exec(docXml)) !== null) {
+      if (m.index >= pos) break;
+      events.push({ index: m.index, isOpen: true });
+    }
+    while ((m = closeRe.exec(docXml)) !== null) {
+      if (m.index >= pos) break;
+      events.push({ index: m.index, isOpen: false });
+    }
+    events.sort((a, b) => a.index - b.index);
+    const stack: number[] = [];
+    for (const ev of events) {
+      if (ev.isOpen) stack.push(ev.index);
+      else if (stack.length > 0) stack.pop();
+    }
+    return stack.length > 0 ? stack[stack.length - 1] : -1;
+  }
+
+  private hasBalancedWordStructure(slice: string): boolean {
+    for (const tag of ['tbl', 'tr', 'tc'] as const) {
+      const openRe = new RegExp(`<w:${tag}[\\s>]`, 'g');
+      const closeRe = new RegExp(`<\\/w:${tag}>`, 'g');
+      const opens = (slice.match(openRe) || []).length;
+      const closes = (slice.match(closeRe) || []).length;
+      if (opens !== closes) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Find enclosing table start <w:tbl containing a given character position (respecting nested tables)
    */
   private findPrecedingTableStart(docXml: string, pos: number): number {
-    const re = /<w:tbl[\s>]/g;
-    let m;
-    let last = -1;
-    while ((m = re.exec(docXml)) !== null) {
-      if (m.index < pos) last = m.index;
-      else break;
-    }
-    return last;
+    return this.findPrecedingTagStart(docXml, pos, 'tbl');
   }
 
   /**
@@ -3866,7 +3928,7 @@ export class ReportService {
     const tcOpenMatch = firstTc.match(/<w:tc(\s[^>]*)?>/);
     const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
     const newTc = `${tcOpen}${tcPr}${paragraphsXml}</w:tc>`;
-    return trXml.replace(firstTc, newTc);
+    return trXml.replace(firstTc, () => newTc);
   }
 
   private insertParagraphsBetweenHeadings(
@@ -3896,6 +3958,8 @@ export class ReportService {
       if (ch === ' ' || ch === '>') break;
     }
     if (endPOpen === -1 || endPOpen < insertStart) return docXml;
+    const removedSlice = docXml.substring(insertStart, endPOpen);
+    if (!this.hasBalancedWordStructure(removedSlice)) return docXml;
 
     return docXml.substring(0, insertStart) + paragraphsXml + docXml.substring(endPOpen);
   }
@@ -4439,7 +4503,7 @@ export class ReportService {
     const boldXml = isBold ? '<w:b/><w:bCs/>' : '';
     const newP = `<w:p>${pPr}<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${boldXml}<w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r></w:p>`;
 
-    return tcXml.replace(targetPXml, newP);
+    return tcXml.replace(targetPXml, () => newP);
   }
 
   private appendToLastParagraph(tcXml: string, text: string, isBold: boolean = true): string {
@@ -4452,7 +4516,7 @@ export class ReportService {
     const boldXml = isBold ? '<w:b/><w:bCs/>' : '';
     const runXml = `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${boldXml}<w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve"> ${escapeXml(text)}</w:t></w:r>`;
     const newP = targetPXml.substring(0, pEndIdx) + runXml + '</w:p>';
-    return tcXml.replace(targetPXml, newP);
+    return tcXml.replace(targetPXml, () => newP);
   }
 
   /**
