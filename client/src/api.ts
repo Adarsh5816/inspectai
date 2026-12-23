@@ -46,6 +46,7 @@ export const getDocuments = (projectId?: string, inspectionId?: string) =>
   api.get('/documents', { params: { ...(projectId ? { projectId } : {}), ...(inspectionId ? { inspectionId } : {}) } });
 export const getDocument = (id: string) => api.get(`/documents/${id}`);
 export const processDocument = (id: string) => api.post(`/documents/${id}/process`);
+export const downloadDocument = (id: string) => api.get(`/documents/${id}/download`, { responseType: 'blob' });
 export const deleteDocument = (id: string) => api.delete(`/documents/${id}`);
 
 // Inspections

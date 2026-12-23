@@ -3192,6 +3192,24 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
     }
   };
 
+  const handleDownloadDoc = async (docId: string, filename: string) => {
+    try {
+      const res = await API.downloadDocument(docId);
+      const contentType = String(res.headers?.['content-type'] || 'application/octet-stream');
+      const blob = new Blob([res.data], { type: contentType });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err: any) {
+      alert(err?.response?.data?.error || 'Failed to download document');
+    }
+  };
+
   const handleDeleteDoc = async (docId: string, filename: string) => {
     if (!confirm(`Delete document "${filename}"?`)) return;
     setDeletingDocId(docId);
@@ -3315,15 +3333,14 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <a
-                          href={`/api/documents/${doc.id}/download`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="font-bold text-sm text-blue-700 hover:text-blue-900 hover:underline truncate"
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadDoc(doc.id, doc.originalFilename)}
+                          className="font-bold text-sm text-blue-700 hover:text-blue-900 hover:underline truncate text-left"
                           title={doc.originalFilename}
                         >
                           {doc.originalFilename}
-                        </a>
+                        </button>
                         <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
                           isRfi
                             ? 'bg-blue-100 text-blue-800 border border-blue-200'
@@ -3394,15 +3411,14 @@ function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onR
                         {syncingDocId === doc.id ? 'Syncing...' : '🔄 Sync ITP'}
                       </button>
                     )}
-                    <a
-                      href={`/api/documents/${doc.id}/download`}
-                      target="_blank"
-                      rel="noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadDoc(doc.id, doc.originalFilename)}
                       className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition"
                       title="Download original file"
                     >
                       ⬇️ Download
-                    </a>
+                    </button>
                     <button
                       onClick={() => handleDeleteDoc(doc.id, doc.originalFilename)}
                       disabled={deletingDocId === doc.id}

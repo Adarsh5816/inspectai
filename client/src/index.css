@@ -16,8 +16,23 @@
   background: #ffffff !important;
   margin-bottom: 2rem !important;
   border: 1px solid #e2e8f0 !important;
+  padding-left: 28px !important;
+  padding-right: 28px !important;
+  width: 840px !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+  overflow-x: visible !important;
+}
+
+.docx-wrapper > section.docx > article,
+.docx-wrapper > section.docx > header,
+.docx-wrapper > section.docx > footer {
+  max-width: 100% !important;
 }
 
 .docx-wrapper > section.docx table {
   border-collapse: collapse !important;
+  max-width: 100% !important;
+  margin-left: 0 !important;
+  box-sizing: border-box !important;
 }
