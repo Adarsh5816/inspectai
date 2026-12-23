@@ -1400,9 +1400,17 @@ export class ReportService {
       docXml.includes('13- PHOTOS') ||
       docXml.includes('13. PHOTOS');
 
+    const reportNoHdrIdx = this.findHeaderIndex(docXml, ['REPORT NO.', 'ASK REPORT']);
+    const reportNoTblStart = reportNoHdrIdx !== -1 ? this.findPrecedingTableStart(docXml, reportNoHdrIdx) : -1;
+    const reportNoTblEnd = reportNoTblStart !== -1 ? this.findMatchingTableEnd(docXml, reportNoTblStart) : -1;
+    const reportNoDirectRows = (reportNoTblStart !== -1 && reportNoTblEnd !== -1)
+      ? this.extractDirectChildRows(docXml.substring(reportNoTblStart, reportNoTblEnd))
+      : [];
+
     const isUnifiedIrFormat =
       docXml.includes('ASK REPORT') ||
-      docXml.includes('ASK CONTRACT');
+      docXml.includes('ASK CONTRACT') ||
+      (isWoodTemplate && reportNoDirectRows.length >= 15);
 
     // === 2.1 PAGE 1 FORM FIELD UPDATES (Non-Wood / KTI & Custom Templates Only — avoids leaking into Wood NCR/Vendor rows) ===
     const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
@@ -1777,32 +1785,28 @@ export class ReportService {
     if (p5SummaryIdx !== -1) {
       const witnessedIdx = docXml.indexOf('INSPECTION AND TESTS WITNESSED:', p5SummaryIdx);
       if (witnessedIdx !== -1) {
-        const rowEnd = docXml.indexOf('</w:tr>', witnessedIdx);
         const summaryText = this.resolveSummaryNarrative(inspection, project, itpFullRef, attendedActivities);
+        const paras = summaryText.split(/\r?\n/).filter(p => p.trim().length > 0);
+        const summaryPs = (paras.length > 0 ? paras : [summaryText]).map(p => {
+          const trimmed = p.trim();
+          const isHeader = /^conducted below/i.test(trimmed);
+          const isEquip = /^\d+\.\s+/i.test(trimmed);
+          const isBullet = /^[•\-\*]/.test(trimmed);
+          const boldTag = (isHeader || isEquip || isBullet) ? '<w:b/><w:bCs/>' : '';
+          const indTag = isEquip ? '<w:ind w:left="720"/>' : isBullet ? '<w:ind w:left="180"/>' : (!isHeader ? '<w:ind w:left="360"/>' : '');
+          return `<w:p><w:pPr>${indTag}<w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:jc w:val="both"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/>${boldTag}</w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/>${boldTag}</w:rPr><w:t xml:space="preserve">${escapeXml(p)}</w:t></w:r></w:p>`;
+        }).join('');
 
-        const instrIdx = docXml.indexOf('Report the inspections and tests witnessed as per', witnessedIdx);
-        if (instrIdx !== -1 && instrIdx < rowEnd) {
-          let pStart = instrIdx;
-          while (pStart >= 0) {
-            pStart = docXml.lastIndexOf('<w:p', pStart);
-            if (pStart === -1) break;
-            const c = docXml.charAt(pStart + 4);
-            if (c === ' ' || c === '>') break;
-            pStart--;
-          }
-          const pEnd = docXml.indexOf('</w:p>', instrIdx) + 6;
-          if (pStart !== -1 && pEnd !== -1 && pEnd > pStart) {
-            const paras = summaryText.split(/\r?\n/).filter(p => p.trim().length > 0);
-            const summaryPs = (paras.length > 0 ? paras : [summaryText]).map(p => {
-              const trimmed = p.trim();
-              const isHeader = /^conducted below/i.test(trimmed);
-              const isEquip = /^\d+\.\s+/i.test(trimmed);
-              const isBullet = /^[•\-\*]/.test(trimmed);
-              const boldTag = (isHeader || isEquip || isBullet) ? '<w:b/><w:bCs/>' : '';
-              const indTag = isEquip ? '<w:ind w:left="720"/>' : isBullet ? '<w:ind w:left="180"/>' : (!isHeader ? '<w:ind w:left="360"/>' : '');
-              return `<w:p><w:pPr>${indTag}<w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:jc w:val="both"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/>${boldTag}</w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/>${boldTag}</w:rPr><w:t xml:space="preserve">${escapeXml(p)}</w:t></w:r></w:p>`;
-            }).join('');
-            docXml = docXml.substring(0, pStart) + summaryPs + docXml.substring(pEnd);
+        const wTcStart = this.findPrecedingTagStart(docXml, witnessedIdx, 'tc');
+        const wTcEnd = wTcStart !== -1 ? this.findMatchingCellEnd(docXml, wTcStart) : -1;
+        const wHeadingPEnd = docXml.indexOf('</w:p>', witnessedIdx);
+        if (wTcStart !== -1 && wTcEnd !== -1 && wHeadingPEnd !== -1 && wHeadingPEnd + 6 <= wTcEnd) {
+          const insertFrom = wHeadingPEnd + 6;
+          const nestedTblInCell = docXml.indexOf('<w:tbl', insertFrom);
+          const insertTo = (nestedTblInCell !== -1 && nestedTblInCell < wTcEnd) ? nestedTblInCell : wTcEnd;
+          const removedSlice = docXml.substring(insertFrom, insertTo);
+          if (this.hasBalancedWordStructure(removedSlice)) {
+            docXml = docXml.substring(0, insertFrom) + summaryPs + docXml.substring(insertTo);
           }
         }
       }
@@ -1815,6 +1819,16 @@ export class ReportService {
       const conclusionsBound = ncBoundIdx !== -1 && ncBoundIdx > concSearchStart
         ? ncBoundIdx
         : (p5TblEnd > concSearchStart ? p5TblEnd : docXml.length);
+
+      // Clear any pre-existing checked marks in CONCLUSIONS when reusing a completed report as template
+      if (concSearchStart !== -1 && conclusionsBound > concSearchStart) {
+        const concRegion = docXml.substring(concSearchStart, conclusionsBound)
+          .replace(/w:char="F0FE"/g, 'w:char="F06F"')
+          .replace(/<w:checkBox><w:sizeAuto\/><w:default w:val="1"\/><w:checked\/><\/w:checkBox>/g, '<w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox>');
+        if (concRegion.length > 0 && this.hasBalancedWordStructure(concRegion) === this.hasBalancedWordStructure(docXml.substring(concSearchStart, conclusionsBound))) {
+          docXml = docXml.substring(0, concSearchStart) + concRegion + docXml.substring(conclusionsBound);
+        }
+      }
 
       const dispLower = (inspection.disposition || '').toLowerCase();
       const hasNonAcceptable = attendedActivities.some((a: any) => {
@@ -1829,24 +1843,30 @@ export class ReportService {
       const hasObservations = (inspection.observations || []).length > 0;
 
       const checkRowBox = (targetText: string, afterText?: string) => {
-        let searchFrom = concSearchStart;
+        const curNc = docXml.indexOf('NON-CONFORMANCE', p5SummaryIdx);
+        const curStart = Math.max(p5SummaryIdx, docXml.indexOf('CONCLUSION', p5SummaryIdx));
+        const curTblEnd = p5TblStart !== -1 ? this.findMatchingTableEnd(docXml, p5TblStart) : -1;
+        const curBound = curNc !== -1 && curNc > curStart ? curNc : (curTblEnd > curStart ? curTblEnd : docXml.length);
+
+        let searchFrom = curStart;
         if (afterText) {
-          const afterIdx = docXml.indexOf(afterText, concSearchStart);
-          if (afterIdx !== -1 && afterIdx < conclusionsBound) {
+          const afterIdx = docXml.indexOf(afterText, curStart);
+          if (afterIdx !== -1 && afterIdx < curBound) {
             searchFrom = afterIdx + afterText.length;
           }
         }
         const idx = docXml.indexOf(targetText, searchFrom);
-        if (idx === -1 || idx >= conclusionsBound) return;
+        if (idx === -1 || idx >= curBound) return;
 
         // 1. Word formField checkbox inside the same row (e.g. ( UPDATED ) P5-DBN)
-        const prevTr = docXml.lastIndexOf('<w:tr', idx);
-        const nextTr = docXml.indexOf('</w:tr>', idx);
+        const prevTr = this.findPrecedingTagStart(docXml, idx, 'tr');
+        const nextTrEnd = prevTr !== -1 ? docXml.indexOf('</w:tr>', idx) : -1;
         const checkIdx = prevTr !== -1 ? docXml.indexOf('<w:checkBox>', prevTr) : -1;
         const checkEnd = checkIdx !== -1 ? docXml.indexOf('</w:checkBox>', checkIdx) : -1;
-        if (checkIdx !== -1 && checkEnd !== -1 && nextTr !== -1 && checkEnd < nextTr) {
+        if (checkIdx !== -1 && checkEnd !== -1 && nextTrEnd !== -1 && checkEnd < nextTrEnd) {
           const checkedXml = '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>';
-          docXml = docXml.substring(0, checkIdx) + checkedXml + docXml.substring(checkEnd + 13);
+          const candidate = docXml.substring(0, checkIdx) + checkedXml + docXml.substring(checkEnd + 13);
+          if (this.hasBalancedWordStructure(candidate)) docXml = candidate;
           return;
         }
 
@@ -1858,7 +1878,7 @@ export class ReportService {
           const ch = docXml.charAt(prevP + 4);
           if (ch === ' ' || ch === '>') break;
         }
-        const symSearchStart = prevP !== -1 ? prevP : Math.max(concSearchStart, idx - 500);
+        const symSearchStart = prevP !== -1 ? prevP : Math.max(curStart, idx - 500);
         const pSlice = docXml.substring(symSearchStart, idx);
         if (pSlice.includes('w:char="F06F"')) {
           const symPos = pSlice.lastIndexOf('w:char="F06F"');
@@ -1867,13 +1887,16 @@ export class ReportService {
         }
 
         // 3. Empty square left cell inside ARE RELEASED / ARE NOT RELEASED 2-col mini-table (IR_format.doc)
-        if (prevTr !== -1 && nextTr !== -1) {
-          const rowSlice = docXml.substring(prevTr, nextTr);
-          const tcs = [...rowSlice.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)];
-          if (tcs.length >= 2 && /w:w="284"/.test(tcs[0][0])) {
-            const updatedBox = this.fillCellPreservingStyle(tcs[0][0], 'X')
+        if (prevTr !== -1 && nextTrEnd !== -1 && nextTrEnd > prevTr) {
+          const rowSlice = docXml.substring(prevTr, nextTrEnd + 7);
+          const directTcs = this.extractDirectChildCells(rowSlice);
+          if (directTcs.length >= 2 && /w:w="284"/.test(directTcs[0].xml)) {
+            const updatedBox = this.fillCellPreservingStyle(directTcs[0].xml, 'X')
               .replace('<w:pPr>', '<w:pPr><w:jc w:val="center"/>');
-            docXml = docXml.substring(0, prevTr) + rowSlice.replace(tcs[0][0], () => updatedBox) + docXml.substring(nextTr);
+            const newRow = rowSlice.substring(0, directTcs[0].start) + updatedBox + rowSlice.substring(directTcs[0].end);
+            if (this.hasBalancedWordStructure(newRow)) {
+              docXml = docXml.substring(0, prevTr) + newRow + docXml.substring(nextTrEnd + 7);
+            }
           }
         }
       };
@@ -2939,12 +2962,12 @@ export class ReportService {
   }
 
   /**
-   * Find the truly enclosing <w:tbl or <w:tc opening tag start preceding `pos` (tracking nested open/close depth).
+   * Find the truly enclosing <w:tbl, <w:tr, or <w:tc opening tag start preceding `pos` (tracking nested open/close depth).
    * Returns -1 if `pos` is outside all such elements.
    */
-  private findPrecedingTagStart(docXml: string, pos: number, tagName: 'tbl' | 'tc'): number {
-    const openRe = tagName === 'tbl' ? /<w:tbl[\s>]/g : /<w:tc[\s>]/g;
-    const closeRe = tagName === 'tbl' ? /<\/w:tbl>/g : /<\/w:tc>/g;
+  private findPrecedingTagStart(docXml: string, pos: number, tagName: 'tbl' | 'tr' | 'tc'): number {
+    const openRe = tagName === 'tbl' ? /<w:tbl[\s>]/g : tagName === 'tr' ? /<w:tr[\s>]/g : /<w:tc[\s>]/g;
+    const closeRe = tagName === 'tbl' ? /<\/w:tbl>/g : tagName === 'tr' ? /<\/w:tr>/g : /<\/w:tc>/g;
     const events: { index: number; isOpen: boolean }[] = [];
     let m;
     while ((m = openRe.exec(docXml)) !== null) {
@@ -2965,14 +2988,22 @@ export class ReportService {
   }
 
   private hasBalancedWordStructure(slice: string): boolean {
-    for (const tag of ['tbl', 'tr', 'tc'] as const) {
-      const openRe = new RegExp(`<w:${tag}[\\s>]`, 'g');
-      const closeRe = new RegExp(`<\\/w:${tag}>`, 'g');
-      const opens = (slice.match(openRe) || []).length;
-      const closes = (slice.match(closeRe) || []).length;
-      if (opens !== closes) return false;
+    const tokenRe = /<(\/)?w:(tbl|tr|tc)([\s>])/g;
+    const stack: ('tbl' | 'tr' | 'tc')[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(slice)) !== null) {
+      const isClose = m[1] === '/';
+      const tag = m[2] as 'tbl' | 'tr' | 'tc';
+      if (!isClose) {
+        stack.push(tag);
+      } else {
+        if (stack.length === 0 || stack[stack.length - 1] !== tag) {
+          return false;
+        }
+        stack.pop();
+      }
     }
-    return true;
+    return stack.length === 0;
   }
 
   /**
@@ -4214,6 +4245,28 @@ export class ReportService {
     return rows;
   }
 
+  private extractDirectChildCells(trXml: string): { start: number; end: number; xml: string }[] {
+    const cells: { start: number; end: number; xml: string }[] = [];
+    const firstTrTagEnd = trXml.indexOf('>');
+    if (firstTrTagEnd === -1) return cells;
+    let pos = firstTrTagEnd + 1;
+    while (pos < trXml.length) {
+      const nextTcOpen = trXml.indexOf('<w:tc', pos);
+      if (nextTcOpen === -1) break;
+      const afterChar = trXml.charAt(nextTcOpen + 5);
+      if (afterChar !== ' ' && afterChar !== '>') {
+        pos = nextTcOpen + 5;
+        continue;
+      }
+      const tcClosePos = this.findMatchingCellEnd(trXml, nextTcOpen);
+      if (tcClosePos === -1) break;
+      const tcEnd = tcClosePos + 7;
+      cells.push({ start: nextTcOpen, end: tcEnd, xml: trXml.substring(nextTcOpen, tcEnd) });
+      pos = tcEnd;
+    }
+    return cells;
+  }
+
   private fillCellPreservingStyle(tcXml: string, text: string): string {
     const tcPrMatch = tcXml.match(/<w:tcPr[\s\S]*?<\/w:tcPr>/);
     const tcPr = tcPrMatch ? tcPrMatch[0] : '';
@@ -4234,15 +4287,15 @@ export class ReportService {
   }
 
   private replaceCellParagraphsPreservingTcPr(trXml: string, paragraphsXml: string): string {
-    const tcs = [...trXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)];
+    const tcs = this.extractDirectChildCells(trXml);
     if (tcs.length === 0) return trXml;
-    const firstTc = tcs[0][0];
+    const firstTc = tcs[0].xml;
     const tcPrMatch = firstTc.match(/<w:tcPr[\s\S]*?<\/w:tcPr>/);
     const tcPr = tcPrMatch ? tcPrMatch[0] : '';
     const tcOpenMatch = firstTc.match(/<w:tc(\s[^>]*)?>/);
     const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
     const newTc = `${tcOpen}${tcPr}${paragraphsXml}</w:tc>`;
-    return trXml.replace(firstTc, () => newTc);
+    return trXml.substring(0, tcs[0].start) + newTc + trXml.substring(tcs[0].end);
   }
 
   private insertParagraphsBetweenHeadings(
@@ -4312,7 +4365,7 @@ export class ReportService {
     const trPr = trPrMatch ? trPrMatch[0] : '';
     const trOpenMatch = templateRowXml.match(/<w:tr(\s[^>]*)?>/);
     const trOpen = trOpenMatch ? trOpenMatch[0] : '<w:tr>';
-    const templateCells = [...templateRowXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+    const templateCells = this.extractDirectChildCells(templateRowXml).map(c => c.xml);
     if (templateCells.length === 0) return docXml;
 
     const minRows = opts?.minDataRows ?? 1;
@@ -4493,7 +4546,7 @@ export class ReportService {
       : 'NA';
 
     const updateRowCells = (rowXml: string, updater: (cells: string[]) => string[]): string => {
-      const cells = [...rowXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+      const cells = this.extractDirectChildCells(rowXml).map(c => c.xml);
       const updated = updater(cells);
       const trPrMatch = rowXml.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
       const trPr = trPrMatch ? trPrMatch[0] : '';
@@ -4643,9 +4696,9 @@ export class ReportService {
     const tblEnd = this.findMatchingTableEnd(docXml, tblStart);
     if (tblStart === -1 || tblEnd === -1) return docXml;
 
-    let t1Xml = docXml.substring(tblStart, tblEnd);
-    const rows = [...t1Xml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
-    if (rows.length < 8) return docXml;
+    const t1Xml = docXml.substring(tblStart, tblEnd);
+    const directRows = this.extractDirectChildRows(t1Xml);
+    if (directRows.length < 8) return docXml;
 
     const effectiveNotificationNo = (inspection as any).notificationNo ||
       (inspection as any).noiNumber ||
@@ -4737,72 +4790,57 @@ export class ReportService {
       ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB')
       : 'NA';
 
-    // Process each row
+    // Process each direct row cleanly without touching nested tables/rows in Table 1
+    const updatedRows = new Map<number, string>();
     for (let r = 0; r < 8; r++) {
-      const cells = [...rows[r].matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+      const rowXml = directRows[r].xml;
+      const cells = this.extractDirectChildCells(rowXml).map(c => c.xml);
       if (r === 0 && cells.length >= 4) {
-        // Cell 1: Report No (replace placeholder and strip highlight)
         cells[1] = this.fillCellParagraph(cells[1], effectiveReportNo, 0, true);
         cells[1] = cells[1].replace(/<w:highlight\s+w:val="[^"]*"\/>/g, '');
-        // Cell 2: CONTRACT
         cells[2] = `<w:tc><w:tcPr><w:tcW w:w="2691" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:bCs/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">CONTRACT : ${escapeXml(effectiveContractNo)}</w:t></w:r></w:p></w:tc>`;
-        // Cell 3: CLIENT
         cells[3] = `<w:tc><w:tcPr><w:tcW w:w="2691" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:bCs/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">CLIENT : ${escapeXml(effectiveClientName)}</w:t></w:r></w:p></w:tc>`;
       } else if (r === 1 && cells.length >= 4) {
-        // Cell 1: Equipment description
         cells[1] = this.fillCellParagraph(cells[1], equipmentDesc, 0, false);
-        // Cell 3: MR NO / INSPECTION CLASS
         cells[3] = this.fillCellParagraph(cells[3], mrNoAndClass, 0, false);
       } else if (r === 2 && cells.length >= 4) {
-        // Cell 1: VENDOR
         cells[1] = this.fillCellParagraph(cells[1], effectiveVendor, 0, false);
-        // Cell 3: ORDER NO
         cells[3] = this.fillCellParagraph(cells[3], effectiveOrderNo, 0, false);
       } else if (r === 3 && cells.length >= 4) {
-        // Cell 1: SUB VENDOR
         cells[1] = this.fillCellParagraph(cells[1], effectiveSubVendor, 0, false);
-        // Cell 3: ORDER DATE
         cells[3] = this.fillCellParagraph(cells[3], orderDate, 0, false);
       } else if (r === 4 && cells.length >= 4) {
-        // Cell 1: ADDRESS FOR ORDER
         cells[1] = this.fillCellParagraph(cells[1], addressForOrder, 0, false);
-        // Cell 3: SUB ORDER NO
         cells[3] = this.fillCellParagraph(cells[3], subOrderNo, 0, false);
       } else if (r === 5 && cells.length >= 2) {
-        // Cell 1: INSPECTION LOCATION
         cells[1] = this.fillCellParagraph(cells[1], inspectionLocation, 0, false);
       } else if (r === 6 && cells.length >= 4) {
-        // Cell 0: INSPECTOR NAME
         cells[0] = this.fillCellParagraph(cells[0], inspectorName, 1, false);
-        // Cell 2: DATE OF VISIT
         cells[2] = this.fillCellParagraph(cells[2], dateStr, 1, false);
-        // Cell 3: INSPECTION AGENCY
         cells[3] = this.fillCellParagraph(cells[3], inspectionAgency, 1, false);
       } else if (r === 7 && cells.length >= 4) {
-        // Cell 0: NOTIFICATION NUMBER
         cells[0] = this.fillCellParagraph(cells[0], effectiveNotificationNo || effectiveReportNo, 1, false);
-        // Cell 1: STAGE INSPECTION
         cells[1] = this.fillCellParagraph(cells[1], stageInspection, 1, false);
-        // Cell 2: DATE OF NEXT VISIT
         cells[2] = this.fillCellParagraph(cells[2], nextVisitDate, 1, false);
       }
 
-      const trPrMatch = rows[r].match(/<w:trPr[\s\S]*?<\/w:trPr>/);
+      const trPrMatch = rowXml.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
       const trPr = trPrMatch ? trPrMatch[0] : '';
-      const trOpenMatch = rows[r].match(/<w:tr(\s[^>]*)?>/);
+      const trOpenMatch = rowXml.match(/<w:tr(\s[^>]*)?>/);
       const trOpen = trOpenMatch ? trOpenMatch[0] : '<w:tr>';
-      rows[r] = `${trOpen}${trPr}${cells.join('')}</w:tr>`;
+      updatedRows.set(r, `${trOpen}${trPr}${cells.join('')}</w:tr>`);
     }
 
-    const tblPrMatch = t1Xml.match(/<w:tblPr[\s\S]*?<\/w:tblPr>/);
-    const tblPr = tblPrMatch ? tblPrMatch[0] : '';
-    const tblGridMatch = t1Xml.match(/<w:tblGrid[\s\S]*?<\/w:tblGrid>/);
-    const tblGrid = tblGridMatch ? tblGridMatch[0] : '';
-    const tblOpenMatch = t1Xml.match(/<w:tbl(\s[^>]*)?>/);
-    const tblOpen = tblOpenMatch ? tblOpenMatch[0] : '<w:tbl>';
-
-    const newT1Xml = `${tblOpen}${tblPr}${tblGrid}${rows.join('')}</w:tbl>`;
-    return docXml.substring(0, tblStart) + newT1Xml + docXml.substring(tblEnd);
+    let rebuiltT1 = '';
+    let cursor = 0;
+    for (let i = 0; i < directRows.length; i++) {
+      rebuiltT1 += t1Xml.substring(cursor, directRows[i].start);
+      rebuiltT1 += updatedRows.get(i) ?? directRows[i].xml;
+      cursor = directRows[i].end;
+    }
+    rebuiltT1 += t1Xml.substring(cursor);
+    if (!this.hasBalancedWordStructure(rebuiltT1)) return docXml;
+    return docXml.substring(0, tblStart) + rebuiltT1 + docXml.substring(tblEnd);
   }
 
   private fillCellParagraph(tcXml: string, text: string, paraIndex: number = 0, isBold: boolean = false): string {
