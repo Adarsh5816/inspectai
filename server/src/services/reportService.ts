@@ -803,7 +803,13 @@ export class ReportService {
       : (Array.isArray(itpExtracted.activities) ? itpExtracted.activities : []);
 
     if (!(inspection as any).applicableStandards && Array.isArray(itpExtracted.standards) && itpExtracted.standards.length > 0) {
-      (inspection as any).applicableStandards = JSON.stringify(itpExtracted.standards);
+      const cleanedStds = itpExtracted.standards.filter((s: any) => {
+        const lbl = String(typeof s === 'string' ? s : (s?.docNo || s?.code || '')).trim();
+        return lbl && !/^ASME\s+(?:Authorized|AI)$/i.test(lbl);
+      });
+      if (cleanedStds.length > 0) {
+        (inspection as any).applicableStandards = JSON.stringify(cleanedStds);
+      }
     }
     if (!(inspection as any).applicableDrawings && Array.isArray(itpExtracted.drawings) && itpExtracted.drawings.length > 0) {
       (inspection as any).applicableDrawings = JSON.stringify(itpExtracted.drawings);
@@ -954,63 +960,6 @@ export class ReportService {
     }
     const effectiveProjectName = project.projectName || rfiExtracted.projectName || itpExtracted.projectName || '';
 
-    // === 2.1 PAGE 1 FORM FIELD UPDATES (Robust Label Matching for Blank & Custom Templates) ===
-    const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
-    const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
-    const supplierJobs = listToRender.map((i: any) => i.jobNo).filter(Boolean).join(', ');
-
-    // PO Number
-    docXml = this.setCellValueAfterLabel(docXml, 'P.O. No:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'PO No:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'P.O. No.:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'PO No.:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No:', project.poNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No.:', project.poNumber || '');
-
-    // Requisition & Report No
-    docXml = this.setCellValueAfterLabel(docXml, 'Requisition No:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Requisition No.:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Report No:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Report No.:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No:', inspection.reportNumber || '');
-    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No.:', inspection.reportNumber || '');
-
-    // Dates
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Order:', rfiExtracted.orderDate || dateLong);
-    docXml = this.setCellValueAfterLabel(docXml, 'Date(s) of Visit(s):', dateStr);
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Visit:', dateStr);
-    docXml = this.setCellValueAfterLabel(docXml, 'Inspection Date:', dateStr);
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Previous Visit:', inspection.previousVisitDate ? new Date(inspection.previousVisitDate).toLocaleDateString('en-GB') : 'NA');
-    docXml = this.setCellValueAfterLabel(docXml, 'Date of Next Scheduled Visit:', inspection.nextVisitDate ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB') : 'NA');
-
-    // Supplier Job No & Project Name
-    docXml = this.setCellValueAfterLabel(docXml, 'Supplier Job No:', supplierJobs);
-    docXml = this.setCellValueAfterLabel(docXml, 'Job No:', supplierJobs);
-    docXml = this.setCellValueAfterLabel(docXml, 'Project Name:', effectiveProjectName);
-    docXml = this.setCellValueAfterLabel(docXml, 'Project:', effectiveProjectName);
-
-    // Supplier & Location
-    const supplierFull = [project.supplierName, project.supplierAddress].filter(Boolean).join('\n') || project.supplierName || rfiExtracted.supplierName || '';
-    docXml = this.setCellValueAfterLabel(docXml, 'Supplier:', supplierFull);
-    docXml = this.setCellValueAfterLabel(docXml, 'Vendor:', supplierFull);
-    docXml = this.setCellValueAfterLabel(docXml, 'Manufacturer:', supplierFull);
-    const effectiveLocation = inspection.location || project.supplierAddress || rfiExtracted.inspectionLocation || '';
-    docXml = this.setCellValueAfterLabel(docXml, 'Location:', effectiveLocation);
-    docXml = this.setCellValueAfterLabel(docXml, 'Place of Inspection:', effectiveLocation);
-
-    // Customer
-    if (project.customerName) {
-      docXml = this.setCellValueAfterLabel(docXml, 'Customer:', project.customerName);
-      docXml = this.setCellValueAfterLabel(docXml, 'Client:', project.customerName);
-      docXml = this.setCellValueAfterLabel(docXml, 'Customer Name:', project.customerName);
-      docXml = this.setCellValueAfterLabel(docXml, 'Client Name:', project.customerName);
-    }
-    if (project.customerAddress) {
-      docXml = this.setCellValueAfterLabel(docXml, 'Address:', project.customerAddress);
-    }
-
-    // Filter attended activities (or fall back to all inspection activities if none are graded yet)
-
     const isFlashReport = (tplName || '').toLowerCase().includes('flash') ||
       docXml.includes('Items Inspected / Activities / Results') ||
       docXml.includes('Flash Report No');
@@ -1018,8 +967,72 @@ export class ReportService {
     const isWoodTemplate = (tplName || '').toLowerCase().includes('p5') ||
       (tplName || '').toLowerCase().includes('wood') ||
       docXml.includes('P5-DBN') ||
-      docXml.includes('4.1- RESULTS OF TESTS AND INSPECTION') ||
-      docXml.includes('13- PHOTOS');
+      docXml.includes('RESULTS OF TESTS AND INSPECTION') ||
+      docXml.includes('13- PHOTOS') ||
+      docXml.includes('13. PHOTOS');
+
+    const isUnifiedIrFormat =
+      docXml.includes('ASK REPORT') ||
+      docXml.includes('ASK CONTRACT');
+
+    // === 2.1 PAGE 1 FORM FIELD UPDATES (Non-Wood / KTI & Custom Templates Only — avoids leaking into Wood NCR/Vendor rows) ===
+    const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
+    const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
+    const supplierJobs = listToRender.map((i: any) => i.jobNo).filter(Boolean).join(', ');
+    const effectiveLocation = inspection.location || project.supplierAddress || rfiExtracted.inspectionLocation || '';
+
+    if (!isWoodTemplate) {
+      // PO Number
+      docXml = this.setCellValueAfterLabel(docXml, 'P.O. No:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'PO No:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'P.O. No.:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'PO No.:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No:', project.poNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Purchase Order No.:', project.poNumber || '');
+
+      // Requisition & Report No
+      docXml = this.setCellValueAfterLabel(docXml, 'Requisition No:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Requisition No.:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Report No:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Report No.:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No:', inspection.reportNumber || '');
+      docXml = this.setCellValueAfterLabel(docXml, 'Inspection Report No.:', inspection.reportNumber || '');
+
+      // Dates
+      docXml = this.setCellValueAfterLabel(docXml, 'Date of Order:', rfiExtracted.orderDate || dateLong);
+      docXml = this.setCellValueAfterLabel(docXml, 'Date(s) of Visit(s):', dateStr);
+      docXml = this.setCellValueAfterLabel(docXml, 'Date of Visit:', dateStr);
+      docXml = this.setCellValueAfterLabel(docXml, 'Inspection Date:', dateStr);
+      docXml = this.setCellValueAfterLabel(docXml, 'Date of Previous Visit:', inspection.previousVisitDate ? new Date(inspection.previousVisitDate).toLocaleDateString('en-GB') : 'NA');
+      docXml = this.setCellValueAfterLabel(docXml, 'Date of Next Scheduled Visit:', inspection.nextVisitDate ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB') : 'NA');
+
+      // Supplier Job No & Project Name
+      docXml = this.setCellValueAfterLabel(docXml, 'Supplier Job No:', supplierJobs);
+      docXml = this.setCellValueAfterLabel(docXml, 'Job No:', supplierJobs);
+      docXml = this.setCellValueAfterLabel(docXml, 'Project Name:', effectiveProjectName);
+      docXml = this.setCellValueAfterLabel(docXml, 'Project:', effectiveProjectName);
+
+      // Supplier & Location
+      const supplierFull = [project.supplierName, project.supplierAddress].filter(Boolean).join('\n') || project.supplierName || rfiExtracted.supplierName || '';
+      docXml = this.setCellValueAfterLabel(docXml, 'Supplier:', supplierFull);
+      docXml = this.setCellValueAfterLabel(docXml, 'Vendor:', supplierFull);
+      docXml = this.setCellValueAfterLabel(docXml, 'Manufacturer:', supplierFull);
+      docXml = this.setCellValueAfterLabel(docXml, 'Location:', effectiveLocation);
+      docXml = this.setCellValueAfterLabel(docXml, 'Place of Inspection:', effectiveLocation);
+
+      // Customer
+      if (project.customerName) {
+        docXml = this.setCellValueAfterLabel(docXml, 'Customer:', project.customerName);
+        docXml = this.setCellValueAfterLabel(docXml, 'Client:', project.customerName);
+        docXml = this.setCellValueAfterLabel(docXml, 'Customer Name:', project.customerName);
+        docXml = this.setCellValueAfterLabel(docXml, 'Client Name:', project.customerName);
+      }
+      if (project.customerAddress) {
+        docXml = this.setCellValueAfterLabel(docXml, 'Address:', project.customerAddress);
+      }
+    }
+
+    // Filter attended activities (or fall back to all inspection activities if none are graded yet)
 
     // Resolve effective header values with fallback hierarchy (Inspection model -> Project model -> AI Extracted -> defaults)
     const effectiveNotificationNo = (inspection as any).notificationNo ||
@@ -1060,9 +1073,13 @@ export class ReportService {
 
     const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted.inspectorName || '';
 
-    // Wood Template Table 1 Header Population
+    // Wood Template Table 1 / Unified Top Header Population
     if (isWoodTemplate) {
-      docXml = this.populateWoodTable1(docXml, inspection, project, dateStr, rfiExtracted, itpExtracted, attendedActivities);
+      if (isUnifiedIrFormat) {
+        docXml = this.populateWoodUnifiedHeader(docXml, inspection, project, dateStr, rfiExtracted, itpExtracted, attendedActivities);
+      } else {
+        docXml = this.populateWoodTable1(docXml, inspection, project, dateStr, rfiExtracted, itpExtracted, attendedActivities);
+      }
     }
 
     // Flash Report Table 1 & Table 2 Header Fields
@@ -1360,7 +1377,11 @@ export class ReportService {
       // Check appropriate CONCLUSIONS checkboxes based on inspection type, disposition, and activity/observation status
       const p5TblStart = this.findPrecedingTableStart(docXml, p5SummaryIdx);
       const p5TblEnd = p5TblStart !== -1 ? this.findMatchingTableEnd(docXml, p5TblStart) : -1;
-      const conclusionsBound = p5TblEnd !== -1 ? p5TblEnd : docXml.length;
+      const ncBoundIdx = docXml.indexOf('NON-CONFORMANCE', p5SummaryIdx);
+      const concSearchStart = Math.max(p5SummaryIdx, docXml.indexOf('CONCLUSION', p5SummaryIdx));
+      const conclusionsBound = ncBoundIdx !== -1 && ncBoundIdx > concSearchStart
+        ? ncBoundIdx
+        : (p5TblEnd > concSearchStart ? p5TblEnd : docXml.length);
 
       const dispLower = (inspection.disposition || '').toLowerCase();
       const hasNonAcceptable = attendedActivities.some((a: any) => {
@@ -1374,16 +1395,52 @@ export class ReportService {
         attendedActivities.some((a: any) => /release\s*note|before\s*shipment|final\s*inspection|final\s*release|dispatch|shipment/i.test(a.activityName || ''));
       const hasObservations = (inspection.observations || []).length > 0;
 
-      const checkRowBox = (targetText: string) => {
-        const idx = docXml.indexOf(targetText, p5SummaryIdx);
-        if (idx !== -1 && idx < conclusionsBound) {
-          const prevTr = docXml.lastIndexOf('<w:tr', idx);
-          const nextTr = docXml.indexOf('</w:tr>', idx);
-          const checkIdx = docXml.indexOf('<w:checkBox>', prevTr);
-          const checkEnd = docXml.indexOf('</w:checkBox>', checkIdx);
-          if (checkIdx !== -1 && checkEnd !== -1 && checkEnd < nextTr) {
-            const checkedXml = '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>';
-            docXml = docXml.substring(0, checkIdx) + checkedXml + docXml.substring(checkEnd + 13);
+      const checkRowBox = (targetText: string, afterText?: string) => {
+        let searchFrom = concSearchStart;
+        if (afterText) {
+          const afterIdx = docXml.indexOf(afterText, concSearchStart);
+          if (afterIdx !== -1 && afterIdx < conclusionsBound) {
+            searchFrom = afterIdx + afterText.length;
+          }
+        }
+        const idx = docXml.indexOf(targetText, searchFrom);
+        if (idx === -1 || idx >= conclusionsBound) return;
+
+        // 1. Word formField checkbox inside the same row (e.g. ( UPDATED ) P5-DBN)
+        const prevTr = docXml.lastIndexOf('<w:tr', idx);
+        const nextTr = docXml.indexOf('</w:tr>', idx);
+        const checkIdx = prevTr !== -1 ? docXml.indexOf('<w:checkBox>', prevTr) : -1;
+        const checkEnd = checkIdx !== -1 ? docXml.indexOf('</w:checkBox>', checkIdx) : -1;
+        if (checkIdx !== -1 && checkEnd !== -1 && nextTr !== -1 && checkEnd < nextTr) {
+          const checkedXml = '<w:checkBox><w:sizeAuto/><w:default w:val="1"/><w:checked/></w:checkBox>';
+          docXml = docXml.substring(0, checkIdx) + checkedXml + docXml.substring(checkEnd + 13);
+          return;
+        }
+
+        // 2. Wingdings symbol checkbox inside a standalone <w:p> paragraph (avoid matching <w:pPr>/<w:proofErr>)
+        let prevP = idx;
+        while (prevP >= 0) {
+          prevP = docXml.lastIndexOf('<w:p', prevP - 1);
+          if (prevP === -1) break;
+          const ch = docXml.charAt(prevP + 4);
+          if (ch === ' ' || ch === '>') break;
+        }
+        const symSearchStart = prevP !== -1 ? prevP : Math.max(concSearchStart, idx - 500);
+        const pSlice = docXml.substring(symSearchStart, idx);
+        if (pSlice.includes('w:char="F06F"')) {
+          const symPos = pSlice.lastIndexOf('w:char="F06F"');
+          docXml = docXml.substring(0, symSearchStart + symPos) + 'w:char="F0FE"' + docXml.substring(symSearchStart + symPos + 'w:char="F06F"'.length);
+          return;
+        }
+
+        // 3. Empty square left cell inside ARE RELEASED / ARE NOT RELEASED 2-col mini-table (IR_format.doc)
+        if (prevTr !== -1 && nextTr !== -1) {
+          const rowSlice = docXml.substring(prevTr, nextTr);
+          const tcs = [...rowSlice.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)];
+          if (tcs.length >= 2 && /w:w="284"/.test(tcs[0][0])) {
+            const updatedBox = this.fillCellPreservingStyle(tcs[0][0], 'X')
+              .replace('<w:pPr>', '<w:pPr><w:jc w:val="center"/>');
+            docXml = docXml.substring(0, prevTr) + rowSlice.replace(tcs[0][0], updatedBox) + docXml.substring(nextTr);
           }
         }
       };
@@ -1396,11 +1453,11 @@ export class ReportService {
       } else {
         checkRowBox('ARE RELEASED');
         if (isFinalInspection) {
-          checkRowBox('shipment.');
+          checkRowBox('shipment');
         } else if (hasObservations) {
           checkRowBox('subject to completion of the works listed in sect. 8');
         } else {
-          checkRowBox('further fabrication stages.');
+          checkRowBox('further fabrication stages', 'listed in sect. 8');
         }
       }
     }
@@ -1476,7 +1533,7 @@ export class ReportService {
         }
       }
 
-      // === 2.6 5-COLUMN MATERIALS OFFERED TABLE (Table 6) ===
+      // === 2.6 5-COLUMN MATERIALS OFFERED TABLE (Strictly clone template rows to preserve format!) ===
       const fiveColIdx = this.findHeaderIndex(docXml, [
         'Tag Number /  Material Code',
         'Tag Number / Material Code',
@@ -1484,15 +1541,48 @@ export class ReportService {
         'ITP Step No'
       ]);
       if (fiveColIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', fiveColIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          const materialRows = this.buildFiveColumnMaterialRowsXml(inspection.items || [], undefined, inspection);
-          docXml = docXml.substring(0, headerTrEnd) + materialRows + docXml.substring(innerTableEnd);
+        const offeredItems = (inspection.items || []).filter((i: any) => i.presentedQty > 0 || i.presentedQty === undefined);
+        const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
+        const clauseNums = Array.from(new Set(
+          (attendedActivities.length > 0 ? attendedActivities : (inspection.activities || [])).map((a: any) => {
+            const raw = (a.clauseNumber || '').trim();
+            return raw ? raw.replace(/^sl\s*(?:no\.?)?\s*/i, '').replace(/^clause\s*/i, '').replace(/^itp\s*/i, '').trim() : '';
+          }).filter(Boolean)
+        ));
+        const fallbackStep = clauseNums.length > 0 ? `ITP SL. NO. ${clauseNums.join(', ')}` : '';
+        const matDataRows: string[][] = listToRender.map((item: any, idx: number) => {
+          const itemNo = item.poItemNo || String(idx + 1);
+          const tag = item.tagNumber || item.materialCode || '';
+          const desc = item.itemName || item.itemDescription || '';
+          const qty = String(item.presentedQty || item.orderedQty || 1);
+          let itemStep = item.itpStep;
+          if (!itemStep || /visual\s*(?:and|&)?\s*dimension/i.test(itemStep)) {
+            if (item.results && item.results.length > 0) {
+              const cls = (item.results as any[]).map((r: any) => r.activity?.clauseNumber).filter(Boolean).map((c: string) => c.replace(/^sl\s*(?:no\.?)?\s*/i, '').replace(/^clause\s*/i, '').trim());
+              if (cls.length > 0) itemStep = `ITP SL. NO. ${Array.from(new Set(cls)).join(', ')}`;
+            }
+          }
+          const finalStep = (itemStep && !/visual\s*(?:and|&)?\s*dimension/i.test(itemStep))
+            ? (itemStep.startsWith('ITP') || itemStep.startsWith('Clause') ? itemStep : `ITP SL. NO. ${itemStep}`)
+            : fallbackStep;
+          return [String(itemNo), String(tag), String(desc), qty, finalStep];
+        });
+        if (isWoodTemplate) {
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, fiveColIdx, matDataRows, {
+            minDataRows: 1,
+            stopAtRowRegex: /P\.O\.\s*ITEMS\s*NOTIFIED|REPORT\s*SUMMARY/i,
+          });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', fiveColIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const materialRows = this.buildFiveColumnMaterialRowsXml(inspection.items || [], undefined, inspection);
+            docXml = docXml.substring(0, headerTrEnd) + materialRows + docXml.substring(innerTableEnd);
+          }
         }
       }
 
-      // === 2.7 APPLICABLE STANDARDS TABLE (Table 4) ===
+      // === 2.7 APPLICABLE STANDARDS TABLE (Table 4 / Section 3 — Clone template rows verbatim!) ===
       const standardsIdx = this.findHeaderIndex(docXml, [
         'Revision (Date)',
         'APPLICABLE STANDARDS',
@@ -1500,36 +1590,44 @@ export class ReportService {
         'REFERENCE STANDARDS'
       ]);
       if (standardsIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', standardsIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          let stdList: any[] = [];
-          if ((inspection as any).applicableStandards) {
-            try {
-              const parsed = typeof (inspection as any).applicableStandards === 'string'
-                ? JSON.parse((inspection as any).applicableStandards)
-                : (inspection as any).applicableStandards;
-              if (Array.isArray(parsed) && parsed.length > 0) stdList = parsed;
-            } catch {}
+        let stdList: any[] = [];
+        if ((inspection as any).applicableStandards) {
+          try {
+            const parsed = typeof (inspection as any).applicableStandards === 'string'
+              ? JSON.parse((inspection as any).applicableStandards)
+              : (inspection as any).applicableStandards;
+            if (Array.isArray(parsed) && parsed.length > 0) stdList = parsed;
+          } catch {}
+        }
+        if (stdList.length === 0 && itpExtracted.standards && Array.isArray(itpExtracted.standards) && itpExtracted.standards.length > 0) {
+          stdList = itpExtracted.standards.filter((s: any) => !/^ASME\s+(?:Authorized|AI)$/i.test(String(typeof s === 'string' ? s : (s?.docNo || s?.code || '')).trim()));
+        }
+        if (stdList.length === 0 && itpExtracted.applicableDocuments && Array.isArray(itpExtracted.applicableDocuments)) {
+          stdList = itpExtracted.applicableDocuments.filter((d: any) => {
+            const str = typeof d === 'string' ? d : (d.docNo || d.code || '');
+            return /ASME|API|ISO|ASTM|MSS|NACE|BS|EN/i.test(str) && !/^ASME\s+(?:Authorized|AI)$/i.test(str.trim());
+          });
+        }
+        if (stdList.length === 0) {
+          stdList = (inspection as any).standards || (project as any).standards || [];
+        }
+        if (isWoodTemplate) {
+          const stdRowsData = stdList.map((s: any) => typeof s === 'string'
+            ? [s, '', '']
+            : [String(s.docNo || s.code || ''), String(s.rev || s.revision || ''), String(s.description || '')]
+          );
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, standardsIdx, stdRowsData, { minDataRows: 2 });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', standardsIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const standardsRows = this.buildStandardsRowsXml(stdList);
+            docXml = docXml.substring(0, headerTrEnd) + standardsRows + docXml.substring(innerTableEnd);
           }
-          if (stdList.length === 0 && itpExtracted.standards && Array.isArray(itpExtracted.standards) && itpExtracted.standards.length > 0) {
-            stdList = itpExtracted.standards;
-          }
-          if (stdList.length === 0 && itpExtracted.applicableDocuments && Array.isArray(itpExtracted.applicableDocuments)) {
-            stdList = itpExtracted.applicableDocuments.filter((d: any) => {
-              const str = typeof d === 'string' ? d : (d.docNo || d.code || '');
-              return /ASME|API|ISO|ASTM|MSS|NACE|BS|EN/i.test(str);
-            });
-          }
-          if (stdList.length === 0) {
-            stdList = (inspection as any).standards || (project as any).standards || [];
-          }
-          const standardsRows = this.buildStandardsRowsXml(stdList);
-          docXml = docXml.substring(0, headerTrEnd) + standardsRows + docXml.substring(innerTableEnd);
         }
       }
 
-      // === 2.8 APPLICABLE DRAWINGS / VENDOR DOCUMENTS TABLE (Table 5 / Section 3.1) ===
+      // === 2.8 APPLICABLE DRAWINGS / VENDOR DOCUMENTS TABLE (Section 3.1 — Clone template rows verbatim!) ===
       const drawingsIdx = this.findHeaderIndex(docXml, [
         'Approval Status (NMDC)',
         'Approval Status (Company)',
@@ -1561,57 +1659,100 @@ export class ReportService {
           if (dwgList.length === 0) {
             dwgList = (inspection as any).drawings || (project as any).drawings || [];
           }
-          const drawingsRows = this.buildDrawingsRowsXml(dwgList, itpNo, itpRev, isFourCol);
-          docXml = docXml.substring(0, headerTrEnd) + drawingsRows + docXml.substring(innerTableEnd);
+          if (isWoodTemplate) {
+            const effList = dwgList.length > 0 ? dwgList : (itpNo ? [{ docNo: itpNo, revision: itpRev || '', approvalStatus: 'Code-2', description: 'ITP' }] : []);
+            const dwgRowsData = effList.map((d: any) => typeof d === 'string'
+              ? (isFourCol ? [d, '', '', ''] : [d, '', '', '', ''])
+              : (isFourCol
+                ? [String(d.docNo || d.no || ''), String(d.rev || d.revision || ''), String(d.approvalStatus || [d.statusNmdc, d.statusCompany].filter(Boolean).join(' / ') || ''), String(d.description || d.title || '')]
+                : [String(d.docNo || d.no || ''), String(d.rev || d.revision || ''), String(d.statusNmdc || d.approvalStatus || ''), String(d.statusCompany || d.approvalStatus || ''), String(d.description || d.title || '')])
+            );
+            docXml = this.replaceTableDataRowsPreservingTemplate(docXml, drawingsIdx, dwgRowsData, { minDataRows: 2 });
+          } else {
+            const drawingsRows = this.buildDrawingsRowsXml(dwgList, itpNo, itpRev, isFourCol);
+            docXml = docXml.substring(0, headerTrEnd) + drawingsRows + docXml.substring(innerTableEnd);
+          }
         }
       }
 
-      // === 2.9 ITP STAGES & RESULTS TABLE (Table 8) ===
-      // Autofill from accepted inspection activities and ITP clauses so summary table is never blank
+      // === 2.9 ITP STAGES & RESULTS TABLE (Section 4 — Clone template rows verbatim!) ===
       const itpStageIdx = this.findHeaderIndex(docXml, [
         'ITP No. with Rev.',
         'ITP No. with Rev'
       ]);
       if (itpStageIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', itpStageIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          let stageList: any[] = [];
-          if ((inspection as any).stages && Array.isArray((inspection as any).stages) && (inspection as any).stages.length > 0) {
-            stageList = (inspection as any).stages;
-          } else if (attendedActivities.length > 0) {
-            stageList = attendedActivities.map((act: any) => {
-              const result = inspection.results?.find((r: any) => r.activityId === act.id);
-              const resultText = result?.remarks || (act.status === 'ACCEPTABLE' || !act.status ? 'Acceptable' : act.status);
-              return {
-                itpRef: itpFullRef,
-                stage: act.clauseNumber || '',
-                description: act.activityName || '',
-                results: resultText,
-              };
-            });
+        let stageList: any[] = [];
+        if ((inspection as any).stages && Array.isArray((inspection as any).stages) && (inspection as any).stages.length > 0) {
+          stageList = (inspection as any).stages;
+        } else if (attendedActivities.length > 0) {
+          stageList = attendedActivities.map((act: any) => {
+            const matched = (inspection.results || []).filter((r: any) => r.activityId === act.id);
+            const resultText = matched.length > 0
+              ? (matched.length === 1 ? (matched[0]?.remarks || 'Acceptable') : `Acceptable (${matched.length} test reports verified; see Sect. 4.1)`)
+              : (act.status === 'ACCEPTABLE' || !act.status ? 'Acceptable' : act.status);
+            return {
+              itpRef: itpFullRef,
+              stage: act.clauseNumber || '',
+              description: act.activityName || '',
+              results: resultText,
+            };
+          });
+        }
+        if (isWoodTemplate) {
+          const stageRowsData = (stageList.length > 0 ? stageList : (itpFullRef ? [{ itpRef: itpFullRef, stage: '', description: '', results: '' }] : []))
+            .map((st: any) => typeof st === 'string'
+              ? [itpFullRef, '', st, 'Acceptable']
+              : [String(st.itpRef || itpFullRef || ''), String(st.stage || ''), String(st.description || ''), String(st.results || '')]
+            );
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, itpStageIdx, stageRowsData, { minDataRows: 2 });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', itpStageIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const itpStageRows = this.buildItpStageRowsXml(itpFullRef, stageList);
+            docXml = docXml.substring(0, headerTrEnd) + itpStageRows + docXml.substring(innerTableEnd);
           }
-          const itpStageRows = this.buildItpStageRowsXml(itpFullRef, stageList);
-          docXml = docXml.substring(0, headerTrEnd) + itpStageRows + docXml.substring(innerTableEnd);
         }
       }
 
-      // === 2.10 3-COLUMN MEASURING AND TEST EQUIPMENT TABLE (Table 11) ===
+      // === 2.10 3-COLUMN MEASURING AND TEST EQUIPMENT TABLE (Section 6 — Clone template rows verbatim!) ===
       const threeColInstIdx = this.findHeaderIndex(docXml, [
         'Calibration Due Date',
         'Calibration Due'
       ]);
       if (threeColInstIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', threeColInstIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          const instList = inspection.instruments || [];
-          const instRows = this.buildThreeColInstrumentRowsXml(instList);
-          docXml = docXml.substring(0, headerTrEnd) + instRows + docXml.substring(innerTableEnd);
+        const instList = inspection.instruments || [];
+        if (isWoodTemplate) {
+          const instRowsData = (instList.length > 0 ? instList : []).map((inst: any) => {
+            const idVal = inst.serialNumber || inst.identificationNo || inst.instrumentName || inst.name || '';
+            const descParts = [
+              inst.instrumentName || inst.name || '',
+              inst.description && inst.description !== inst.serialNumber ? inst.description : '',
+              inst.certificateNo ? `Cert: ${inst.certificateNo}` : '',
+            ].filter(Boolean);
+            let due = '';
+            if (inst.expiryDate) {
+              const d = new Date(inst.expiryDate);
+              due = !isNaN(d.getTime())
+                ? `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`
+                : String(inst.expiryDate);
+            } else {
+              due = inst.calibrationDue || 'NA';
+            }
+            return [String(idVal), descParts.join(' - ') || 'Calibrated Instrument', due];
+          });
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, threeColInstIdx, instRowsData, { minDataRows: 1 });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', threeColInstIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const instRows = this.buildThreeColInstrumentRowsXml(instList);
+            docXml = docXml.substring(0, headerTrEnd) + instRows + docXml.substring(innerTableEnd);
+          }
         }
       }
 
-      // === 2.11 RESULTS OF TESTS AND INSPECTION & CERTIFICATION REVIEWED (Table 11) ===
+      // === 2.11 RESULTS OF TESTS AND INSPECTION & CERTIFICATION REVIEWED (Boxed Table OR Standalone Paragraphs) ===
       let t11Start = -1;
       let t11End = -1;
       let searchPos = 0;
@@ -1633,27 +1774,43 @@ export class ReportService {
 
       if (t11Start !== -1 && t11End !== -1) {
         const tblXml = docXml.substring(t11Start, t11End);
-        const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+        const rows = this.extractDirectChildRows(tblXml);
         if (rows.length >= 4) {
-          const row0 = rows[0];
-          const row2 = rows[2];
-          const newRow1 = this.buildTestResultsRowXml(attendedActivities, inspection.items || [], inspection.results || []);
-          const newRow3 = this.buildCertificationReviewedRowXml((inspection as any).certificationNotes, inspection);
-
-          const row0Start = tblXml.indexOf(row0);
-          const tablePrefix = tblXml.substring(0, row0Start);
-          const newTable11 = `${tablePrefix}${row0}${newRow1}${row2}${newRow3}</w:tbl>`;
-          docXml = docXml.substring(0, t11Start) + newTable11 + docXml.substring(t11End);
+          const testParasXml = this.buildTestResultsParagraphsXml(attendedActivities, inspection.items || [], inspection.results || []);
+          const certParasXml = this.buildCertificationReviewedParagraphsXml((inspection as any).certificationNotes, inspection);
+          const updatedRow1 = this.replaceCellParagraphsPreservingTcPr(rows[1].xml, testParasXml);
+          const updatedRow3 = this.replaceCellParagraphsPreservingTcPr(rows[3].xml, certParasXml);
+          const newTblXml =
+            tblXml.substring(0, rows[1].start) +
+            updatedRow1 +
+            tblXml.substring(rows[1].end, rows[3].start) +
+            updatedRow3 +
+            tblXml.substring(rows[3].end);
+          docXml = docXml.substring(0, t11Start) + newTblXml + docXml.substring(t11End);
         }
+      } else if (isWoodTemplate) {
+        // Standalone paragraph sections in official IR_format.doc (P5-DBN-IR-Format.docx)
+        // Start scanning AFTER Section 3.1 ("APPLICABLE VENDOR DOCUMENTS") to skip Page 1 REPORT CHECK LIST!
+        const sec4MinIdx = Math.max(0, docXml.indexOf('APPLICABLE VENDOR DOCUMENTS'));
+        const testParasXml = this.buildTestResultsParagraphsXml(attendedActivities, inspection.items || [], inspection.results || []);
+        const certParasXml = this.buildCertificationReviewedParagraphsXml((inspection as any).certificationNotes, inspection);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /RESULTS\s+OF\s+TESTS\s+AND\s+INSPECTION/i, /CERTIFICATION\s+REVIEWED/i, testParasXml, sec4MinIdx);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /CERTIFICATION\s+REVIEWED/i, /MEASURING\s*&(?:amp;)?/i, certParasXml, sec4MinIdx);
       }
 
-      // === 2.12 WOOD P5-DBN BOTTOM SECTIONS: 10-ATTACHMENTS, 12-HSSE, MAN-HOURS ===
+      // === 2.12 WOOD P5-DBN BOTTOM SECTIONS: 9-TPI, 10-ATTACHMENTS, 11-DELIVERY, 12-HSSE, MAN-HOURS ===
       const docNames = Array.from(new Set(
         ((inspection as any).attachmentsList || (inspection as any).documents || [])
           .filter((d: any) => d?.documentType !== 'INSPECTION_REPORT')
           .map((d: any) => (typeof d === 'string' ? d : (d.title || d.originalFilename || ''))?.trim())
           .filter(Boolean)
       ));
+      const attText = docNames.length > 0
+        ? docNames.map((n, i) => `${i + 1}. ${n}`).join('; ')
+        : '1. Endorsed Inspection Notification (RFI/NOI); 2. Witnessed Test Reports / Calibration Certificates; 3. Inspection Photographs (Section 13).';
+      const hsseText = (inspection as any).hsseNotes ||
+        'Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; hydrostatic test barricade and safe pressure-testing exclusion zone verified with zero HSSE incidents.';
+
       const attHeaderIdx = this.findHeaderIndex(docXml, ['10- ATTACHMENTS', '10-ATTACHMENTS']);
       if (attHeaderIdx !== -1) {
         const attTblStart = this.findPrecedingTableStart(docXml, attHeaderIdx);
@@ -1662,25 +1819,31 @@ export class ReportService {
           const tblXml = docXml.substring(attTblStart, attTblEnd);
           const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
           if (rows.length >= 2) {
-            const attText = docNames.length > 0
-              ? docNames.map((n, i) => `${i + 1}. ${n}`).join('; ')
-              : '1. Endorsed Inspection Notification (RFI/NOI); 2. Witnessed Test Reports / Calibration Certificates; 3. Inspection Photographs (Section 13).';
             const updatedRow1 = this.fillCellParagraph(rows[1], attText, 0, false);
             docXml = docXml.substring(0, attTblStart) + tblXml.replace(rows[1], updatedRow1) + docXml.substring(attTblEnd);
           }
         }
+      } else if (isUnifiedIrFormat) {
+        const sec9MinIdx = Math.max(0, docXml.indexOf('OUTSTANDING MATTERS'), docXml.indexOf('AREAS OF CRITICAL CONCERN'));
+        const tpiPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml((inspection as any).tpiAuthority || 'NA (Inspected by Wood / OCA Global TPI)')}</w:t></w:r></w:p>`;
+        const attPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(attText)}</w:t></w:r></w:p>`;
+        const hssePara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(hsseText)}</w:t></w:r></w:p>`;
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /T\.P\.I\.\s+OR\s+STATUTORY/i, /ATTACHMENTS/i, tpiPara, sec9MinIdx);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /signed\s+ITP,\s*etc\.\)/i, /PRESENT\s+DELIVERY/i, attPara, sec9MinIdx);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /HEALTH,\s*SAFETY,\s*SECURITY/i, /PHOTOS/i, hssePara, sec9MinIdx);
       }
 
-      const hsseIdx = this.findHeaderIndex(docXml, ['HEALTH, SAFETY, SECURITY AND ENVIRONMENTAL (HSSE) TOPICS']);
-      if (hsseIdx !== -1) {
+      const hsseLastIdx = docXml.lastIndexOf('HEALTH, SAFETY, SECURITY AND ENVIRONMENTAL (HSSE) TOPICS');
+      const hsseIdx = hsseLastIdx > docXml.length * 0.30
+        ? hsseLastIdx
+        : this.findHeaderIndex(docXml, ['HEALTH, SAFETY, SECURITY AND ENVIRONMENTAL (HSSE) TOPICS']);
+      if (hsseIdx !== -1 && !isUnifiedIrFormat) {
         const hTblStart = this.findPrecedingTableStart(docXml, hsseIdx);
         const hTblEnd = hTblStart !== -1 ? this.findMatchingTableEnd(docXml, hTblStart) : -1;
         if (hTblStart !== -1 && hTblEnd !== -1) {
           const tblXml = docXml.substring(hTblStart, hTblEnd);
           const rows = [...tblXml.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
           if (rows.length >= 2) {
-            const hsseText = (inspection as any).hsseNotes ||
-              'Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; hydrostatic test barricade and safe pressure-testing exclusion zone verified with zero HSSE incidents.';
             const updatedRow1 = this.fillCellParagraph(rows[1], hsseText, 0, false);
             docXml = docXml.substring(0, hTblStart) + tblXml.replace(rows[1], updatedRow1) + docXml.substring(hTblEnd);
           }
@@ -1863,11 +2026,26 @@ export class ReportService {
     } else {
       const flashAttIdx = this.findHeaderIndex(docXml, ['Attendee Name', 'Organization  Name', 'Organization Name', 'Contact Details']);
       if (flashAttIdx !== -1) {
-        const headerTrEnd = docXml.indexOf('</w:tr>', flashAttIdx) + 7;
-        const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
-        if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
-          const attendeeRows = this.buildFlashAttendeesXml(inspection.attendees || [], inspection.inspector, project);
-          docXml = docXml.substring(0, headerTrEnd) + attendeeRows + docXml.substring(innerTableEnd);
+        if (isWoodTemplate) {
+          const attRowsData = (inspection.attendees || []).map((a: any) => {
+            const nameVal = String(a.name || a.fullName || '');
+            const titleVal = String(a.title || a.roleTitle || '');
+            const compVal = String(a.company || a.companyName || '');
+            const org = compVal ? (a.representedOrg ? `${compVal} (OBO ${a.representedOrg})` : compVal) : String(a.representedOrg || '');
+            const contact = [a.email, a.phone].filter(Boolean).join(' / ') || 'NA';
+            return [nameVal, titleVal, org, contact];
+          });
+          docXml = this.replaceTableDataRowsPreservingTemplate(docXml, flashAttIdx, attRowsData, {
+            minDataRows: 2,
+            stopAtRowRegex: /MATERIAL\s+READY\s+FOR\s+TEST/i,
+          });
+        } else {
+          const headerTrEnd = docXml.indexOf('</w:tr>', flashAttIdx) + 7;
+          const innerTableEnd = docXml.indexOf('</w:tbl>', headerTrEnd);
+          if (headerTrEnd !== -1 && innerTableEnd !== -1 && innerTableEnd > headerTrEnd) {
+            const attendeeRows = this.buildFlashAttendeesXml(inspection.attendees || [], inspection.inspector, project);
+            docXml = docXml.substring(0, headerTrEnd) + attendeeRows + docXml.substring(innerTableEnd);
+          }
         }
       } else {
         const attendeeHeaderIdx = this.findHeaderIndex(docXml, ['COMPANY REPRESENTED', 'PERSONS ATTENDING', 'ATTENDEES', 'ATTENDANCE LIST']);
@@ -1963,15 +2141,18 @@ export class ReportService {
         }
       }
 
-      const photoResult = await this.embedUploadedPhotos(zip, photos);
-
-      if (isInsideTable && !isBannerTable) {
+      // For standalone Wood sections (`isUnifiedIrFormat`), when there are 0 photos preserve the template's empty 2x2 photo box untouched
+      if (isWoodTemplate && photos.length === 0 && !isInsideTable) {
+        // Leave original 13. PHOTOS grid untouched without disturbing MAN-HOURS below it
+      } else if (isInsideTable && !isBannerTable) {
         // Multi-row table (e.g. Table 13 in master-template): Keep Row 0 and replace rows 1..N
+        const photoResult = await this.embedUploadedPhotos(zip, photos);
         const row0End = docXml.indexOf('</w:tr>', photoHeaderIdx) + 7;
         if (row0End > photoHeaderIdx && row0End < tblEnd) {
           docXml = docXml.substring(0, row0End) + photoResult.rowsXml + docXml.substring(tblEnd - 8);
         }
       } else {
+        const photoResult = await this.embedUploadedPhotos(zip, photos);
         // Standalone photo section (after a 1-row banner table or after a paragraph header like in 03 Appendix03)
         let replaceStart = -1;
         if (isBannerTable) {
@@ -1984,6 +2165,7 @@ export class ReportService {
 
         // Determine where photo content ends: look for subsequent major section markers
         const nextMarkers = [
+          'MAN-HOURS',
           'Inspection results',
           'KTI Middle East Inspector',
           'Inspector Name',
@@ -2046,14 +2228,31 @@ export class ReportService {
       }
     }
 
-    // Strip Wood template author instruction note table ("REPORTING - GUIDELINES ... #This is just guildline")
-    if (isWoodTemplate && docXml.includes('REPORTING - GUIDELINES')) {
-      const gIdx = docXml.indexOf('REPORTING - GUIDELINES');
-      const gTblStart = this.findPrecedingTableStart(docXml, gIdx);
-      const gTblEnd = gTblStart !== -1 ? this.findMatchingTableEnd(docXml, gTblStart) : -1;
-      if (gTblStart !== -1 && gTblEnd !== -1 && docXml.substring(gTblStart, gTblEnd).includes('guildline')) {
-        docXml = docXml.substring(0, gTblStart) + docXml.substring(gTblEnd);
+    // Strip Wood template author instruction note tables ("REPORTING - GUIDELINES", "INSPECTION GUIDELINE TO TPI INSPECTOR" -> "#This is just guildline")
+    if (isWoodTemplate) {
+      for (const marker of ['REPORTING - GUIDELINES', 'INSPECTION GUIDELINE TO TPI INSPECTOR']) {
+        const gIdx = docXml.indexOf(marker);
+        if (gIdx !== -1) {
+          const gTblStart = this.findPrecedingTableStart(docXml, gIdx);
+          const gTblEnd = gTblStart !== -1 ? this.findMatchingTableEnd(docXml, gTblStart) : -1;
+          if (gTblStart !== -1 && gTblEnd !== -1) {
+            const gBlock = docXml.substring(gTblStart, gTblEnd);
+            if (gBlock.includes('guildline') || gBlock.includes('REPORTING - GUIDELINES') || gBlock.includes('INSPECTION GUIDELINE TO TPI INSPECTOR')) {
+              // Also remove immediately preceding trailing empty/page-break paragraphs so no blank last page remains
+              let trimStart = gTblStart;
+              const prefix = docXml.substring(Math.max(0, gTblStart - 600), gTblStart);
+              const trailingEmptyParas = prefix.match(/(?:<w:p\b[^>]*>(?:(?!(?:<w:t\b|<w:drawing\b|<w:pict\b|<\/w:p>))[\s\S])*?<\/w:p>\s*)+$/);
+              if (trailingEmptyParas && /<w:br\s+w:type="page"/.test(trailingEmptyParas[0])) {
+                trimStart -= trailingEmptyParas[0].length;
+              }
+              docXml = docXml.substring(0, trimStart) + docXml.substring(gTblEnd);
+            }
+          }
+        }
       }
+      docXml = docXml.replace(/<w:p\b[^>]*>(?:(?!<\/w:p>)[\s\S])*?#This is just guildline[\s\S]*?<\/w:p>/g, '');
+      // Strip any stray trailing empty/page-break paragraph right before </w:body> or final <w:sectPr>
+      docXml = docXml.replace(/(?:<w:p\b[^>]*>(?:(?!(?:<w:t\b|<w:drawing\b|<w:pict\b|<\/w:p>))[\s\S])*?<w:br\s+w:type="page"\s*\/>(?:(?!<\/w:p>)[\s\S])*?<\/w:p>\s*)+(?=<w:sectPr)/g, '');
     }
 
     // KTI Results & Signature (Table 9 — KTI Flash Report only; never mutate Wood P5-DBN Attendee Name / NCR Date!)
@@ -3428,6 +3627,466 @@ export class ReportService {
 </w:tr>`;
   }
 
+  private extractDirectChildRows(tblXml: string): Array<{ start: number; end: number; xml: string }> {
+    const rows: Array<{ start: number; end: number; xml: string }> = [];
+    const firstTagEnd = tblXml.indexOf('>');
+    if (firstTagEnd === -1) return rows;
+    let pos = firstTagEnd + 1;
+    let tblDepth = 0;
+
+    while (pos < tblXml.length) {
+      const nextSubTblOpen = tblXml.indexOf('<w:tbl', pos);
+      const nextSubTblClose = tblXml.indexOf('</w:tbl>', pos);
+      const nextTrOpen = tblXml.indexOf('<w:tr', pos);
+
+      const candidates = [
+        nextSubTblOpen !== -1 ? nextSubTblOpen : Infinity,
+        nextSubTblClose !== -1 ? nextSubTblClose : Infinity,
+        nextTrOpen !== -1 ? nextTrOpen : Infinity,
+      ];
+      const nextMin = Math.min(...candidates);
+      if (!Number.isFinite(nextMin)) break;
+
+      if (nextMin === nextSubTblOpen) {
+        const ch = tblXml.charAt(nextSubTblOpen + 6);
+        if (ch === ' ' || ch === '>') tblDepth++;
+        pos = nextSubTblOpen + 6;
+      } else if (nextMin === nextSubTblClose) {
+        tblDepth = Math.max(0, tblDepth - 1);
+        pos = nextSubTblClose + 8;
+      } else {
+        const ch = tblXml.charAt(nextTrOpen + 5);
+        if ((ch === ' ' || ch === '>') && tblDepth === 0) {
+          // Walk balanced <w:tr ... </w:tr> (and inner tables) to find exact closing </w:tr>
+          let trPos = nextTrOpen + 5;
+          let trDepth = 1;
+          let innerTblDepth = 0;
+          let trEnd = -1;
+          while (trPos < tblXml.length) {
+            const oTbl = tblXml.indexOf('<w:tbl', trPos);
+            const cTbl = tblXml.indexOf('</w:tbl>', trPos);
+            const oTr = tblXml.indexOf('<w:tr', trPos);
+            const cTr = tblXml.indexOf('</w:tr>', trPos);
+            const m = Math.min(
+              oTbl !== -1 ? oTbl : Infinity,
+              cTbl !== -1 ? cTbl : Infinity,
+              oTr !== -1 ? oTr : Infinity,
+              cTr !== -1 ? cTr : Infinity
+            );
+            if (!Number.isFinite(m)) break;
+            if (m === oTbl) {
+              const ch2 = tblXml.charAt(oTbl + 6);
+              if (ch2 === ' ' || ch2 === '>') innerTblDepth++;
+              trPos = oTbl + 6;
+            } else if (m === cTbl) {
+              innerTblDepth = Math.max(0, innerTblDepth - 1);
+              trPos = cTbl + 8;
+            } else if (m === oTr) {
+              const ch2 = tblXml.charAt(oTr + 5);
+              if ((ch2 === ' ' || ch2 === '>') && innerTblDepth === 0) trDepth++;
+              trPos = oTr + 5;
+            } else {
+              if (innerTblDepth === 0) {
+                trDepth--;
+                if (trDepth === 0) {
+                  trEnd = cTr + 7;
+                  break;
+                }
+              }
+              trPos = cTr + 7;
+            }
+          }
+          if (trEnd !== -1) {
+            rows.push({ start: nextTrOpen, end: trEnd, xml: tblXml.substring(nextTrOpen, trEnd) });
+            pos = trEnd;
+          } else {
+            pos = nextTrOpen + 5;
+          }
+        } else {
+          pos = nextTrOpen + 5;
+        }
+      }
+    }
+    return rows;
+  }
+
+  private fillCellPreservingStyle(tcXml: string, text: string): string {
+    const tcPrMatch = tcXml.match(/<w:tcPr[\s\S]*?<\/w:tcPr>/);
+    const tcPr = tcPrMatch ? tcPrMatch[0] : '';
+    const tcOpenMatch = tcXml.match(/<w:tc(\s[^>]*)?>/);
+    const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
+
+    const firstP = tcXml.match(/<w:p[\s>][\s\S]*?<\/w:p>/)?.[0] || '';
+    const pPrMatch = firstP.match(/<w:pPr[\s\S]*?<\/w:pPr>/);
+    const pPr = pPrMatch ? pPrMatch[0] : '<w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr>';
+    const rPrMatch = firstP.match(/<w:r\b[^>]*>[\s\S]*?(<w:rPr[\s\S]*?<\/w:rPr>)/);
+    const rPr = rPrMatch ? rPrMatch[1] : '<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>';
+
+    const lines = String(text ?? '').split(/\r?\n/);
+    const pXml = lines.map(ln =>
+      `<w:p>${pPr}<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(ln)}</w:t></w:r></w:p>`
+    ).join('');
+    return `${tcOpen}${tcPr}${pXml}</w:tc>`;
+  }
+
+  private replaceCellParagraphsPreservingTcPr(trXml: string, paragraphsXml: string): string {
+    const tcs = [...trXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)];
+    if (tcs.length === 0) return trXml;
+    const firstTc = tcs[0][0];
+    const tcPrMatch = firstTc.match(/<w:tcPr[\s\S]*?<\/w:tcPr>/);
+    const tcPr = tcPrMatch ? tcPrMatch[0] : '';
+    const tcOpenMatch = firstTc.match(/<w:tc(\s[^>]*)?>/);
+    const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
+    const newTc = `${tcOpen}${tcPr}${paragraphsXml}</w:tc>`;
+    return trXml.replace(firstTc, newTc);
+  }
+
+  private insertParagraphsBetweenHeadings(
+    docXml: string,
+    startHeadingRe: RegExp,
+    endHeadingRe: RegExp,
+    paragraphsXml: string,
+    minStartIndex = 0
+  ): string {
+    const searchSlice = docXml.substring(minStartIndex);
+    const sMatch = startHeadingRe.exec(searchSlice);
+    if (!sMatch) return docXml;
+    const absStart = minStartIndex + sMatch.index;
+    const startPClose = docXml.indexOf('</w:p>', absStart);
+    if (startPClose === -1) return docXml;
+    const insertStart = startPClose + 6;
+
+    const restXml = docXml.substring(insertStart);
+    const eMatch = endHeadingRe.exec(restXml);
+    if (!eMatch) return docXml;
+    const endHeadingPos = insertStart + eMatch.index;
+    let endPOpen = endHeadingPos;
+    while (endPOpen >= 0) {
+      endPOpen = docXml.lastIndexOf('<w:p', endPOpen - 1);
+      if (endPOpen === -1) break;
+      const ch = docXml.charAt(endPOpen + 4);
+      if (ch === ' ' || ch === '>') break;
+    }
+    if (endPOpen === -1 || endPOpen < insertStart) return docXml;
+
+    return docXml.substring(0, insertStart) + paragraphsXml + docXml.substring(endPOpen);
+  }
+
+  private replaceTableDataRowsPreservingTemplate(
+    docXml: string,
+    headerSearchIdx: number,
+    rowsData: string[][],
+    opts?: { minDataRows?: number; stopAtRowRegex?: RegExp }
+  ): string {
+    const tblStart = this.findPrecedingTableStart(docXml, headerSearchIdx);
+    const tblEnd = tblStart !== -1 ? this.findMatchingTableEnd(docXml, tblStart) : -1;
+    if (tblStart === -1 || tblEnd === -1) return docXml;
+
+    const tblXml = docXml.substring(tblStart, tblEnd);
+    const relHeaderIdx = headerSearchIdx - tblStart;
+    const directRows = this.extractDirectChildRows(tblXml);
+    if (directRows.length < 2) return docXml;
+
+    const hdrRowIdx = directRows.findIndex(r => relHeaderIdx >= r.start && relHeaderIdx < r.end);
+    if (hdrRowIdx === -1 || hdrRowIdx + 1 >= directRows.length) return docXml;
+
+    let endRowIdx = directRows.length;
+    if (opts?.stopAtRowRegex) {
+      for (let i = hdrRowIdx + 1; i < directRows.length; i++) {
+        const plain = directRows[i].xml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+        if (opts.stopAtRowRegex.test(plain)) {
+          endRowIdx = i;
+          break;
+        }
+      }
+    }
+
+    const templateRowXml = directRows[hdrRowIdx + 1].xml;
+    const trPrMatch = templateRowXml.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
+    const trPr = trPrMatch ? trPrMatch[0] : '';
+    const trOpenMatch = templateRowXml.match(/<w:tr(\s[^>]*)?>/);
+    const trOpen = trOpenMatch ? trOpenMatch[0] : '<w:tr>';
+    const templateCells = [...templateRowXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+    if (templateCells.length === 0) return docXml;
+
+    const minRows = opts?.minDataRows ?? 1;
+    const effectiveData: string[][] = [...rowsData];
+    while (effectiveData.length < minRows) {
+      effectiveData.push(new Array(templateCells.length).fill(''));
+    }
+
+    const clonedRowsXml = effectiveData.map(vals => {
+      const filledTcs = templateCells.map((tcXml, ci) =>
+        this.fillCellPreservingStyle(tcXml, vals[ci] ?? '')
+      );
+      return `${trOpen}${trPr}${filledTcs.join('')}</w:tr>`;
+    }).join('');
+
+    const replaceFrom = directRows[hdrRowIdx + 1].start;
+    const replaceTo = endRowIdx < directRows.length ? directRows[endRowIdx].start : directRows[directRows.length - 1].end;
+    const newTblXml = tblXml.substring(0, replaceFrom) + clonedRowsXml + tblXml.substring(replaceTo);
+    return docXml.substring(0, tblStart) + newTblXml + docXml.substring(tblEnd);
+  }
+
+  private buildTestResultsParagraphsXml(activities: any[], items: any[], results: any[]): string {
+    const defaultItemsText = (items || []).map((i: any) => i.tagNumber || i.itemName).filter(Boolean).join(', ') || 'offered equipment / materials';
+    const paras: string[] = [];
+
+    if (activities && activities.length > 0) {
+      for (const act of activities) {
+        const clause = act.clauseNumber ? `Clause ${act.clauseNumber}` : 'Clause / ITP Stage';
+        const actName = act.activityName || 'Inspection Activity';
+        const matchedResults = (results || []).filter((r: any) => r.activityId === act.id);
+        const res = matchedResults[0];
+        const effStatus = ((res?.status || act.status) || 'ACCEPTABLE').toUpperCase();
+        const resultLabel = effStatus === 'NOT_ACCEPTABLE' ? 'NOT ACCEPTABLE'
+          : effStatus === 'ON_HOLD' ? 'ON HOLD'
+          : 'ACCEPTABLE';
+
+        const remarksList = matchedResults.map((r: any) => String(r?.remarks || '').trim()).filter(Boolean);
+        let findingsParagraphs: string[] = [];
+        if (remarksList.length > 0) {
+          findingsParagraphs = remarksList;
+        } else if (/PMI|Positive Material/i.test(actName)) {
+          findingsParagraphs = [`Witnessed Positive Material Identification (PMI) on presented components for Item(s): ${defaultItemsText}. Material chemical composition and alloy grades were verified against approved Material Test Certificates (MTCs) and applicable project specifications. Results: ${resultLabel}.`];
+        } else if (/Hydro|Pressure|Leak/i.test(actName)) {
+          const params = [
+            res?.testMedium ? `Medium: ${res.testMedium}` : '',
+            res?.testPressure ? `Pressure: ${res.testPressure} ${res.pressureUnit || 'kg/cm²'}` : '',
+            res?.holdingTimeMin ? `Hold: ${res.holdingTimeMin} min` : '',
+          ].filter(Boolean).join(', ');
+          findingsParagraphs = [`Witnessed pressure / leak testing for Item(s): ${defaultItemsText} in accordance with approved test procedures and project specifications.${params ? ` (${params}).` : ''} Results: ${resultLabel}.`];
+        } else if (/Visual|Dimension/i.test(actName)) {
+          findingsParagraphs = [`Carried out visual and dimensional examination on Item(s): ${defaultItemsText} against approved fabrication drawings and project specifications. Results: ${resultLabel}.`];
+        } else if (/Hardness/i.test(actName)) {
+          findingsParagraphs = [`Witnessed hardness testing on Item(s): ${defaultItemsText}. Recorded hardness values were verified against project specified limits. Results: ${resultLabel}.`];
+        } else if (/Loose ship|spare|special tool/i.test(actName)) {
+          findingsParagraphs = [`Verified ${actName} for Item(s): ${defaultItemsText} against approved packing list, BOM, and ITP requirements. Quantities, tagging, and preservation checked. Results: ${resultLabel}.`];
+        } else if (/release note|before shipment|final release/i.test(actName)) {
+          findingsParagraphs = [`Completed final inspection and review of release documentation for ${actName} (${defaultItemsText}) in accordance with approved ITP and client release requirements. Results: ${resultLabel}.`];
+        } else {
+          findingsParagraphs = [`Witnessed and verified ${actName} for Item(s): ${defaultItemsText} in accordance with approved ITP requirements and project specifications. Results: ${resultLabel}.`];
+        }
+
+        paras.push(`<w:p>
+  <w:pPr><w:spacing w:after="40" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t xml:space="preserve">${escapeXml(clause)} - ${escapeXml(actName)}: </w:t></w:r>
+</w:p>`);
+        findingsParagraphs.forEach((fp, fpIdx) => {
+          const isLast = fpIdx === findingsParagraphs.length - 1;
+          paras.push(`<w:p>
+  <w:pPr><w:spacing w:after="${isLast ? '100' : '40'}" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(fp)}</w:t></w:r>
+</w:p>`);
+        });
+      }
+    } else {
+      paras.push(`<w:p>
+  <w:pPr><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>Witnessed inspection and testing of presented materials and equipment in accordance with approved ITP clauses and project specifications. All parameters, dimensions, and test results were verified and found acceptable.</w:t></w:r>
+</w:p>`);
+    }
+
+    return paras.join('\n');
+  }
+
+  private buildCertificationReviewedParagraphsXml(certNotes?: string, inspection?: any): string {
+    const instNames = (inspection?.instruments || [])
+      .map((i: any) => [i.instrumentName, i.serialNumber ? `(S/N: ${i.serialNumber})` : ''].filter(Boolean).join(' '))
+      .filter(Boolean)
+      .join(', ');
+    const itpLabel = inspection?.itpNumber ? `ITP (${inspection.itpNumber})` : 'Inspection & Test Plan (ITP)';
+    const rfiLabel = inspection?.rfiDocument?.originalFilename ? ` / RFI (${inspection.rfiDocument.originalFilename})` : '';
+
+    const generatedNotes: string[] = [
+      `1. Reviewed applicable quality control records, material/test documentation, and inspection dossiers against ${itpLabel}${rfiLabel} and approved project specifications.`,
+      instNames
+        ? `2. Reviewed valid calibration certificates of measuring & test equipment used (${instNames}).`
+        : `2. Reviewed calibration status and validity of measuring & test equipment where applicable to the witnessed activities.`,
+      `3. Verified applicable inspection and test reports and endorsed ${itpLabel} stage sign-off.`
+    ];
+
+    const notesList = certNotes ? String(certNotes).split(/\r?\n/).filter(l => l.trim().length > 0) : generatedNotes;
+    return notesList.map(n => `<w:p>
+  <w:pPr><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr></w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:lang w:val="en-US"/></w:rPr><w:t>${escapeXml(n)}</w:t></w:r>
+</w:p>`).join('\n');
+  }
+
+  /**
+   * Populate Table 0 header rows for official Wood P5-DBN IR_format.doc (P5-DBN-IR-Format.docx)
+   * Strictly preserves every row height, width, border, and heading; only fills cell values and strips ASK prompts.
+   */
+  private populateWoodUnifiedHeader(
+    docXml: string,
+    inspection: any,
+    project: any,
+    dateStr: string,
+    rfiExtracted: any,
+    itpExtracted: any = {},
+    attendedActivities?: any[]
+  ): string {
+    const reportNoIdx = this.findHeaderIndex(docXml, ['REPORT NO.', 'ASK REPORT', 'CONTRACT']);
+    if (reportNoIdx === -1) return docXml;
+    const tblStart = this.findPrecedingTableStart(docXml, reportNoIdx);
+    const tblEnd = this.findMatchingTableEnd(docXml, tblStart);
+    if (tblStart === -1 || tblEnd === -1) return docXml;
+
+    const tblXml = docXml.substring(tblStart, tblEnd);
+    const rows = this.extractDirectChildRows(tblXml);
+    if (rows.length < 15) return docXml;
+
+    const effectiveNotificationNo = (inspection as any).notificationNo ||
+      (inspection as any).noiNumber ||
+      rfiExtracted.notificationNo ||
+      rfiExtracted.rfiNumber ||
+      '';
+    const effectiveReportNo = (inspection.reportNumber && inspection.reportNumber !== '001')
+      ? inspection.reportNumber
+      : (effectiveNotificationNo || inspection.reportNumber || '');
+    const effectiveContractNo = (project.projectNumber && project.projectNumber !== 'Not specified' ? project.projectNumber : '') ||
+      rfiExtracted.projectNumber ||
+      itpExtracted.projectNumber ||
+      project.projectName ||
+      '';
+    const effectiveClientName = project.customerName ||
+      rfiExtracted.clientName ||
+      rfiExtracted.customerName ||
+      itpExtracted.clientName ||
+      itpExtracted.customerName ||
+      '';
+    const equipmentDesc = inspection.materialDescription ||
+      rfiExtracted.materialDescription ||
+      itpExtracted.materialDescription ||
+      (inspection.items && inspection.items.length > 0
+        ? inspection.items.map((i: any) => i.itemName || i.tagNumber).filter(Boolean).join(', ')
+        : '');
+    const mrNo = (inspection as any).mrNumber || rfiExtracted.mrNumber || itpExtracted.mrNumber || 'NA';
+    const inspClass = (inspection as any).inspectionClass || 'NA';
+    const effectiveVendor = project.supplierName || rfiExtracted.vendorName || rfiExtracted.supplierName || itpExtracted.supplier || '';
+    let effectiveOrderNo = (project.poNumber && project.poNumber !== 'Not specified' ? project.poNumber : '') ||
+      (rfiExtracted.poNumber && rfiExtracted.poNumber !== 'Not specified' ? rfiExtracted.poNumber : '') ||
+      (itpExtracted.poNumber || '');
+    if (!effectiveOrderNo) {
+      const poMatch = (inspection.reportNumber || effectiveNotificationNo).match(/PO\.?([0-9A-Za-z_-]+)/i);
+      effectiveOrderNo = poMatch ? poMatch[1] : '';
+    }
+    const effectiveSubVendor = (project as any).subSupplierName || rfiExtracted.subVendor || 'NA';
+    const orderDate = rfiExtracted.orderDate || '';
+    const addressForOrder = project.supplierAddress || rfiExtracted.supplierAddress || inspection.location || '';
+    const subOrderNo = rfiExtracted.subOrderNo || 'NA';
+    const inspectionLocation = inspection.location || rfiExtracted.inspectionLocation || project.supplierAddress || '';
+    const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted.inspectorName || '';
+    const inspectionAgency = inspection.inspector?.organization || (inspection as any).inspectionAgency || rfiExtracted.inspectionAgency || '';
+    const stageActs = (attendedActivities && attendedActivities.length > 0) ? attendedActivities : (inspection.activities || []);
+    const stageInspection = stageActs.length > 0
+      ? stageActs.map((a: any) => a.activityName).filter(Boolean).slice(0, 2).join(' / ')
+      : (inspection.inspectionType || rfiExtracted.stageInspection || '');
+    const nextVisitDate = inspection.nextVisitDate
+      ? new Date(inspection.nextVisitDate).toLocaleDateString('en-GB')
+      : 'NA';
+
+    const updateRowCells = (rowXml: string, updater: (cells: string[]) => string[]): string => {
+      const cells = [...rowXml.matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+      const updated = updater(cells);
+      const trPrMatch = rowXml.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
+      const trPr = trPrMatch ? trPrMatch[0] : '';
+      const trOpenMatch = rowXml.match(/<w:tr(\s[^>]*)?>/);
+      const trOpen = trOpenMatch ? trOpenMatch[0] : '<w:tr>';
+      return `${trOpen}${trPr}${updated.join('')}</w:tr>`;
+    };
+
+    const setLabelWithValueCell = (tcXml: string, label: string, val: string): string => {
+      const tcPrMatch = tcXml.match(/<w:tcPr[\s\S]*?<\/w:tcPr>/);
+      const tcPr = tcPrMatch ? tcPrMatch[0] : '';
+      const tcOpenMatch = tcXml.match(/<w:tc(\s[^>]*)?>/);
+      const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
+      return `${tcOpen}${tcPr}` +
+        `<w:p><w:pPr><w:spacing w:after="20" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr><w:t>${escapeXml(label)}</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(val)}</w:t></w:r></w:p>` +
+        `</w:tc>`;
+    };
+
+    const replacements = new Map<number, string>();
+    // R0: replace placeholder text in C0 cleanly; R1: strip ASK fields and show actual values cleanly
+    replacements.set(0, updateRowCells(rows[0].xml, (c) => {
+      if (c.length >= 3) {
+        c[0] = setLabelWithValueCell(c[0], 'REPORT NO.', '');
+        c[1] = setLabelWithValueCell(c[1], 'CONTRACT', '');
+        c[2] = setLabelWithValueCell(c[2], 'CLIENT', '');
+      }
+      return c;
+    }));
+    replacements.set(1, updateRowCells(rows[1].xml, (c) => {
+      if (c.length >= 3) {
+        c[0] = this.fillCellPreservingStyle(c[0], effectiveReportNo);
+        c[1] = this.fillCellPreservingStyle(c[1], effectiveContractNo);
+        c[2] = this.fillCellPreservingStyle(c[2], effectiveClientName);
+      }
+      return c;
+    }));
+    replacements.set(2, updateRowCells(rows[2].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = setLabelWithValueCell(c[0], 'Equipment description', equipmentDesc);
+        c[1] = setLabelWithValueCell(c[1], `MR NO.: ${mrNo}`, `INSPECTION CLASS: ${inspClass}`);
+      }
+      return c;
+    }));
+    replacements.set(4, updateRowCells(rows[4].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = this.fillCellPreservingStyle(c[0], effectiveVendor);
+        c[1] = this.fillCellPreservingStyle(c[1], effectiveOrderNo);
+      }
+      return c;
+    }));
+    replacements.set(6, updateRowCells(rows[6].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = this.fillCellPreservingStyle(c[0], effectiveSubVendor);
+        c[1] = this.fillCellPreservingStyle(c[1], orderDate);
+      }
+      return c;
+    }));
+    replacements.set(8, updateRowCells(rows[8].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = this.fillCellPreservingStyle(c[0], addressForOrder);
+        c[1] = this.fillCellPreservingStyle(c[1], subOrderNo);
+      }
+      return c;
+    }));
+    replacements.set(10, updateRowCells(rows[10].xml, (c) => {
+      if (c.length >= 1) c[0] = this.fillCellPreservingStyle(c[0], inspectionLocation);
+      return c;
+    }));
+    replacements.set(12, updateRowCells(rows[12].xml, (c) => {
+      if (c.length >= 4) {
+        c[0] = this.fillCellPreservingStyle(c[0], inspectorName);
+        c[1] = this.fillCellPreservingStyle(c[1], dateStr);
+        c[2] = this.fillCellPreservingStyle(c[2], nextVisitDate);
+        c[3] = this.fillCellPreservingStyle(c[3], inspectionAgency);
+      }
+      return c;
+    }));
+    replacements.set(14, updateRowCells(rows[14].xml, (c) => {
+      if (c.length >= 2) {
+        c[0] = this.fillCellPreservingStyle(c[0], effectiveNotificationNo || effectiveReportNo);
+        c[1] = this.fillCellPreservingStyle(c[1], stageInspection);
+      }
+      return c;
+    }));
+
+    let rebuilt = '';
+    let cursor = 0;
+    for (let i = 0; i < rows.length; i++) {
+      rebuilt += tblXml.substring(cursor, rows[i].start);
+      rebuilt += replacements.get(i) ?? rows[i].xml;
+      cursor = rows[i].end;
+    }
+    rebuilt += tblXml.substring(cursor);
+    rebuilt = rebuilt.replace(/<w:highlight w:val="yellow"\/>/g, '');
+
+    return docXml.substring(0, tblStart) + rebuilt + docXml.substring(tblEnd);
+  }
+
   /**
    * Build Table 11 Row 3: 5- CERTIFICATION REVIEWED AND/OR SIGNED content
    */
@@ -4555,15 +5214,48 @@ ${rowsXml}
     setCellAfter(/(EVO\s*)?Job\s*No\s*:/i, values.jobNo);
 
     // Safe direct text replacements for Wood P5-DBN and standard templates
-    result = result.replace(/<w:t>IR-XXXX<\/w:t>/g, `<w:t>${escapeXml(values.reportNumber)}</w:t>`);
-    result = result.replace(/<w:t>IR-XX<\/w:t>/g, `<w:t>${escapeXml(values.reportNumber)}</w:t>`);
+    result = result.replace(/<w:t([^>]*)>IR-XXXX<\/w:t>/g, `<w:t$1>${escapeXml(values.reportNumber)}</w:t>`);
+    result = result.replace(/<w:t([^>]*)>IR\s*<\/w:t>([\s\S]{0,450})<w:t([^>]*)>-XXXX<\/w:t>/g, `<w:t$1>${escapeXml(values.reportNumber)}</w:t>$2<w:t$3></w:t>`);
+    result = result.replace(/<w:t([^>]*)>IR-XX<\/w:t>/g, `<w:t$1>${escapeXml(values.reportNumber)}</w:t>`);
+
+    // Wood header2 top-right IR NO box ("P5-DBN- Vendor PO # - Vendor Name -IR-XXXX"): avoid duplicating P5-DBN prefix
+    const fullIrLine = values.reportNumber && /P5[-.]?DBN/i.test(values.reportNumber)
+      ? values.reportNumber
+      : `P5-DBN-${values.poNumber || 'PO'}-${values.vendorName || 'Vendor'}-${values.reportNumber || 'IR-001'}`;
+    result = result.replace(/<w:p\b[\s\S]*?<\/w:p>/g, (pXml) => {
+      const plain = pXml.replace(/<[^>]+>/g, '');
+      if (plain.includes('P5-DBN') && (plain.includes('Vendor PO') || plain.includes('Vendor Name') || plain.includes('-IR-XXXX'))) {
+        return this.fillCellParagraph(`<w:tc>${pXml}</w:tc>`, fullIrLine, 0, true).replace(/^<w:tc>|<\/w:tc>$/g, '');
+      }
+      return pXml;
+    });
+
     if (values.poNumber) {
-      result = result.replace(/<w:t>Vendor PO #<\/w:t>/g, `<w:t>${escapeXml(values.poNumber)}</w:t>`);
+      result = result.replace(/<w:t([^>]*)>Vendor PO #<\/w:t>/g, `<w:t$1>${escapeXml(values.poNumber)}</w:t>`);
     }
     if (values.vendorName) {
-      result = result.replace(/<w:t>Vendor Name<\/w:t>/g, `<w:t>${escapeXml(values.vendorName)}</w:t>`);
+      result = result.replace(/<w:t([^>]*)>Vendor Name<\/w:t>/g, `<w:t$1>${escapeXml(values.vendorName)}</w:t>`);
     }
-    result = result.replace(/<w:t>-IR-XXXX<\/w:t>/g, `<w:t>-${escapeXml(values.reportNumber)}</w:t>`);
+    result = result.replace(/<w:t([^>]*)>-IR-XXXX<\/w:t>/g, `<w:t$1>-${escapeXml(values.reportNumber)}</w:t>`);
+
+    // Wood continuation header1.xml: Row 0 = [ORDER NO. | CONTRACT | CLIENT | ''], Row 1 = data cells by exact column index
+    if (result.includes('INSPECTION REPORT (continuation)')) {
+      const rows = [...result.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+      if (rows.length >= 2) {
+        const r1Tcs = [...rows[1].matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+        if (r1Tcs.length >= 3) {
+          let newRow1 = rows[1];
+          const updated0 = this.fillCellPreservingStyle(r1Tcs[0], values.poNumber || '');
+          const updated1 = this.fillCellPreservingStyle(r1Tcs[1], values.jobNo || '');
+          const updated2 = this.fillCellPreservingStyle(r1Tcs[2], values.customerName || '');
+          const trOpenMatch = newRow1.match(/<w:tr(\s[^>]*)?>/);
+          const trPrMatch = newRow1.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
+          const restCells = r1Tcs.slice(3).join('');
+          newRow1 = `${trOpenMatch ? trOpenMatch[0] : '<w:tr>'}${trPrMatch ? trPrMatch[0] : ''}${updated0}${updated1}${updated2}${restCells}</w:tr>`;
+          result = result.replace(rows[1], newRow1);
+        }
+      }
+    }
     // Remove yellow highlights from header runs
     result = result.replace(/<w:highlight w:val="yellow"\/>/g, '');
 
@@ -4632,6 +5324,19 @@ ${rowsXml}
           }
         }
       }
+    }
+
+    // Wood footer1.xml / footer2.xml: replace Word REF ISSUED / REF DATE field prompts cleanly (scoped strictly per <w:p>)
+    if (result.includes('REF ISSUED') || result.includes('REF DATE')) {
+      result = result.replace(/<w:p\b[\s\S]*?<\/w:p>/g, (pXml) => {
+        if (/REF\s+ISSUED\b/i.test(pXml)) {
+          return this.fillCellParagraph(`<w:tc>${pXml}</w:tc>`, inspectorName || '', 0, false).replace(/^<w:tc>|<\/w:tc>$/g, '');
+        }
+        if (/REF\s+DATE\b/i.test(pXml)) {
+          return this.fillCellParagraph(`<w:tc>${pXml}</w:tc>`, footerDate || '', 0, false).replace(/^<w:tc>|<\/w:tc>$/g, '');
+        }
+        return pXml;
+      });
     }
 
     // 2. Date replacement

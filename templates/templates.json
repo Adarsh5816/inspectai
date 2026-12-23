@@ -72,6 +72,12 @@
     "description": "Flash Report Format with Item Visit Details"
   },
   {
+    "name": "P5-DBN-IR-Format.docx",
+    "type": "IR",
+    "displayName": "Wood P5-DBN Inspection Report (Official IR Format)",
+    "description": "Exact official Wood P5-DBN Inspection Report format (IR_format.doc)"
+  },
+  {
     "name": "P5-DBN-Vendor PO #- Vendor Name-IR-XXXX..docx",
     "type": "IR",
     "displayName": "Wood P5-DBN Inspection Report",
