@@ -955,7 +955,23 @@ export class ReportService {
     if (!docXmlEntry) {
       throw new Error(`Failed to load ${docXmlPath} from template "${tplPath}"`);
     }
-    let docXml = await docXmlEntry.async('string');
+    let docXml = stripInvalidXmlChars(await docXmlEntry.async('string'));
+    if (XMLValidator.validate(docXml) !== true && resolution.resolvedName !== fallbackTemplate) {
+      const brokenName = resolution.resolvedName;
+      console.warn(`[ReportService] Template "${brokenName}" has invalid base XML. Falling back to "${fallbackTemplate}".`);
+      const fbPath = path.join(TEMPLATES_DIR, fallbackTemplate);
+      zip = await JSZip.loadAsync(fs.readFileSync(fbPath));
+      const fbEntry = zip.file(docXmlPath);
+      if (fbEntry) {
+        docXml = stripInvalidXmlChars(await fbEntry.async('string'));
+        resolution.resolvedPath = fbPath;
+        resolution.resolvedName = fallbackTemplate;
+        resolution.resolutionMethod = 'FALLBACK';
+        resolution.fallbackUsed = true;
+        resolution.fallbackReason = `Template file "${brokenName}" contained malformed base XML. Safely fell back to "${fallbackTemplate}".`;
+        this.lastResolution = resolution;
+      }
+    }
 
     const project = inspection.project!;
 
@@ -1108,6 +1124,7 @@ export class ReportService {
     const listToRender = offeredItems.length > 0 ? offeredItems : (inspection.items || []);
     const supplierJobs = listToRender.map((i: any) => i.jobNo).filter(Boolean).join(', ');
     const effectiveLocation = inspection.location || project.supplierAddress || rfiExtracted.inspectionLocation || '';
+    let prevStepXml = docXml;
 
     if (!isWoodTemplate) {
       // PO Number
@@ -1327,13 +1344,14 @@ export class ReportService {
     // Update Materials/Items Inspected on Page 1 (lives inside the same cell in template)
     const matLabelIdx = this.findHeaderIndex(docXml, ['Materials/Items Inspected:', 'Materials/Items Inspected', 'Material Description:']);
     if (matLabelIdx !== -1) {
-      const tcStart = docXml.lastIndexOf('<w:tc', matLabelIdx);
-      const tcEnd = docXml.indexOf('</w:tc>', matLabelIdx) + 7;
-      if (tcStart !== -1 && tcEnd !== -1 && tcEnd > tcStart) {
+      const tcStart = this.findPrecedingTagStart(docXml, matLabelIdx, 'tc');
+      const tcClosePos = tcStart !== -1 ? this.findMatchingCellEnd(docXml, tcStart) : -1;
+      const tcEnd = tcClosePos !== -1 ? tcClosePos + 7 : -1;
+      if (tcStart !== -1 && tcEnd > tcStart) {
         const cellXml = docXml.substring(tcStart, tcEnd);
-        const p1Start = cellXml.indexOf('<w:p');
-        const p1End = cellXml.indexOf('</w:p>', p1Start) + 6;
-        if (p1Start !== -1 && p1End !== -1) {
+        const p1Start = cellXml.search(/<w:p[\s>]/);
+        const p1End = p1Start !== -1 ? cellXml.indexOf('</w:p>', p1Start) + 6 : -1;
+        if (p1Start !== -1 && p1End > p1Start) {
           const newMaterialP = `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(materialSummary)}</w:t></w:r></w:p>`;
           const updatedCell = cellXml.substring(0, p1End) + newMaterialP + '</w:tc>';
           docXml = docXml.substring(0, tcStart) + updatedCell + docXml.substring(tcEnd);
@@ -1343,14 +1361,17 @@ export class ReportService {
     docXml = this.setCellValueAfterLabel(docXml, 'RECOMMENDED ACTION:', inspection.recommendedAction || 'NA');
 
     // Yellow highlights: Inspector Name & Signature Date
-    docXml = docXml.replace(/<w:highlight w:val="yellow"\/>\s*<w:t>XXXXXXX<\/w:t>/g, `<w:t>${escapeXml(inspectorName)}</w:t>`);
-    docXml = docXml.replace(/<w:t>XXXXXXX<\/w:t>/g, `<w:t>${escapeXml(inspectorName)}</w:t>`);
-    docXml = docXml.replace(/<w:highlight w:val="yellow"\/>\s*<w:t>XXXXXXXX<\/w:t>/g, `<w:t>${escapeXml(dateLong)}</w:t>`);
-    docXml = docXml.replace(/<w:t>XXXXXXXX<\/w:t>/g, `<w:t>${escapeXml(dateLong)}</w:t>`);
+    docXml = docXml.replace(/<w:highlight w:val="yellow"\/>\s*<w:t>XXXXXXX<\/w:t>/g, () => `<w:t>${escapeXml(inspectorName)}</w:t>`);
+    docXml = docXml.replace(/<w:t>XXXXXXX<\/w:t>/g, () => `<w:t>${escapeXml(inspectorName)}</w:t>`);
+    docXml = docXml.replace(/<w:highlight w:val="yellow"\/>\s*<w:t>XXXXXXXX<\/w:t>/g, () => `<w:t>${escapeXml(dateLong)}</w:t>`);
+    docXml = docXml.replace(/<w:t>XXXXXXXX<\/w:t>/g, () => `<w:t>${escapeXml(dateLong)}</w:t>`);
 
     // Flash Report Inspector Name and Stamp/Sign
-    docXml = docXml.replace(/<w:t[^>]*>\s*Inspector Name:\s*<\/w:t>/g, `<w:t>Inspector Name: ${escapeXml(inspectorName)}</w:t>`);
-    docXml = docXml.replace(/<w:t>Inspector Name:<\/w:t>/g, `<w:t>Inspector Name: ${escapeXml(inspectorName)}</w:t>`);
+    docXml = docXml.replace(/<w:t[^>]*>\s*Inspector Name:\s*<\/w:t>/g, () => `<w:t>Inspector Name: ${escapeXml(inspectorName)}</w:t>`);
+    docXml = docXml.replace(/<w:t>Inspector Name:<\/w:t>/g, () => `<w:t>Inspector Name: ${escapeXml(inspectorName)}</w:t>`);
+
+    docXml = this.checkpointXml('2.1_header_fields', prevStepXml, docXml);
+    prevStepXml = docXml;
 
     // === 2.2 SUMMARY NARRATIVE (Page 1 / Table 3 for standard reports) ===
     if (!isFlashReport) {
@@ -2004,6 +2025,9 @@ export class ReportService {
       }
     }
 
+    docXml = this.checkpointXml('2.2_to_2.12_summary_and_wood_sections', prevStepXml, docXml);
+    prevStepXml = docXml;
+
     // KTI Flash Report Items Table: "DETAILS OF INSPECTED ITEMS THIS VISIT"
     const ktiItemsIdx = this.findHeaderIndex(docXml, ['DETAILS OF INSPECTED ITEMS THIS VISIT', 'Item Unique Identification']);
     if (ktiItemsIdx !== -1) {
@@ -2193,6 +2217,9 @@ export class ReportService {
         }
       }
     }
+
+    docXml = this.checkpointXml('3_to_7_details_docs_attendees', prevStepXml, docXml);
+    prevStepXml = docXml;
 
     // === 8. REPAIR & POPULATE PHOTO SECTION ===
     const photos = inspection.photos || [];
@@ -2424,6 +2451,8 @@ export class ReportService {
       }
     }
 
+    docXml = this.checkpointXml('8_photos_guidelines_signature', prevStepXml, docXml);
+
     // Strip any illegal XML 1.0 control characters copied from source documents before saving
     docXml = stripInvalidXmlChars(docXml);
 
@@ -2569,63 +2598,83 @@ export class ReportService {
       }
     }
 
-    const nextTrEnd = docXml.indexOf('</w:tr>', labelIdx);
-    const labelTcEnd = docXml.indexOf('</w:tc>', labelIdx);
+    const labelTcStart = this.findPrecedingTagStart(docXml, labelIdx, 'tc');
+    const labelTcEnd = labelTcStart !== -1 ? this.findMatchingCellEnd(docXml, labelTcStart) : docXml.indexOf('</w:tc>', labelIdx);
+    const nextTrEnd = docXml.indexOf('</w:tr>', labelTcEnd !== -1 ? labelTcEnd : labelIdx);
     if (labelTcEnd === -1) return docXml;
 
     // 1. Check if the cell containing the label has a subsequent paragraph (<w:p>) for the value (like P.O. No)
     const labelPEnd = docXml.indexOf('</w:p>', labelIdx);
     if (labelPEnd !== -1 && labelPEnd < labelTcEnd) {
       const remainingInCell = docXml.substring(labelPEnd + 6, labelTcEnd);
-      if (remainingInCell.includes('<w:p')) {
+      if (remainingInCell.includes('<w:p') && !remainingInCell.includes('<w:tbl')) {
         const lines = String(newText || '').split(/\r?\n/).filter(l => l.trim().length > 0);
         const paragraphs = lines.length > 0 ? lines.map(line =>
           `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(line)}</w:t></w:r></w:p>`
         ).join('') : `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:t></w:t></w:r></w:p>`;
-        return docXml.substring(0, labelPEnd + 6) + paragraphs + docXml.substring(labelTcEnd);
+        const candidate = docXml.substring(0, labelPEnd + 6) + paragraphs + docXml.substring(labelTcEnd);
+        return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
       }
     }
 
-    const valTcStart = docXml.indexOf('<w:tc', labelTcEnd);
-    const valTcEnd = docXml.indexOf('</w:tc>', valTcStart);
+    const valTcStart = docXml.indexOf('<w:tc', labelTcEnd + 7);
+    const valTcEnd = valTcStart !== -1 ? this.findMatchingCellEnd(docXml, valTcStart) : -1;
 
     // If next cell is on the SAME row
     if (valTcStart !== -1 && valTcEnd !== -1 && (nextTrEnd === -1 || valTcStart < nextTrEnd)) {
       const valCellXml = docXml.substring(valTcStart, valTcEnd);
       // Ensure the next cell is NOT another label (e.g. "Change No:", "Requisition No:", "P.O. Status:")
       const isAnotherLabel = /<w:t[^>]*>\s*(Change No:|Requisition No:|P\.O\. Status:|Phone:|Date|E-Mail|Primary Contact)/i.test(valCellXml);
-      if (!isAnotherLabel) {
-        const pStart = valCellXml.indexOf('<w:p');
+      if (!isAnotherLabel && !valCellXml.includes('<w:tbl')) {
+        const pStart = valCellXml.search(/<w:p[\s>]/);
         const pEnd = valCellXml.lastIndexOf('</w:p>') + 6;
-        if (pStart !== -1 && pEnd !== -1) {
+        if (pStart !== -1 && pEnd > pStart) {
           const lines = String(newText || '').split(/\r?\n/).filter(l => l.trim().length > 0);
           const paragraphs = lines.length > 0 ? lines.map(line =>
             `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(line)}</w:t></w:r></w:p>`
           ).join('') : `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:t></w:t></w:r></w:p>`;
 
           const updatedCellXml = valCellXml.substring(0, pStart) + paragraphs + valCellXml.substring(pEnd);
-          return docXml.substring(0, valTcStart) + updatedCellXml + docXml.substring(valTcEnd);
+          const candidate = docXml.substring(0, valTcStart) + updatedCellXml + docXml.substring(valTcEnd);
+          return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
         }
-      } else {
+      } else if (isAnotherLabel) {
         // Next cell is another label; insert the value as a new paragraph inside the current cell
         const newPara = `<w:p><w:pPr><w:contextualSpacing/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(newText)}</w:t></w:r></w:p>`;
-        return docXml.substring(0, labelTcEnd) + newPara + docXml.substring(labelTcEnd);
+        const candidate = docXml.substring(0, labelTcEnd) + newPara + docXml.substring(labelTcEnd);
+        return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
       }
     } else {
       // In-cell label & value (same cell): append value to the cell's last paragraph
-      const cellStart = docXml.lastIndexOf('<w:tc', labelIdx);
+      const cellStart = labelTcStart;
       if (cellStart !== -1 && labelTcEnd > cellStart) {
         const cellXml = docXml.substring(cellStart, labelTcEnd);
         const lastP = cellXml.lastIndexOf('</w:p>');
         if (lastP !== -1) {
           const insertRun = `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve"> ${escapeXml(String(newText || ''))}</w:t></w:r>`;
           const updatedCell = cellXml.substring(0, lastP) + insertRun + cellXml.substring(lastP);
-          return docXml.substring(0, cellStart) + updatedCell + docXml.substring(labelTcEnd);
+          const candidate = docXml.substring(0, cellStart) + updatedCell + docXml.substring(labelTcEnd);
+          return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
         }
       }
     }
 
     return docXml;
+  }
+
+  private checkpointXml(stepName: string, prevXml: string, nextXml: string): string {
+    if (nextXml === prevXml) return prevXml;
+    const cleaned = stripInvalidXmlChars(nextXml);
+    if (!this.hasBalancedWordStructure(cleaned)) {
+      console.error(`[ReportService] Reverted unbalanced table/cell XML at step "${stepName}"`);
+      return prevXml;
+    }
+    const v = XMLValidator.validate(cleaned);
+    if (v !== true) {
+      console.error(`[ReportService] Reverted invalid XML at step "${stepName}":`, v.err);
+      return prevXml;
+    }
+    return cleaned;
   }
 
   /**
@@ -2729,16 +2778,19 @@ export class ReportService {
     const labelIdx = this.findHeaderIndex(docXml, possibleHeaders);
     if (labelIdx === -1) return docXml;
 
-    const labelTcEnd = docXml.indexOf('</w:tc>', labelIdx);
+    const labelTcStart = this.findPrecedingTagStart(docXml, labelIdx, 'tc');
+    const labelTcEnd = labelTcStart !== -1 ? this.findMatchingCellEnd(docXml, labelTcStart) : docXml.indexOf('</w:tc>', labelIdx);
     if (labelTcEnd === -1) return docXml;
 
-    const nextTcStart = docXml.indexOf('<w:tc', labelTcEnd);
-    const nextTcEnd = docXml.indexOf('</w:tc>', nextTcStart);
+    const nextTcStart = docXml.indexOf('<w:tc', labelTcEnd + 7);
+    const nextTcEnd = nextTcStart !== -1 ? this.findMatchingCellEnd(docXml, nextTcStart) : -1;
     if (nextTcStart === -1 || nextTcEnd === -1) return docXml;
 
     const cellXml = docXml.substring(nextTcStart, nextTcEnd);
+    const tcOpenMatch = cellXml.match(/^<w:tc(?:\s[^>]*)?>/);
+    const tcOpen = tcOpenMatch ? tcOpenMatch[0] : '<w:tc>';
     const tcPrEnd = cellXml.indexOf('</w:tcPr>');
-    const tcPr = tcPrEnd !== -1 ? cellXml.substring(0, tcPrEnd + 9) : '<w:tcPr><w:vAlign w:val="center"/></w:tcPr>';
+    const tcPr = tcPrEnd !== -1 ? cellXml.substring(0, tcPrEnd + 9) : `${tcOpen}<w:tcPr><w:vAlign w:val="center"/></w:tcPr>`;
 
     const lines = String(newText || '').split(/\r?\n/).filter(l => l.trim().length > 0);
     const newParas = (lines.length > 0 ? lines : ['']).map(line =>
@@ -2746,7 +2798,8 @@ export class ReportService {
     ).join('');
 
     const updatedCell = tcPr + newParas;
-    return docXml.substring(0, nextTcStart) + updatedCell + docXml.substring(nextTcEnd);
+    const candidate = docXml.substring(0, nextTcStart) + updatedCell + docXml.substring(nextTcEnd);
+    return this.hasBalancedWordStructure(candidate) ? candidate : docXml;
   }
 
   /**
