@@ -24,9 +24,6 @@ ENV PORT=4000
 ENV STORAGE_DIR="/app/storage"
 ENV TEMPLATES_DIR="/app/templates"
 
-# Install LibreOffice Writer for cross-platform .doc -> .docx conversion & PDF export
-RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-writer && rm -rf /var/lib/apt/lists/*
-
 # Copy server production dependencies & built code
 COPY server/package*.json ./server/
 RUN cd server && npm ci --omit=dev

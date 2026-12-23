@@ -29,14 +29,6 @@ for (const sub of ['documents', 'photos', 'reports']) {
 }
 
 // Routes
-app.get('/api/health', async (_req, res) => {
-  try {
-    await prisma.$queryRaw`SELECT 1`;
-    res.json({ ok: true, status: 'healthy' });
-  } catch (err: any) {
-    res.status(503).json({ ok: false, error: err?.message || 'Database unavailable' });
-  }
-});
 app.use('/api/auth', authRoutes);
 app.use('/api/users', auth, userRoutes);
 app.use('/api/projects', auth, projectRoutes);
@@ -180,13 +172,6 @@ if (dbUrl.startsWith('file:')) {
 }
 
 const PORT = process.env.PORT || 4000;
-process.on('unhandledRejection', (reason) => {
-  console.error('Unhandled Promise Rejection:', reason);
-});
-process.on('uncaughtException', (err) => {
-  console.error('Uncaught Exception:', err);
-});
-
 app.listen(PORT, () => {
   console.log(`🚀 INSPECTAI server running on http://localhost:${PORT}`);
   console.log(`   Storage: ${storageDir}`);

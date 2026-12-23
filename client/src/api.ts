@@ -61,8 +61,6 @@ export const importITP = (inspectionId: string, documentId: string) =>
   api.post(`/inspections/${inspectionId}/import-itp`, { documentId });
 export const autofillSummary = (inspectionId: string) =>
   api.post(`/inspections/${inspectionId}/autofill-summary`);
-export const aiSynthesizeInspection = (inspectionId: string, options?: { forceOverwriteSummary?: boolean }) =>
-  api.post(`/inspections/${inspectionId}/ai-synthesize`, options || {});
 export const recallRFI = (inspectionId: string, options?: { documentId?: string; clearFirst?: boolean }) =>
   api.post(`/inspections/${inspectionId}/recall-rfi`, options || {});
 export const saveDailyChecklist = (inspectionId: string, entries: any[]) =>
@@ -103,10 +101,6 @@ export const deletePhotosBatch = (photoIds: string[]) =>
   api.post('/photos/delete-batch', { photoIds });
 export const updatePhotosBatch = (data: { photoIds: string[]; category?: string; itemId?: string }) =>
   api.post('/photos/update-batch', data);
-export const updatePhoto = (id: string, data: { caption?: string; category?: string; itemId?: string | null }) =>
-  api.put(`/photos/${id}`, data);
-export const autoCaptionPhotos = (inspectionId: string, forceAll = false) =>
-  api.post(`/photos/auto-caption/${inspectionId}`, { forceAll });
 
 // Attendees
 export const addAttendee = (data: any) => api.post('/inspections/attendees', data);
@@ -133,15 +127,8 @@ export const validateInspection = (inspectionId: string) =>
   api.get(`/validation/${inspectionId}`);
 
 // Reports
-export const generateReport = (
-  inspectionId: string,
-  templateName?: string,
-  format: 'docx' | 'pdf' = 'docx',
-  options?: { preview?: boolean }
-) =>
-  api.post(`/reports/generate/${inspectionId}`, { templateName, format, ...(options?.preview ? { preview: true } : {}) }, { responseType: 'blob' });
-export const markReportExported = (inspectionId: string) =>
-  api.post(`/reports/mark-exported/${inspectionId}`);
+export const generateReport = (inspectionId: string, templateName?: string, format: 'docx' | 'pdf' = 'docx') =>
+  api.post(`/reports/generate/${inspectionId}`, { templateName, format }, { responseType: 'blob' });
 export const getTemplates = (type?: 'IR' | 'FR' | 'TS') => api.get('/reports/templates', { params: type ? { type } : {} });
 export const getTimesheet = (inspectionId: string) => api.get(`/inspections/${inspectionId}/timesheet`);
 export const saveTimesheet = (inspectionId: string, data: any) => api.put(`/inspections/${inspectionId}/timesheet`, data);
@@ -149,8 +136,6 @@ export const autofillTimesheet = (inspectionId: string, includeDefaultDayRow = f
   api.post(`/inspections/${inspectionId}/timesheet/autofill`, { includeDefaultDayRow });
 export const generateTimesheet = (inspectionId: string, timesheetData?: any, templateName?: string, format: 'docx' | 'pdf' = 'docx') =>
   api.post(`/reports/generate-timesheet/${inspectionId}`, { timesheetData, templateName, format }, { responseType: 'blob' });
-export const exportInspectionPackage = (inspectionId: string) =>
-  api.get(`/reports/export-package/${inspectionId}`, { responseType: 'blob' });
 export const uploadTemplate = (formData: FormData) =>
   api.post('/reports/templates/upload', formData, { headers: { 'Content-Type': 'multipart/form-data' } });
 export const updateTemplateCategory = (name: string, type: 'IR' | 'FR') =>
@@ -167,18 +152,6 @@ export const getTemplateStatus = (inspectionId: string, templateName?: string) =
   api.get(`/reports/template-status/${inspectionId}`, { params: templateName ? { templateName } : {} });
 export const useDocumentAsTemplate = (inspectionId: string, documentId: string) =>
   api.post(`/reports/use-document-as-template/${inspectionId}/${documentId}`);
-
-// Test Evidence (Hydraulic, NDE, MTC)
-export const extractEvidence = (inspectionId: string, formDataOrPayload: FormData | { documentId: string }) => {
-  const isForm = formDataOrPayload instanceof FormData;
-  return api.post(
-    `/inspections/${inspectionId}/extract-evidence`,
-    formDataOrPayload,
-    isForm ? { headers: { 'Content-Type': 'multipart/form-data' } } : undefined
-  );
-};
-export const applyEvidence = (inspectionId: string, data: any) =>
-  api.post(`/inspections/${inspectionId}/apply-evidence`, data);
 
 // Admin & Releases
 export const getReleases = () => api.get('/admin/releases');

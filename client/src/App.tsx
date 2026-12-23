@@ -203,35 +203,17 @@ function Layout({ user, onLogout, children }: { user: any; onLogout: () => void;
 function DashboardPage() {
   const [stats, setStats] = useState({ projects: 0, inspections: 0, documents: 0 });
   const [inspections, setInspections] = useState<any[]>([]);
-  const [loadError, setLoadError] = useState('');
-
-  const loadDashboard = () => {
-    setLoadError('');
-    Promise.allSettled([API.getProjects(), API.getInspections()]).then(([pRes, iRes]) => {
-      const pCount = pRes.status === 'fulfilled' ? (pRes.value.data?.length || 0) : 0;
-      const iList = iRes.status === 'fulfilled' ? (iRes.value.data || []) : [];
-      setStats({ projects: pCount, inspections: iList.length, documents: 0 });
-      setInspections(iList.slice(0, 5));
-      if (pRes.status === 'rejected' || iRes.status === 'rejected') {
-        const errObj: any = pRes.status === 'rejected' ? pRes.reason : (iRes as any).reason;
-        setLoadError(errObj?.response?.data?.error || errObj?.message || 'Unable to load dashboard data from server.');
-      }
-    });
-  };
 
   useEffect(() => {
-    loadDashboard();
+    Promise.all([API.getProjects(), API.getInspections()]).then(([p, i]) => {
+      setStats({ projects: p.data.length, inspections: i.data.length, documents: 0 });
+      setInspections(i.data.slice(0, 5));
+    }).catch(() => {});
   }, []);
 
   return (
     <div>
       <h1 className="text-2xl font-bold text-slate-800 mb-6">Dashboard</h1>
-      {loadError && (
-        <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 flex items-center justify-between gap-2">
-          <span>Server connection error: {loadError}</span>
-          <button onClick={loadDashboard} className="px-3 py-1 bg-red-600 text-white rounded text-xs font-medium">Retry</button>
-        </div>
-      )}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
         <StatCard title="Projects" value={stats.projects} icon="📁" color="blue" />
         <StatCard title="Inspections" value={stats.inspections} icon="🔍" color="green" />
@@ -298,13 +280,7 @@ function ProjectsPage({ currentUser }: { currentUser?: any }) {
     return draft?.data || { projectNumber: '', projectName: '', customerName: '', supplierName: '', supplierAddress: '', poNumber: '' };
   });
 
-  const [loadError, setLoadError] = useState('');
-  const load = () => {
-    setLoadError('');
-    API.getProjects()
-      .then(r => setProjects(r.data))
-      .catch((err: any) => setLoadError(err?.response?.data?.error || err?.message || 'Failed to load projects'));
-  };
+  const load = () => API.getProjects().then(r => setProjects(r.data)).catch(() => {});
   useEffect(() => { load(); }, []);
 
   // Auto-save draft and open window on change
@@ -363,12 +339,6 @@ function ProjectsPage({ currentUser }: { currentUser?: any }) {
         </div>
         <button onClick={() => setShowForm(!showForm)} className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 font-medium">+ New Project</button>
       </div>
-      {loadError && (
-        <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 flex items-center justify-between gap-2">
-          <span>Server error loading projects: {loadError}</span>
-          <button onClick={load} className="px-3 py-1 bg-red-600 text-white rounded text-xs font-medium">Retry</button>
-        </div>
-      )}
 
       {showForm && (
         <form onSubmit={handleCreate} className="bg-white rounded-xl border border-slate-200 p-6 mb-6 space-y-4">
@@ -559,7 +529,7 @@ function ProjectDetailPage({ currentUser }: { currentUser?: any }) {
     try {
       await API.uploadDocument(fd);
       load();
-    } catch (err: any) { alert(err?.response?.data?.error || err?.message || 'Upload failed'); }
+    } catch (err) { alert('Upload failed'); }
     setUploading(false);
     e.target.value = '';
   };
@@ -568,17 +538,9 @@ function ProjectDetailPage({ currentUser }: { currentUser?: any }) {
     setProcessing(docId);
     try {
       const r = await API.processDocument(docId);
-      const exErr = r.data?.extraction?.extractedData?.error;
-      if (exErr) {
-        alert(`Data extraction failed: ${exErr}`);
-      } else {
-        alert(`Document processed! Type: ${r.data?.document?.documentType || r.data?.extraction?.documentType || 'Extracted'}`);
-      }
+      alert(`Document processed! Type: ${r.data.extraction?.documentType || 'Unknown'}`);
       load();
-    } catch (err: any) {
-      alert(err?.response?.data?.error || err?.message || 'Data extraction failed');
-      load();
-    }
+    } catch { alert('Processing failed'); }
     setProcessing(null);
   };
 
@@ -764,40 +726,18 @@ function ProjectDetailPage({ currentUser }: { currentUser?: any }) {
           <table className="w-full text-sm">
             <thead className="bg-slate-50"><tr><th className="text-left p-3 font-medium text-slate-600">File</th><th className="text-left p-3 font-medium text-slate-600">Type</th><th className="text-left p-3 font-medium text-slate-600">Doc No.</th><th className="text-left p-3 font-medium text-slate-600">Status</th><th className="text-right p-3 font-medium text-slate-600">Actions</th></tr></thead>
             <tbody>
-              {documents.map((doc: any) => {
-                const latestEx = doc.extractions?.[0];
-                let exError = '';
-                if (latestEx?.extractedData) {
-                  try {
-                    const parsed = typeof latestEx.extractedData === 'string'
-                      ? JSON.parse(latestEx.extractedData)
-                      : latestEx.extractedData;
-                    if (parsed?.error) exError = String(parsed.error);
-                  } catch { /* ignore JSON parse errors */ }
-                }
-                const hasFailed = Boolean(exError) || (latestEx && latestEx.confidence === 0 && !doc.isVerified);
-                return (
+              {documents.map((doc: any) => (
                 <tr key={doc.id} className="border-t border-slate-100">
                   <td className="p-3 font-medium text-slate-800">{doc.originalFilename}</td>
                   <td className="p-3"><span className="px-2 py-1 rounded-full text-xs font-medium bg-blue-100 text-blue-800">{doc.documentType}</span></td>
                   <td className="p-3 text-slate-600">{doc.documentNumber || '—'}</td>
-                  <td className="p-3">
-                    {doc.isVerified && !hasFailed ? (
-                      <span className="text-green-600">✅ Processed</span>
-                    ) : hasFailed ? (
-                      <span className="text-red-600 font-medium" title={exError || 'Data extraction failed'}>
-                        ❌ Extraction Failed
-                      </span>
-                    ) : (
-                      <span className="text-orange-500">⏳ Pending</span>
-                    )}
-                  </td>
+                  <td className="p-3">{doc.isVerified ? <span className="text-green-600">✅ Processed</span> : <span className="text-orange-500">⏳ Pending</span>}</td>
                   <td className="p-3 text-right">
                     <div className="flex items-center justify-end gap-2">
-                      {(!doc.isVerified || hasFailed) && (
+                      {!doc.isVerified && (
                         <button onClick={() => handleProcess(doc.id)} disabled={processing === doc.id}
                           className="text-blue-600 hover:text-blue-800 text-sm font-medium disabled:opacity-50">
-                          {processing === doc.id ? 'Processing...' : (hasFailed ? '🔄 Retry Extract' : '🔍 Extract Data')}
+                          {processing === doc.id ? 'Processing...' : '🔍 Extract Data'}
                         </button>
                       )}
                       <button
@@ -810,8 +750,7 @@ function ProjectDetailPage({ currentUser }: { currentUser?: any }) {
                     </div>
                   </td>
                 </tr>
-                );
-              })}
+              ))}
             </tbody>
           </table>
         )}
@@ -965,19 +904,7 @@ function NewInspectionPage({ currentUser }: { currentUser?: any }) {
   });
 
   const loadProjects = () => {
-    API.getProjects().then(r => {
-      setProjects(r.data);
-      if (projectId) {
-        const matchedProj = (r.data || []).find((p: any) => p.id === projectId);
-        if (matchedProj) {
-          setForm((prev: any) => ({
-            ...prev,
-            projectId,
-            ...(!prev.location && matchedProj.supplierAddress ? { location: matchedProj.supplierAddress } : {}),
-          }));
-        }
-      }
-    }).catch(() => {});
+    API.getProjects().then(r => setProjects(r.data)).catch(() => {});
   };
 
   useEffect(() => {
@@ -1173,18 +1100,11 @@ function NewInspectionPage({ currentUser }: { currentUser?: any }) {
         {form.projectId && (() => {
           const selectedProj = projects.find((p: any) => p.id === form.projectId);
           if (!selectedProj) return null;
-          const projItp = (selectedProj.documents || []).find((d: any) => d.documentType === 'ITP');
           return (
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs flex flex-wrap gap-4 text-slate-600">
-              <div><span className="font-semibold text-slate-700">Customer:</span> {selectedProj.customerName || '—'}</div>
-              <div><span className="font-semibold text-slate-700">Supplier:</span> {selectedProj.supplierName || '—'}</div>
+              <div><span className="font-semibold text-slate-700">Customer:</span> {selectedProj.customerName}</div>
+              <div><span className="font-semibold text-slate-700">Supplier:</span> {selectedProj.supplierName}</div>
               {selectedProj.supplierAddress && <div><span className="font-semibold text-slate-700">Supplier Location:</span> {selectedProj.supplierAddress}</div>}
-              {projItp && (
-                <div className="w-full text-emerald-700 font-semibold flex items-center gap-1.5 pt-1 border-t border-slate-200">
-                  <span>✅</span>
-                  <span>Project ITP Ready ({projItp.originalFilename}) — ITP details will be picked automatically!</span>
-                </div>
-              )}
             </div>
           );
         })()}
@@ -1528,34 +1448,6 @@ function InspectionWorkspacePage() {
   };
 
   const [autofillingSummary, setAutofillingSummary] = useState(false);
-  const [aiSynthesizing, setAiSynthesizing] = useState(false);
-  const [aiWarnings, setAiWarnings] = useState<string[]>([]);
-
-  const handleAiSynthesize = async () => {
-    if (!id || !inspection) return;
-    setAiSynthesizing(true);
-    try {
-      const res = await API.aiSynthesizeInspection(id, { forceOverwriteSummary: true });
-      if (res.data?.inspection) {
-        setInspection(res.data.inspection);
-        setDetailsForm((prev: any) => ({
-          ...prev,
-          summaryNarrative: res.data.inspection.summaryNarrative || prev.summaryNarrative,
-        }));
-      } else {
-        await load();
-      }
-      const warnings: string[] = Array.isArray(res.data?.validationWarnings) ? res.data.validationWarnings : [];
-      setAiWarnings(warnings);
-      const summaryText = res.data?.summary || 'AI synthesis completed!';
-      alert(!res.data?.aiEnhanced && warnings.length > 0 ? `${summaryText}\n\nNote: ${warnings[0]}` : summaryText);
-    } catch (err: any) {
-      alert(err?.response?.data?.error || err?.message || 'Failed to synthesize inspection with AI');
-    } finally {
-      setAiSynthesizing(false);
-    }
-  };
-
   const handleAutofillSummary = async () => {
     if (!id || !inspection) return;
     setAutofillingSummary(true);
@@ -1707,8 +1599,8 @@ function InspectionWorkspacePage() {
     try {
       const uploadRes = await API.uploadDocument(fd);
       await handleImportRfi(uploadRes.data.id);
-    } catch (err: any) {
-      alert(err?.response?.data?.error || err?.message || 'Failed to upload RFI');
+    } catch {
+      alert('Failed to upload RFI');
     }
     setUploadingRfi(false);
     e.target.value = '';
@@ -1738,8 +1630,8 @@ function InspectionWorkspacePage() {
     try {
       const uploadRes = await API.uploadDocument(fd);
       await handleImportItp(uploadRes.data.id);
-    } catch (err: any) {
-      alert(err?.response?.data?.error || err?.message || 'Failed to upload ITP');
+    } catch {
+      alert('Failed to upload ITP');
     }
     setUploadingItp(false);
     e.target.value = '';
@@ -1768,65 +1660,17 @@ function InspectionWorkspacePage() {
 
   const tabs = [
     { key: 'overview', label: '📊 Overview' },
-    { key: 'docs', label: `📁 Supporting Docs (${inspection.documents?.length || 0})` },
+    { key: 'docs', label: `📁 Documents (${inspection.documents?.length || 0})` },
     { key: 'items', label: `🔧 Items (${inspection.items?.length || 0})` },
     { key: 'activities', label: `📋 Activities (${inspection.activities?.length || 0})` },
-    { key: 'results', label: `📝 Results & Test PDFs (${inspection.results?.length || 0})` },
-    { key: 'photos', label: `📸 Photos (${inspection.photos?.length || 0})` },
-    { key: 'instruments', label: `🛠️ Machines & Certs (${inspection.instruments?.length || 0})` },
-    { key: 'observations', label: `📌 Observations` },
+    { key: 'results', label: `📝 Results (${inspection.results?.length || 0})` },
+    { key: 'instruments', label: `🛠️ Equipment (5.0) (${inspection.instruments?.length || 0})` },
     { key: 'attendees', label: `👥 Attendees (${inspection.attendees?.length || 0})` },
+    { key: 'photos', label: `📸 Photos (${inspection.photos?.length || 0})` },
+    { key: 'observations', label: `📌 Observations` },
+    { key: 'report', label: '📄 Report' },
     { key: 'timesheet', label: '⏱️ KTI Timesheet (TS)' },
-    { key: 'report', label: '📄 Preview, Report & ZIP' },
   ];
-
-  const workflowSteps = [
-    {
-      num: 1,
-      title: 'ITP / RFI / Offer',
-      subtitle: 'Auto-picked ITP, Notification RFI & Offer verify',
-      done: Boolean(inspection.itpDocumentId || inspection.rfiDocumentId),
-      keys: ['overview', 'docs'],
-    },
-    {
-      num: 2,
-      title: 'Items & Checklist',
-      subtitle: 'Materials (Offer/RFI) & ITP Scope',
-      done: (inspection.items?.length || 0) > 0 && (inspection.activities?.length || 0) > 0,
-      keys: ['items', 'activities'],
-    },
-    {
-      num: 3,
-      title: 'Company Docs & Results',
-      subtitle: 'Validate test reports & record test data',
-      done: (inspection.results?.length || 0) > 0,
-      keys: ['results', 'docs'],
-    },
-    {
-      num: 4,
-      title: 'Photos & Machines',
-      subtitle: 'Inspection photos, instruments & certs',
-      done: (inspection.photos?.length || 0) > 0 || (inspection.instruments?.length || 0) > 0,
-      keys: ['photos', 'instruments'],
-    },
-    {
-      num: 5,
-      title: 'Obs, Attendees & TS',
-      subtitle: 'Observations, attendees & KTI timesheet',
-      done: (inspection.attendees?.length || 0) > 0 || (inspection.observations?.length || 0) > 0,
-      keys: ['observations', 'attendees', 'timesheet'],
-    },
-    {
-      num: 6,
-      title: 'Preview & Folder Dump',
-      subtitle: 'Generate report & organized ZIP folders',
-      done: inspection.status === 'COMPLETED' || inspection.status === 'REPORT_GENERATED',
-      keys: ['report'],
-    },
-  ];
-
-  const activeStep = workflowSteps.find(s => s.keys.includes(activeTab)) || workflowSteps[0];
-  const activeStepIdx = workflowSteps.findIndex(s => s.num === activeStep.num);
 
   return (
     <div>
@@ -1864,16 +1708,6 @@ function InspectionWorkspacePage() {
               Discard Draft
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={handleAiSynthesize}
-            disabled={aiSynthesizing}
-            className="px-3.5 py-1.5 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white rounded-lg text-sm font-semibold transition flex items-center gap-1.5 shadow-xs disabled:opacity-50"
-            title="Use AI across all uploaded ITP, RFI, Offer List, Test Reports, Calibration Certs, and Supporting Docs to auto-fill summary, results, gauges, and observations"
-          >
-            <span>✨</span> {aiSynthesizing ? 'AI Synthesizing...' : 'AI Auto-Fill from Docs'}
-          </button>
 
           <button
             onClick={openEditDetailsModal}
@@ -2037,104 +1871,23 @@ function InspectionWorkspacePage() {
         </div>
       </div>
 
-      {/* Guided 6-Step Inspection Workflow */}
-      <div className="mb-4 space-y-2.5">
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-          {workflowSteps.map(step => {
-            const isCurrent = step.num === activeStep.num;
-            return (
-              <button
-                key={step.num}
-                type="button"
-                onClick={() => handleTabChange(step.keys[0])}
-                className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
-                  isCurrent
-                    ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300/60'
-                    : step.done
-                    ? 'bg-emerald-50/70 text-emerald-950 border-emerald-200 hover:border-emerald-400'
-                    : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-slate-50'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1 mb-1">
-                  <span className={`text-[10px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded ${
-                    isCurrent ? 'bg-blue-500 text-white' : step.done ? 'bg-emerald-200 text-emerald-900' : 'bg-slate-100 text-slate-600'
-                  }`}>
-                    Step {step.num}
-                  </span>
-                  {step.done && <span className={isCurrent ? 'text-white text-xs' : 'text-emerald-600 text-xs'}>✓</span>}
-                </div>
-                <div className="font-bold text-xs leading-tight">{step.title}</div>
-                <div className={`text-[10px] mt-0.5 line-clamp-1 ${isCurrent ? 'text-blue-100' : 'text-slate-500'}`}>
-                  {step.subtitle}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Sub-views inside active step + Next/Prev */}
-        <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2">
-          <div className="flex flex-wrap gap-1.5">
-            {activeStep.keys.map(k => {
-              const t = tabs.find(tb => tb.key === k);
-              if (!t) return null;
-              return (
-                <button
-                  key={t.key}
-                  type="button"
-                  onClick={() => handleTabChange(t.key)}
-                  className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
-                    activeTab === t.key
-                      ? 'bg-slate-900 text-white shadow-2xs'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="flex items-center gap-1.5">
-            {activeStepIdx > 0 && (
-              <button
-                type="button"
-                onClick={() => handleTabChange(workflowSteps[activeStepIdx - 1].keys[0])}
-                className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition"
-              >
-                ← Prev Step
-              </button>
-            )}
-            {activeStepIdx < workflowSteps.length - 1 && (
-              <button
-                type="button"
-                onClick={() => handleTabChange(workflowSteps[activeStepIdx + 1].keys[0])}
-                className="px-3 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition"
-              >
-                Next: {workflowSteps[activeStepIdx + 1].title} →
-              </button>
-            )}
-          </div>
-        </div>
+      {/* Tabs */}
+      <div className="flex gap-1 mb-4 overflow-x-auto pb-2">
+        {tabs.map(t => (
+          <button key={t.key} onClick={() => handleTabChange(t.key)}
+            className={`px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap ${activeTab === t.key ? 'bg-blue-600 text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'}`}>
+            {t.label}
+          </button>
+        ))}
       </div>
 
       {/* Tab Content */}
-      {aiWarnings.length > 0 && (
-        <div className="mb-4 bg-violet-50 border border-violet-200 rounded-xl p-4 text-xs text-violet-900 space-y-1">
-          <div className="flex items-center justify-between">
-            <span className="font-bold flex items-center gap-1.5">✨ AI Cross-Document Validation Notes ({aiWarnings.length})</span>
-            <button type="button" onClick={() => setAiWarnings([])} className="text-violet-600 hover:underline font-semibold">Dismiss</button>
-          </div>
-          <ul className="list-disc pl-5 space-y-0.5 text-violet-800">
-            {aiWarnings.map((w, i) => <li key={i}>{w}</li>)}
-          </ul>
-        </div>
-      )}
       <div className="bg-white rounded-xl border border-slate-200 p-6">
         {activeTab === 'overview' && <OverviewTab inspection={inspection} onValidate={async () => {
           const r = await API.validateInspection(id!);
           setValidation(r.data);
-        }} validation={validation} onOpenRfiModal={loadRfiDocuments} onOpenItpModal={loadItpDocuments} onOpenOfferModal={loadOfferDocuments} onRecallRfi={handleRecallRfi} recallingRfi={recallingRfi} onOpenEditDetailsModal={openEditDetailsModal} onAutofillSummary={handleAutofillSummary} autofillingSummary={autofillingSummary} onAiSynthesize={handleAiSynthesize} aiSynthesizing={aiSynthesizing} />}
-        {activeTab === 'docs' && <InspectionDocumentsTab inspection={inspection} onReload={load} onAiSynthesize={handleAiSynthesize} aiSynthesizing={aiSynthesizing} />}
+        }} validation={validation} onOpenRfiModal={loadRfiDocuments} onOpenItpModal={loadItpDocuments} onOpenOfferModal={loadOfferDocuments} onRecallRfi={handleRecallRfi} recallingRfi={recallingRfi} onOpenEditDetailsModal={openEditDetailsModal} onAutofillSummary={handleAutofillSummary} autofillingSummary={autofillingSummary} />}
+        {activeTab === 'docs' && <InspectionDocumentsTab inspection={inspection} onReload={load} />}
         {activeTab === 'items' && <ItemsTab inspection={inspection} onReload={load} onOpenRfiModal={loadRfiDocuments} onOpenOfferModal={loadOfferDocuments} onRecallRfi={handleRecallRfi} recallingRfi={recallingRfi} />}
         {activeTab === 'activities' && <ActivitiesTab inspection={inspection} onReload={load} onOpenRfiModal={loadRfiDocuments} onOpenItpModal={loadItpDocuments} onOpenOfferModal={loadOfferDocuments} />}
         {activeTab === 'results' && <ResultsTab inspection={inspection} onReload={load} />}
@@ -2851,11 +2604,6 @@ function OfferListModal({ inspection, offerDocs, isOpen, onClose, onReload }: { 
 
             return (
               <div className="space-y-4 pt-4 border-t border-slate-200">
-                {parseResult.isScannedWithoutAi && (
-                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
-                    <strong>Scanned Document Detected:</strong> {parseResult.summary}
-                  </div>
-                )}
                 {/* Fallback Banner if RFI had no details */}
                 {isFallbackPrimary && (
                   <div className="p-3.5 bg-gradient-to-r from-purple-50 via-indigo-50 to-blue-50 border border-purple-200 rounded-xl text-xs text-purple-950 flex items-start gap-3 shadow-xs">
@@ -3370,7 +3118,7 @@ function ChangeFormatModal({ inspection, isOpen, onClose, onReload }: { inspecti
 }
 
 // Tab: Dedicated Inspection Documents & Multi-RFI repository
-function InspectionDocumentsTab({ inspection, onReload, onAiSynthesize, aiSynthesizing }: { inspection: any; onReload: () => void; onAiSynthesize?: () => void; aiSynthesizing?: boolean }) {
+function InspectionDocumentsTab({ inspection, onReload }: { inspection: any; onReload: () => void }) {
   const [uploadingType, setUploadingType] = useState<string | null>(null);
   const [syncingDocId, setSyncingDocId] = useState<string | null>(null);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
@@ -3396,53 +3144,20 @@ function InspectionDocumentsTab({ inspection, onReload, onAiSynthesize, aiSynthe
   };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>, docType: string) => {
-    const fileList = e.target.files ? Array.from(e.target.files) : [];
-    if (fileList.length === 0) return;
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
     setUploadingType(docType);
-    const syncNotes: string[] = [];
-    const syncErrors: string[] = [];
     try {
-      const CONCURRENCY = 3;
-      for (let start = 0; start < fileList.length; start += CONCURRENCY) {
-        const chunk = fileList.slice(start, start + CONCURRENCY);
-        const results = await Promise.all(
-          chunk.map(async (file) => {
-            try {
-              const fd = new FormData();
-              fd.append('file', file);
-              fd.append('documentType', docType);
-              fd.append('inspectionId', inspection.id);
-              if (inspection.projectId) fd.append('projectId', inspection.projectId);
-              const res = await API.uploadInspectionDocument(inspection.id, fd);
-              return { file, res, err: null as any };
-            } catch (err: any) {
-              return { file, res: null, err };
-            }
-          })
-        );
-        for (const item of results) {
-          if (item.err) {
-            syncErrors.push(`${item.file.name}: ${item.err?.response?.data?.error || item.err?.message || 'Upload failed'}`);
-            continue;
-          }
-          const s = item.res?.data?.syncSummary;
-          if (s?.error) {
-            syncErrors.push(`${item.file.name}: ${s.error}`);
-          } else if (s && (s.activitiesAdded || s.itemsAdded || s.enrichedCount)) {
-            const parts: string[] = [];
-            if (s.activitiesAdded) parts.push(`${s.activitiesAdded} activities`);
-            if (s.enrichedCount) parts.push(`${s.enrichedCount} enriched`);
-            if (s.itemsAdded) parts.push(`${s.itemsAdded} materials`);
-            syncNotes.push(`${item.file.name}: ${parts.join(', ')}`);
-          }
-        }
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('documentType', docType);
+        fd.append('inspectionId', inspection.id);
+        if (inspection.projectId) fd.append('projectId', inspection.projectId);
+        await API.uploadInspectionDocument(inspection.id, fd);
       }
       onReload();
-      if (syncErrors.length > 0) {
-        alert(`Upload succeeded with extraction error(s):\n${syncErrors.join('\n')}`);
-      } else if (syncNotes.length > 0) {
-        alert(`Uploaded & synced:\n${syncNotes.join('\n')}`);
-      }
     } catch (err: any) {
       alert(err.response?.data?.error || `Failed to upload ${docType}`);
     } finally {
@@ -3507,26 +3222,14 @@ function InspectionDocumentsTab({ inspection, onReload, onAiSynthesize, aiSynthe
           </div>
         </div>
       ) : (
-        <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-4 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
-          <div className="flex items-center gap-3">
-            <span className="text-2xl">💡</span>
-            <div>
-              <p className="font-bold text-sm text-blue-950">Per-Inspection Document Uploads &amp; Multi-RFI Support</p>
-              <p className="text-blue-800 mt-0.5">
-                Upload all company supporting docs (Test Reports, MTCs, Calibration Certs, Datasheets, GADs, RFI/ITP, Report Formats) below, then run AI Auto-Fill to populate every report section cleanly.
-              </p>
-            </div>
+        <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-4 text-xs text-blue-900 flex items-center gap-3 shadow-2xs">
+          <span className="text-2xl">💡</span>
+          <div>
+            <p className="font-bold text-sm text-blue-950">Per-Inspection Document Uploads &amp; Multi-RFI Support</p>
+            <p className="text-blue-800 mt-0.5">
+              Each inspection has its own independent document repository. Upload multiple independent RFIs, an ITP, and custom Word (.docx) report formats.
+            </p>
           </div>
-          {onAiSynthesize && (
-            <button
-              type="button"
-              onClick={onAiSynthesize}
-              disabled={aiSynthesizing}
-              className="px-3.5 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-lg text-xs font-bold shadow-xs transition disabled:opacity-50 shrink-0"
-            >
-              {aiSynthesizing ? '✨ AI Analyzing Docs...' : '✨ AI Auto-Fill Report from Docs'}
-            </button>
-          )}
         </div>
       )}
 
@@ -3603,16 +3306,6 @@ function InspectionDocumentsTab({ inspection, onReload, onAiSynthesize, aiSynthe
               const isFormatDoc = doc.documentType === 'INSPECTION_REPORT' || doc.originalFilename.toLowerCase().endsWith('.docx') || doc.originalFilename.toLowerCase().endsWith('.doc');
               const isCurrentTemplate = inspection.selectedTemplate === doc.originalFilename || inspection.selectedTemplate === doc.originalFilename.replace(/\.doc$/i, '.docx');
               const extraction = doc.extractions?.[0];
-              let parsedEx: any = null;
-              if (extraction?.extractedData) {
-                try {
-                  parsedEx = typeof extraction.extractedData === 'string'
-                    ? JSON.parse(extraction.extractedData)
-                    : extraction.extractedData;
-                } catch { parsedEx = null; }
-              }
-              const actList = parsedEx ? (parsedEx.activities || parsedEx.clauses || []) : [];
-              const itemList = parsedEx ? (parsedEx.items || []) : [];
 
               return (
                 <div key={doc.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/80 transition">
@@ -3657,20 +3350,12 @@ function InspectionDocumentsTab({ inspection, onReload, onAiSynthesize, aiSynthe
                         <span>{(doc.fileSizeBytes / 1024).toFixed(0)} KB</span>
                         <span>•</span>
                         <span>Uploaded: {new Date(doc.uploadedAt).toLocaleString()}</span>
-                        {parsedEx && !parsedEx.error && (
+                        {extraction?.extractedData && (
                           <>
                             <span>•</span>
                             <span className="text-slate-600 font-medium">
-                              {Array.isArray(itemList) ? `${itemList.length} materials` : '0 materials'}
-                              {Array.isArray(actList) ? ` • ${actList.length} activities` : ''}
-                            </span>
-                          </>
-                        )}
-                        {parsedEx?.error && (
-                          <>
-                            <span>•</span>
-                            <span className="text-red-600 font-medium" title={parsedEx.error}>
-                              ❌ Extraction error
+                              {Array.isArray(extraction.extractedData.items) ? `${extraction.extractedData.items.length} materials` : ''}
+                              {Array.isArray(extraction.extractedData.activities) ? ` • ${extraction.extractedData.activities.length} activities` : ''}
                             </span>
                           </>
                         )}
@@ -3738,7 +3423,7 @@ function InspectionDocumentsTab({ inspection, onReload, onAiSynthesize, aiSynthe
 }
 
 // Tab: Overview
-function OverviewTab({ inspection, onValidate, validation, onOpenRfiModal, onOpenItpModal, onOpenOfferModal, onRecallRfi, recallingRfi, onOpenEditDetailsModal, onAutofillSummary, autofillingSummary, onAiSynthesize, aiSynthesizing }: any) {
+function OverviewTab({ inspection, onValidate, validation, onOpenRfiModal, onOpenItpModal, onOpenOfferModal, onRecallRfi, recallingRfi, onOpenEditDetailsModal, onAutofillSummary, autofillingSummary }: any) {
   const totalAct = inspection.activities?.length || 0;
   const doneAct = inspection.activities?.filter((a: any) => a.status === 'ACCEPTABLE' || a.status === 'NOT_ACCEPTABLE').length || 0;
   const pct = totalAct > 0 ? Math.round((doneAct / totalAct) * 100) : 0;
@@ -3852,17 +3537,7 @@ function OverviewTab({ inspection, onValidate, validation, onOpenRfiModal, onOpe
             </h4>
             <p className="text-xs text-slate-500">Auto-synthesized engineering narrative from approved ITP, accepted items, supplier and location.</p>
           </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {onAiSynthesize && (
-              <button
-                type="button"
-                onClick={onAiSynthesize}
-                disabled={aiSynthesizing}
-                className="text-xs font-semibold text-white bg-violet-600 hover:bg-violet-700 px-3 py-1.5 rounded-lg shadow-xs transition flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <span>✨</span> {aiSynthesizing ? 'Synthesizing...' : 'AI Synthesize All Docs'}
-              </button>
-            )}
+          <div className="flex items-center gap-2">
             {onAutofillSummary && (
               <button
                 type="button"
@@ -4928,11 +4603,6 @@ function ResultsTab({ inspection, onReload }: any) {
     const d = loadDraft<any>(`result_form_${inspection.id}`);
     return win?.windowId === 'add_result' || !!(d?.data?.itemId || d?.data?.activityId);
   });
-  const [showEvidenceImporter, setShowEvidenceImporter] = useState(false);
-  const [evidenceFile, setEvidenceFile] = useState<File | null>(null);
-  const [extractingEvidence, setExtractingEvidence] = useState(false);
-  const [savingEvidence, setSavingEvidence] = useState(false);
-  const [evidencePreview, setEvidencePreview] = useState<any | null>(null);
   const [form, setForm] = useState(() => {
     const d = loadDraft<any>(`result_form_${inspection.id}`);
     return d?.data || {
@@ -4971,154 +4641,12 @@ function ResultsTab({ inspection, onReload }: any) {
     }
   };
 
-  const handleExtractEvidence = async () => {
-    if (!evidenceFile) {
-      alert('Please select a Test Report PDF or image (Hydraulic, LPI, RT, or Calibration).');
-      return;
-    }
-    setExtractingEvidence(true);
-    setEvidencePreview(null);
-    try {
-      const fd = new FormData();
-      fd.append('file', evidenceFile);
-      const res = await API.extractEvidence(inspection.id, fd);
-      setEvidencePreview(res.data?.evidence || null);
-    } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to analyze test report');
-    } finally {
-      setExtractingEvidence(false);
-    }
-  };
-
-  const handleApplyEvidence = async () => {
-    if (!evidencePreview) return;
-    setSavingEvidence(true);
-    try {
-      const res = await API.applyEvidence(inspection.id, evidencePreview);
-      alert(res.data?.message || 'Test evidence imported cleanly.');
-      setEvidencePreview(null);
-      setEvidenceFile(null);
-      setShowEvidenceImporter(false);
-      onReload();
-    } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to apply test evidence');
-    } finally {
-      setSavingEvidence(false);
-    }
-  };
-
-  const updateEvidenceRow = (idx: number, key: string, value: any) => {
-    setEvidencePreview((prev: any) => {
-      if (!prev) return prev;
-      const rows = [...(prev.testReports || [])];
-      rows[idx] = { ...rows[idx], [key]: value };
-      return { ...prev, testReports: rows };
-    });
-  };
-
   return (
     <div>
-      <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
+      <div className="flex justify-between items-center mb-4">
         <h3 className="font-semibold text-slate-800">Inspection Results</h3>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowEvidenceImporter(!showEvidenceImporter)}
-            className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-sm font-medium transition"
-          >
-            📄 Import Test Report PDF
-          </button>
-          <button onClick={() => setShowForm(!showForm)} className="bg-green-600 text-white px-3 py-1.5 rounded-lg text-sm">+ Enter Result</button>
-        </div>
+        <button onClick={() => setShowForm(!showForm)} className="bg-green-600 text-white px-3 py-1.5 rounded-lg text-sm">+ Enter Result</button>
       </div>
-
-      {showEvidenceImporter && (
-        <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 mb-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h4 className="font-bold text-indigo-950 text-sm">Extract Test Evidence from Scanned / Text Test Reports</h4>
-              <p className="text-xs text-indigo-700">Automatically pulls Hydraulic/NDE pressures, holding times, report numbers, standards, and pressure gauge calibration due dates.</p>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="file"
-                accept=".pdf,.png,.jpg,.jpeg,.webp"
-                onChange={e => setEvidenceFile(e.target.files?.[0] || null)}
-                className="text-xs bg-white border border-indigo-200 rounded-lg px-2 py-1"
-              />
-              <button
-                type="button"
-                disabled={extractingEvidence || !evidenceFile}
-                onClick={handleExtractEvidence}
-                className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-xs font-semibold"
-              >
-                {extractingEvidence ? 'Analyzing...' : 'Analyze Report'}
-              </button>
-            </div>
-          </div>
-
-          {evidencePreview && (
-            <div className="bg-white border border-indigo-200 rounded-lg p-3 space-y-3">
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
-                <Input label="ITP Clause" value={evidencePreview.itpClause || ''} onChange={v => setEvidencePreview({ ...evidencePreview, itpClause: v })} placeholder="3.9.5" />
-                <Input label="Drawing No." value={evidencePreview.drawingNumber || ''} onChange={v => setEvidencePreview({ ...evidencePreview, drawingNumber: v })} />
-                <Input label="Turbine / Eq. Tag" value={evidencePreview.turbineTag || ''} onChange={v => setEvidencePreview({ ...evidencePreview, turbineTag: v })} />
-                <Input label="Testing Standard" value={evidencePreview.testingStandard || ''} onChange={v => setEvidencePreview({ ...evidencePreview, testingStandard: v })} />
-              </div>
-
-              {(evidencePreview.testReports || []).length > 0 && (
-                <div className="overflow-x-auto border border-slate-200 rounded-lg">
-                  <table className="w-full text-xs">
-                    <thead className="bg-slate-50 text-slate-600">
-                      <tr>
-                        <th className="p-2 text-left">Report #</th>
-                        <th className="p-2 text-left">Item / Spool Description</th>
-                        <th className="p-2 text-left">Pressure</th>
-                        <th className="p-2 text-left">Unit</th>
-                        <th className="p-2 text-left">Hold (min)</th>
-                        <th className="p-2 text-left">Gauge S/N</th>
-                        <th className="p-2 text-left">Cal Due</th>
-                        <th className="p-2 text-left">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {(evidencePreview.testReports || []).map((tr: any, idx: number) => (
-                        <tr key={idx}>
-                          <td className="p-1.5"><input className="w-20 border rounded px-1.5 py-1" value={tr.reportNumber || ''} onChange={e => updateEvidenceRow(idx, 'reportNumber', e.target.value)} /></td>
-                          <td className="p-1.5"><input className="w-48 border rounded px-1.5 py-1" value={tr.itemDescription || ''} onChange={e => updateEvidenceRow(idx, 'itemDescription', e.target.value)} /></td>
-                          <td className="p-1.5"><input className="w-16 border rounded px-1.5 py-1" type="number" step="any" value={tr.testPressure ?? ''} onChange={e => updateEvidenceRow(idx, 'testPressure', e.target.value)} /></td>
-                          <td className="p-1.5"><input className="w-20 border rounded px-1.5 py-1" value={tr.pressureUnit || ''} onChange={e => updateEvidenceRow(idx, 'pressureUnit', e.target.value)} /></td>
-                          <td className="p-1.5"><input className="w-16 border rounded px-1.5 py-1" type="number" value={tr.holdingTimeMin ?? ''} onChange={e => updateEvidenceRow(idx, 'holdingTimeMin', e.target.value)} /></td>
-                          <td className="p-1.5"><input className="w-28 border rounded px-1.5 py-1" value={tr.gaugeSerialNumber || ''} onChange={e => updateEvidenceRow(idx, 'gaugeSerialNumber', e.target.value)} /></td>
-                          <td className="p-1.5"><input className="w-24 border rounded px-1.5 py-1" value={tr.gaugeCalDueDate || ''} onChange={e => updateEvidenceRow(idx, 'gaugeCalDueDate', e.target.value)} /></td>
-                          <td className="p-1.5">
-                            <select className="border rounded px-1 py-1" value={tr.status || 'ACCEPTABLE'} onChange={e => updateEvidenceRow(idx, 'status', e.target.value)}>
-                              <option value="ACCEPTABLE">ACCEPTABLE</option>
-                              <option value="NOT_ACCEPTABLE">NOT ACCEPTABLE</option>
-                            </select>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-
-              <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setEvidencePreview(null)} className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg">Discard</button>
-                <button
-                  type="button"
-                  disabled={savingEvidence}
-                  onClick={handleApplyEvidence}
-                  className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-4 py-1.5 rounded-lg text-xs font-semibold"
-                >
-                  {savingEvidence ? 'Saving...' : 'Save Results & Instruments'}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
       {showForm && (
         <form onSubmit={handleAdd} className="bg-green-50 p-4 rounded-lg mb-4 space-y-3 border border-green-200">
           <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
@@ -5741,9 +5269,6 @@ function PhotosTab({ inspection, onReload }: any) {
   const [batchCategory, setBatchCategory] = useState('');
   const [batchItemId, setBatchItemId] = useState('');
   const [batchProcessing, setBatchProcessing] = useState(false);
-  const [autoCaptioning, setAutoCaptioning] = useState(false);
-  const [editingPhotoId, setEditingPhotoId] = useState<string | null>(null);
-  const [editCaptionText, setEditCaptionText] = useState('');
 
   const photos = inspection.photos || [];
   const allSelected = photos.length > 0 && selectedPhotoIds.length === photos.length;
@@ -5767,21 +5292,17 @@ function PhotosTab({ inspection, onReload }: any) {
     if (!e.target.files?.length) return;
     const files = Array.from(e.target.files);
     setUploading(true);
+    setUploadProgress(`Uploading ${files.length} photo${files.length > 1 ? 's' : ''}...`);
     try {
-      const BATCH_SIZE = 5;
-      for (let start = 0; start < files.length; start += BATCH_SIZE) {
-        const batch = files.slice(start, start + BATCH_SIZE);
-        setUploadProgress(`Uploading photos ${start + 1}-${start + batch.length} of ${files.length}...`);
-        const fd = new FormData();
-        fd.append('inspectionId', inspection.id);
-        fd.append('category', category);
-        if (caption) fd.append('caption', caption);
-        if (itemId) fd.append('itemId', itemId);
-        for (const file of batch) {
-          fd.append('files', file);
-        }
-        await API.uploadPhoto(fd);
+      const fd = new FormData();
+      fd.append('inspectionId', inspection.id);
+      fd.append('category', category);
+      if (caption) fd.append('caption', caption);
+      if (itemId) fd.append('itemId', itemId);
+      for (const file of files) {
+        fd.append('files', file);
       }
+      await API.uploadPhoto(fd);
       onReload();
     } catch {
       alert(`Failed to upload ${files.length > 1 ? `${files.length} photos` : 'photo'}`);
@@ -5845,32 +5366,6 @@ function PhotosTab({ inspection, onReload }: any) {
     }
   };
 
-  const handleAutoCaptionAll = async () => {
-    setAutoCaptioning(true);
-    try {
-      const hasGeneric = photos.some((p: any) => !p.caption || /whatsapp|img[-_]\d+|pxl_|dsc/i.test(p.caption));
-      const res = await API.autoCaptionPhotos(inspection.id, !hasGeneric);
-      alert(res.data?.message || 'Photo captions updated!');
-      onReload();
-    } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to auto-rename photos');
-    } finally {
-      setAutoCaptioning(false);
-    }
-  };
-
-  const handleSaveCaption = async (photoId: string) => {
-    const trimmed = editCaptionText.trim();
-    if (!trimmed) return;
-    try {
-      await API.updatePhoto(photoId, { caption: trimmed });
-      setEditingPhotoId(null);
-      onReload();
-    } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to update caption');
-    }
-  };
-
   return (
     <div>
       <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
@@ -5884,17 +5379,7 @@ function PhotosTab({ inspection, onReload }: any) {
           <p className="text-xs text-slate-500 mt-0.5">Select multiple photos to batch delete, re-categorize, or link to items</p>
         </div>
         {photos.length > 0 && (
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              type="button"
-              onClick={handleAutoCaptionAll}
-              disabled={autoCaptioning}
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white transition flex items-center gap-1.5 shadow-sm disabled:opacity-50"
-              title="Replace WhatsApp/IMG filenames with clean AI engineering captions"
-            >
-              <span>✨</span>
-              <span>{autoCaptioning ? 'Renaming...' : 'Clean / AI Rename Photos'}</span>
-            </button>
+          <div className="flex items-center gap-2">
             <button
               onClick={handleSelectAll}
               className="text-xs font-medium px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 transition flex items-center gap-1.5 shadow-sm"
@@ -6055,46 +5540,9 @@ function PhotosTab({ inspection, onReload }: any) {
               </div>
 
               <div className="p-2.5">
-                {editingPhotoId === p.id ? (
-                  <div onClick={e => e.stopPropagation()} className="flex items-center gap-1 mb-1">
-                    <input
-                      type="text"
-                      value={editCaptionText}
-                      onChange={e => setEditCaptionText(e.target.value)}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter') handleSaveCaption(p.id);
-                        if (e.key === 'Escape') setEditingPhotoId(null);
-                      }}
-                      className="flex-1 min-w-0 px-2 py-1 text-xs border border-blue-400 rounded focus:outline-none"
-                      autoFocus
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleSaveCaption(p.id)}
-                      className="px-2 py-1 text-[11px] bg-blue-600 text-white rounded font-semibold"
-                    >
-                      Save
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex items-start justify-between gap-1">
-                    <p className="text-xs font-semibold text-slate-800 truncate flex-1" title={p.caption || 'No caption'}>
-                      {p.caption || 'Inspection Photo'}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setEditingPhotoId(p.id);
-                        setEditCaptionText(p.caption || '');
-                      }}
-                      className="text-slate-400 hover:text-blue-600 text-xs px-1 shrink-0"
-                      title="Rename photo caption"
-                    >
-                      ✏️
-                    </button>
-                  </div>
-                )}
+                <p className="text-xs font-semibold text-slate-800 truncate" title={p.caption || 'No caption'}>
+                  {p.caption || 'Inspection Photo'}
+                </p>
                 <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                   <span className="px-2 py-0.5 rounded-full text-xs bg-blue-100 text-blue-700 font-medium">
                     {p.category}
@@ -6363,7 +5811,6 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
   const [selectedTemplate, setSelectedTemplate] = useState(inspection.selectedTemplate || 'master-template.docx');
   const [uploadingTemplate, setUploadingTemplate] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
-  const [downloadingPackage, setDownloadingPackage] = useState(false);
 
   // Live in-browser document preview states
   const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
@@ -6379,24 +5826,11 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
   } | null>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
 
-  // Render docx Blob into DOM with ZIP magic-byte verification
+  // Render docx Blob into DOM
   const renderDocxBlob = async (blob: Blob) => {
     if (!previewContainerRef.current) return;
-    const buf = await blob.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
-    if (!isZip) {
-      const txt = new TextDecoder().decode(bytes.slice(0, 1000)).trim();
-      try {
-        const parsed = JSON.parse(txt);
-        if (parsed?.error) throw new Error(parsed.error);
-      } catch (e: any) {
-        if (e?.message && !e.message.includes('JSON')) throw e;
-      }
-      throw new Error(txt && txt.length < 300 ? txt : 'Server did not return a valid Word (.docx) file for preview.');
-    }
     previewContainerRef.current.innerHTML = '';
-    await renderAsync(buf, previewContainerRef.current, undefined, {
+    await renderAsync(blob, previewContainerRef.current, undefined, {
       inWrapper: true,
       breakPages: true,
       renderHeaders: true,
@@ -6405,33 +5839,13 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
     });
   };
 
-  const extractApiError = async (err: any, fallback: string): Promise<string> => {
-    if (err?.response?.data instanceof Blob) {
-      try {
-        const text = await err.response.data.text();
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed?.error) return `Server Error: ${parsed.error}`;
-        } catch {
-          if (err.response?.status) {
-            return `Server returned HTTP ${err.response.status}${err.response.status === 503 ? ' (Service Temporarily Unavailable / Restarting — please click Retry Preview in a few seconds)' : ''}.`;
-          }
-        }
-      } catch {}
-    }
-    if (err?.response?.data?.error) return `Server Error: ${err.response.data.error}`;
-    if (err?.response?.status) return `Server returned HTTP ${err.response.status}.`;
-    if (err?.message) return `Error: ${err.message}`;
-    return fallback;
-  };
-
   const loadPreview = useCallback(async (tmplToUse?: string) => {
     const tmpl = tmplToUse || selectedTemplate;
     if (!tmpl || !inspection.id) return;
     setPreviewLoading(true);
     setPreviewError('');
     try {
-      const res = await API.generateReport(inspection.id, tmpl, 'docx', { preview: true });
+      const res = await API.generateReport(inspection.id, tmpl);
       const blob = res.data;
       setPreviewBlob(blob);
       await renderDocxBlob(blob);
@@ -6451,16 +5865,26 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       });
     } catch (err: any) {
       console.error('Preview generation failed:', err);
-      setPreviewError(await extractApiError(err, 'Failed to generate document preview. Check that required inspection data is present.'));
+      let errMsg = 'Failed to generate document preview. Check that required inspection data is present.';
+      if (err.response?.data instanceof Blob) {
+        try {
+          const text = await err.response.data.text();
+          const parsed = JSON.parse(text);
+          if (parsed.error) errMsg = `Server Error: ${parsed.error}`;
+        } catch {}
+      } else if (err.response?.data?.error) {
+        errMsg = `Server Error: ${err.response.data.error}`;
+      } else if (err.message) {
+        errMsg = `Error: ${err.message}`;
+      }
+      setPreviewError(errMsg);
     } finally {
       setPreviewLoading(false);
     }
   }, [inspection.id, selectedTemplate]);
 
   useEffect(() => {
-    let cancelled = false;
     API.getTemplates().then(r => {
-      if (cancelled) return;
       setTemplates(r.data);
       const currentType: 'IR' | 'FR' = inspection.reportFormatType === 'FR' ? 'FR' : 'IR';
       setReportType(currentType);
@@ -6482,17 +5906,8 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
         setSelectedTemplate(filtered[0].name);
       }
       loadPreview(chosen);
-    }).catch((err: any) => {
-      if (cancelled) return;
-      const fallbackChosen = inspection.selectedTemplate || 'master-template.docx';
-      setSelectedTemplate(fallbackChosen);
-      loadPreview(fallbackChosen).catch(() => {
-        setPreviewError(err?.response?.data?.error || err?.message || 'Failed to load templates for preview.');
-      });
-    });
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inspection.id]);
+    }).catch(() => {});
+  }, [inspection.id, inspection.reportFormatType, inspection.selectedTemplate, loadPreview]);
 
   const handleTypeChange = async (newType: 'IR' | 'FR') => {
     setReportType(newType);
@@ -6573,27 +5988,8 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       a.download = `${reportType}_Report_${inspection.reportNumber || 'draft'}.docx`;
       a.click();
       window.URL.revokeObjectURL(url);
-      API.markReportExported(inspection.id).then(() => onReload?.()).catch(() => {});
     } else {
       await handleGenerate();
-    }
-  };
-
-  const handleDownloadPackage = async () => {
-    setDownloadingPackage(true);
-    try {
-      const res = await API.exportInspectionPackage(inspection.id);
-      const blob = new Blob([res.data], { type: 'application/zip' });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Inspection_Package_${inspection.reportNumber || inspection.id}.zip`;
-      a.click();
-      window.URL.revokeObjectURL(url);
-    } catch (err: any) {
-      alert(await extractApiError(err, 'Failed to export organized folder package (.zip).'));
-    } finally {
-      setDownloadingPackage(false);
     }
   };
 
@@ -6610,7 +6006,19 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       window.URL.revokeObjectURL(url);
     } catch (err: any) {
       console.error('PDF generation error:', err);
-      alert(await extractApiError(err, 'Failed to generate PDF. Please ensure Microsoft Word or LibreOffice is available on the server.'));
+      let errMsg = 'Failed to generate PDF. Please ensure Microsoft Word or LibreOffice is available on the server.';
+      if (err.response?.data instanceof Blob) {
+        try {
+          const text = await err.response.data.text();
+          const parsed = JSON.parse(text);
+          if (parsed.error) errMsg = `Server Error: ${parsed.error}`;
+        } catch {}
+      } else if (err.response?.data?.error) {
+        errMsg = `Server Error: ${err.response.data.error}`;
+      } else if (err.message) {
+        errMsg = `Error: ${err.message}`;
+      }
+      alert(errMsg);
     } finally {
       setDownloadingPdf(false);
     }
@@ -6632,7 +6040,19 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
       await renderDocxBlob(blob);
     } catch (e: any) {
       console.error('Report generation error:', e);
-      setPreviewError(await extractApiError(e, 'Report generation failed. Check that all required data is present.'));
+      let errMsg = 'Report generation failed. Check that all required data is present.';
+      if (e.response?.data instanceof Blob) {
+        try {
+          const text = await e.response.data.text();
+          const parsed = JSON.parse(text);
+          if (parsed.error) errMsg = `Server Error: ${parsed.error}`;
+        } catch {}
+      } else if (e.response?.data?.error) {
+        errMsg = `Server Error: ${e.response.data.error}`;
+      } else if (e.message) {
+        errMsg = `Error: ${e.message}`;
+      }
+      setPreviewError(errMsg);
     }
     setGenerating(false);
   };
@@ -6979,24 +6399,12 @@ function ReportTab({ inspection, onReload, onOpenTimesheet }: any) {
             <button
               type="button"
               onClick={handleDownloadPdf}
-              disabled={previewLoading || generating || downloadingPdf || downloadingPackage}
+              disabled={previewLoading || generating || downloadingPdf}
               className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white rounded-lg text-xs font-bold shadow-md flex items-center gap-1.5 transition disabled:opacity-50"
               title="Download official PDF report for direct distribution and printing"
             >
               <span className={downloadingPdf ? 'animate-spin' : ''}>{downloadingPdf ? '⏳' : '📕'}</span>
               <span>{downloadingPdf ? 'Exporting PDF...' : 'Download PDF'}</span>
-            </button>
-
-            {/* Download Organized Folder Package (.zip Dump) */}
-            <button
-              type="button"
-              onClick={handleDownloadPackage}
-              disabled={downloadingPackage}
-              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 text-white rounded-lg text-xs font-bold shadow-md flex items-center gap-1.5 transition disabled:opacity-50"
-              title="Download organized .zip folders (01_KTI_Docs, 02_ITP_and_RFI, 03_Offer_Lists, 04_Supporting_Docs, 05_Generated_Reports, 06_Photos)"
-            >
-              <span>{downloadingPackage ? '⏳' : '📦'}</span>
-              <span>{downloadingPackage ? 'Packaging ZIP...' : 'Folder Package (.zip)'}</span>
             </button>
           </div>
         </div>
@@ -7254,13 +6662,8 @@ function TimesheetTab({ inspection }: { inspection: any; onReload?: () => void }
       const blob = res.data;
       setPreviewBlob(blob);
       if (tsPreviewRef.current) {
-        const buf = await blob.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
-          throw new Error('Server did not return a valid Word (.docx) file for Timesheet preview.');
-        }
         tsPreviewRef.current.innerHTML = '';
-        await renderAsync(buf, tsPreviewRef.current, undefined, {
+        await renderAsync(blob, tsPreviewRef.current, undefined, {
           inWrapper: true,
           breakPages: true,
           renderHeaders: true,
@@ -7269,14 +6672,7 @@ function TimesheetTab({ inspection }: { inspection: any; onReload?: () => void }
         });
       }
     } catch (err: any) {
-      if (err?.response?.data instanceof Blob) {
-        try {
-          const parsed = JSON.parse(await err.response.data.text());
-          setPreviewError(parsed?.error || 'Failed to preview KTI Timesheet');
-          return;
-        } catch { /* fall through */ }
-      }
-      setPreviewError(err?.response?.data?.error || err?.message || 'Failed to preview KTI Timesheet');
+      setPreviewError(err.response?.data?.error || err.message || 'Failed to preview KTI Timesheet');
     } finally {
       setPreviewLoading(false);
     }
@@ -7669,12 +7065,10 @@ function InspectionsPage({ currentUser }: { currentUser?: any }) {
   const [selectedInspectorId, setSelectedInspectorId] = useState<string>('');
   const canFilter = currentUser?.role === 'ADMIN' || currentUser?.role === 'MANAGER';
 
-  const [loadError, setLoadError] = useState('');
   const load = () => {
-    setLoadError('');
     API.getInspections(undefined, selectedInspectorId || undefined)
       .then(r => setInspections(r.data))
-      .catch((err: any) => setLoadError(err?.response?.data?.error || err?.message || 'Failed to load inspections'));
+      .catch(() => {});
   };
 
   useEffect(() => {
@@ -7729,12 +7123,6 @@ function InspectionsPage({ currentUser }: { currentUser?: any }) {
           <Link to="/inspections/new" className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 font-medium whitespace-nowrap">+ New Inspection</Link>
         </div>
       </div>
-      {loadError && (
-        <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 flex items-center justify-between gap-2">
-          <span>Server error loading inspections: {loadError}</span>
-          <button onClick={load} className="px-3 py-1 bg-red-600 text-white rounded text-xs font-medium">Retry</button>
-        </div>
-      )}
       <div className="space-y-3">
         {inspections.map((insp: any) => (
           <div key={insp.id} className="flex items-center justify-between bg-white p-5 rounded-xl border border-slate-200 hover:border-blue-300 transition">

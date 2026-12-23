@@ -102,46 +102,41 @@ router.post('/register', async (req, res) => {
 });
 
 router.get('/me', auth, async (req, res) => {
-  try {
-    const userId = (req as any).userId;
-    if (userId) {
-      const user = await prisma.user.findUnique({ where: { id: userId } });
-      if (user) {
-        // Check subscription expiry
-        if (user.role === 'REPORT_ONLY' && user.subscriptionEndDate && new Date() > new Date(user.subscriptionEndDate)) {
-          return res.status(403).json({ error: 'Subscription expired. Please contact an administrator.' });
-        }
-        return res.json({
-          user: {
-            id: user.id,
-            email: user.email,
-            fullName: user.fullName,
-            role: user.role,
-            subscriptionStartDate: user.subscriptionStartDate,
-            subscriptionEndDate: user.subscriptionEndDate,
-          }
-        });
+  const userId = (req as any).userId;
+  if (userId) {
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (user) {
+      // Check subscription expiry
+      if (user.role === 'REPORT_ONLY' && user.subscriptionEndDate && new Date() > new Date(user.subscriptionEndDate)) {
+        return res.status(403).json({ error: 'Subscription expired. Please contact an administrator.' });
       }
-    }
-    // Fallback for demo token
-    const admin = await prisma.user.findFirst({ where: { role: 'ADMIN' } });
-    if (admin) {
       return res.json({
         user: {
-          id: admin.id,
-          email: admin.email,
-          fullName: admin.fullName,
-          role: admin.role,
-          subscriptionStartDate: admin.subscriptionStartDate,
-          subscriptionEndDate: admin.subscriptionEndDate,
+          id: user.id,
+          email: user.email,
+          fullName: user.fullName,
+          role: user.role,
+          subscriptionStartDate: user.subscriptionStartDate,
+          subscriptionEndDate: user.subscriptionEndDate,
         }
       });
     }
-    res.json({ user: { id: 'admin', email: 'admin@inspectai.com', fullName: 'Admin', role: 'ADMIN' } });
-  } catch (err: any) {
-    console.error('/me error:', err);
-    res.status(500).json({ error: err?.message || 'Failed to load user session' });
   }
+  // Fallback for demo token
+  const admin = await prisma.user.findFirst({ where: { role: 'ADMIN' } });
+  if (admin) {
+    return res.json({
+      user: {
+        id: admin.id,
+        email: admin.email,
+        fullName: admin.fullName,
+        role: admin.role,
+        subscriptionStartDate: admin.subscriptionStartDate,
+        subscriptionEndDate: admin.subscriptionEndDate,
+      }
+    });
+  }
+  res.json({ user: { id: 'admin', email: 'admin@inspectai.com', fullName: 'Admin', role: 'ADMIN' } });
 });
 
 export default router;

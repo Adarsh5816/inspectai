@@ -6,59 +6,16 @@ import { AIService } from './aiService';
 
 export class DocumentService {
   /**
-   * Resolve a stored document path across working directory / STORAGE_DIR fallbacks
-   */
-  public resolveDocumentPath(filePath: string): string {
-    if (!filePath || !String(filePath).trim()) {
-      throw new Error('No file path specified for document.');
-    }
-    const baseName = path.basename(filePath);
-    const storageRoot = process.env.STORAGE_DIR
-      ? path.resolve(process.env.STORAGE_DIR)
-      : path.resolve(__dirname, '../../storage');
-
-    const candidates = Array.from(new Set([
-      path.resolve(filePath),
-      path.join(storageRoot, 'documents', baseName),
-      path.join(process.cwd(), 'storage', 'documents', baseName),
-      path.join(process.cwd(), '..', 'storage', 'documents', baseName),
-      path.join('/app/storage/documents', baseName),
-    ]));
-
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
-
-    return path.resolve(filePath);
-  }
-
-  /**
    * Extract raw text and metadata (page/sheet count) from various file formats:
    * .pdf, .docx, .doc, .xlsx, .xls, .csv
    */
-  public async extractTextFromFile(
-    filePath: string,
-    options?: { includeLayout?: boolean; includeTables?: boolean }
-  ): Promise<{
-    rawText: string;
-    pageCount: number;
-    pageTexts?: string[];
-    tables?: string[][][];
-    layoutPages?: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }>;
-  }> {
-    const absPath = this.resolveDocumentPath(filePath);
-    if (!fs.existsSync(absPath)) {
-      throw new Error(`File "${path.basename(absPath)}" was not found on server storage (the server may have restarted on ephemeral storage — please re-upload the document).`);
-    }
+  public async extractTextFromFile(filePath: string): Promise<{ rawText: string; pageCount: number; tables?: string[][][] }> {
+    const absPath = path.resolve(filePath);
     const ext = path.extname(absPath).toLowerCase();
 
     if (ext === '.pdf') {
       const { PDFParse } = require('pdf-parse');
-      const rawPdfBuffer = fs.readFileSync(absPath);
-      const pdfBytes = new Uint8Array(rawPdfBuffer);
-      const p = new PDFParse({ data: pdfBytes });
+      const p = new PDFParse({ url: absPath });
       try {
         let pageCount = 1;
         try {
@@ -68,10 +25,8 @@ export class DocumentService {
 
         const textResult = await p.getText();
         let rawText = '';
-        let pageTexts: string[] | undefined;
         if (textResult.pages) {
-          pageTexts = textResult.pages.map((pg: any) => String(pg.text || ''));
-          rawText = pageTexts.join('\n\n');
+          rawText = textResult.pages.map((pg: any) => pg.text || '').join('\n\n');
         } else if (typeof textResult === 'string') {
           rawText = textResult;
         } else {
@@ -79,50 +34,16 @@ export class DocumentService {
         }
 
         let tables: string[][][] = [];
-        // Skip slow PDF vector-table extraction on huge dossiers (>25p) or when explicitly disabled
-        if (options?.includeTables !== false && pageCount <= 25 && rawText.trim().length > 40) {
-          try {
-            const tableResult = await p.getTable();
-            if (tableResult?.pages && Array.isArray(tableResult.pages)) {
-              tables = tableResult.pages.flatMap((pg: any) => pg.tables || []);
-            } else if (tableResult?.mergedTables && Array.isArray(tableResult.mergedTables)) {
-              tables = tableResult.mergedTables;
-            }
-          } catch { /* table extraction optional */ }
-        }
+        try {
+          const tableResult = await p.getTable();
+          if (tableResult?.pages && Array.isArray(tableResult.pages)) {
+            tables = tableResult.pages.flatMap((pg: any) => pg.tables || []);
+          } else if (tableResult?.mergedTables && Array.isArray(tableResult.mergedTables)) {
+            tables = tableResult.mergedTables;
+          }
+        } catch { /* table extraction optional */ }
 
-        let layoutPages: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }> | undefined;
-        if (options?.includeLayout !== false) {
-          try {
-            const pdfjs = require('pdfjs-dist/legacy/build/pdf.mjs');
-            const pdfDoc = await pdfjs.getDocument({ data: new Uint8Array(rawPdfBuffer), verbosity: 0 }).promise;
-            const pages: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }> = [];
-            for (let pgNo = 1; pgNo <= (pdfDoc.numPages || 0); pgNo++) {
-              const page = await pdfDoc.getPage(pgNo);
-              const tc = await page.getTextContent();
-              const rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> = [];
-              for (const it of (tc.items || []) as any[]) {
-                if (!it?.str || !it.str.trim()) continue;
-                const x = Math.round(it.transform[4]);
-                const y = Math.round(it.transform[5]);
-                let row = rows.find(r => Math.abs(r.y - y) <= 4.5);
-                if (!row) {
-                  row = { y, items: [] };
-                  rows.push(row);
-                }
-                row.items.push({ x, str: it.str.trim() });
-              }
-              rows.sort((a, b) => b.y - a.y);
-              for (const r of rows) {
-                r.items.sort((a, b) => a.x - b.x);
-              }
-              pages.push({ pageNumber: pgNo, rows });
-            }
-            if (pages.length > 0) layoutPages = pages;
-          } catch { /* layout extraction optional */ }
-        }
-
-        return { rawText, pageCount, pageTexts, tables, layoutPages };
+        return { rawText, pageCount, tables };
       } finally {
         await p.destroy();
       }
@@ -195,14 +116,10 @@ export class DocumentService {
     let rawText = '';
     let confidence = 0.85;
 
-    const absPath = this.resolveDocumentPath(filePath);
-
-    let deferSupportingAiEnrichment = false;
+    const absPath = path.resolve(filePath);
 
     try {
-      const extractResult = await this.extractTextFromFile(absPath, {
-        includeLayout: documentType === 'ITP' || documentType === 'RFI',
-      });
+      const extractResult = await this.extractTextFromFile(absPath);
       rawText = extractResult.rawText;
       const pageCount = extractResult.pageCount;
 
@@ -213,10 +130,10 @@ export class DocumentService {
 
       // Parse based on document type
       if (documentType === 'RFI') {
-        extractedData = this.parseRFI(rawText, extractResult.layoutPages, extractResult.tables);
+        extractedData = this.parseRFI(rawText);
         confidence = 0.92;
       } else if (documentType === 'ITP') {
-        extractedData = this.parseITP(rawText, extractResult.layoutPages);
+        extractedData = this.parseITP(rawText);
         confidence = 0.90;
       } else if (documentType === 'CALIBRATION_CERTIFICATE') {
         extractedData = this.parseCalibration(rawText);
@@ -225,24 +142,38 @@ export class DocumentService {
         extractedData = this.parseOfferList(rawText, [], [], extractResult.tables || []);
         confidence = 0.95;
       } else {
-        const evidenceBase = rawText.trim().length >= 50 ? this.parseTestEvidenceText(rawText) : {};
         extractedData = {
-          ...evidenceBase,
           documentType,
-          textPreview: rawText.substring(0, 4000),
+          textPreview: rawText.substring(0, 2000),
           totalLength: rawText.length,
         };
       }
 
-      const isSupportingDoc = !['RFI', 'ITP', 'OFFER_LIST', 'OFFER_LETTER', 'INSPECTION_REPORT'].includes(documentType);
+      // Run AI document extraction whenever GEMINI_API_KEY is configured for intelligent reconciliation
       const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
-      if (isSupportingDoc && hasApiKey && rawText.trim().length >= 120) {
-        // Keep upload response fast: persist deterministic parse now and enrich supporting doc via AI in background
-        deferSupportingAiEnrichment = true;
-      } else {
-        const enriched = await this.enrichWithAiIfAvailable(absPath, rawText, documentType, extractedData);
-        extractedData = enriched.extractedData;
-        if (enriched.confidence) confidence = enriched.confidence;
+      const isSparseText = rawText.trim().length < 100;
+      const isRfiOrItp = documentType === 'RFI' || documentType === 'ITP';
+
+      if (hasApiKey && (isRfiOrItp || isSparseText)) {
+        try {
+          const aiService = new AIService();
+          let aiExtracted: any = null;
+
+          if (!isSparseText && rawText.length > 50) {
+            // Fast, high-accuracy text extraction
+            aiExtracted = await aiService.extractFromText(rawText, documentType);
+          } else if (fs.existsSync(absPath)) {
+            // Multimodal document file extraction (for scanned PDFs or images)
+            aiExtracted = await aiService.extractFromDocumentFile(absPath, documentType);
+          }
+
+          if (aiExtracted && Object.keys(aiExtracted).length > 0) {
+            extractedData = this.mergeAndNormalizeAiData(extractedData, aiExtracted, documentType);
+            confidence = 0.98;
+          }
+        } catch (aiErr: any) {
+          console.warn('AI document extraction notice (continuing with deterministic parsing):', aiErr?.message);
+        }
       }
 
       // Ensure all activities have standardized format
@@ -255,7 +186,7 @@ export class DocumentService {
       confidence = 0.0;
     }
 
-    // Save extraction and remove superseded old extraction records for this document to prevent DB bloat
+    // Save extraction
     const extraction = await prisma.documentExtraction.create({
       data: {
         documentId,
@@ -264,109 +195,8 @@ export class DocumentService {
         confidence,
       },
     });
-    try {
-      await prisma.documentExtraction.deleteMany({
-        where: {
-          documentId,
-          id: { not: extraction.id },
-        },
-      });
-    } catch { /* non-critical */ }
-
-    if (deferSupportingAiEnrichment) {
-      const baselineCopy = extractedData;
-      const rawCopy = rawText;
-      setImmediate(async () => {
-        try {
-          const enriched = await this.enrichWithAiIfAvailable(absPath, rawCopy, documentType, baselineCopy);
-          if (enriched?.extractedData) {
-            await prisma.documentExtraction.update({
-              where: { id: extraction.id },
-              data: {
-                extractedData: JSON.stringify(enriched.extractedData),
-                confidence: enriched.confidence ?? 0.95,
-              },
-            });
-          }
-        } catch { /* non-critical background enrichment */ }
-      });
-    }
 
     return { ...extraction, extractedData };
-  }
-
-  /**
-   * Enrich baseline deterministic extraction with Gemini AI across all supporting document types.
-   */
-  private async enrichWithAiIfAvailable(
-    absPath: string,
-    rawText: string,
-    documentType: string,
-    baseline: any
-  ): Promise<{ extractedData: any; confidence?: number }> {
-    const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
-    if (!hasApiKey) return { extractedData: baseline };
-    if (documentType === 'INSPECTION_REPORT') return { extractedData: baseline };
-
-    const isSparseText = rawText.trim().length < 120;
-    const isRfiOrItp = documentType === 'RFI' || documentType === 'ITP';
-    const isOffer = documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER';
-
-    try {
-      const aiService = new AIService();
-
-      if (isOffer) {
-        const hasItems = (baseline?.newItems?.length || 0) > 0;
-        if (!hasItems && fs.existsSync(absPath)) {
-          const aiOffer = await aiService.extractOfferListFromDocumentFile(absPath);
-          if (aiOffer && Object.keys(aiOffer).length > 0) {
-            return { extractedData: this.parseOfferListFromAi(aiOffer, [], []), confidence: 0.96 };
-          }
-        }
-        return { extractedData: baseline };
-      }
-
-      if (isRfiOrItp) {
-        let aiExtracted: any = null;
-        if (!isSparseText && rawText.length > 50) {
-          aiExtracted = await aiService.extractFromText(rawText, documentType);
-        } else if (fs.existsSync(absPath)) {
-          aiExtracted = await aiService.extractFromDocumentFile(absPath, documentType);
-        }
-        if (aiExtracted && Object.keys(aiExtracted).length > 0) {
-          return {
-            extractedData: this.mergeAndNormalizeAiData(baseline, aiExtracted, documentType),
-            confidence: 0.98,
-          };
-        }
-        return { extractedData: baseline };
-      }
-
-      // Company Supporting Documents (TEST_REPORT, MTC, CALIBRATION_CERTIFICATE, DATASHEET, GAD, FAT_PROCEDURE, OTHER)
-      const supportSource = isSparseText ? absPath : rawText;
-      if (isSparseText && !fs.existsSync(absPath)) return { extractedData: baseline };
-      const aiCtx = await aiService.extractSupportingDocumentContext(supportSource, documentType, isSparseText);
-      if (aiCtx && typeof aiCtx === 'object') {
-        const merged = {
-          ...baseline,
-          ...aiCtx,
-          documentType,
-          aiEnhanced: true,
-          testReports: (aiCtx.testReports?.length ? aiCtx.testReports : baseline?.testReports) || [],
-          instruments: (aiCtx.instruments?.length ? aiCtx.instruments : baseline?.instruments) || [],
-          standards: (aiCtx.standards?.length ? aiCtx.standards : baseline?.standards) || [],
-          drawings: (aiCtx.drawings?.length ? aiCtx.drawings : baseline?.drawings) || [],
-          items: (aiCtx.items?.length ? aiCtx.items : baseline?.items) || [],
-          attendees: aiCtx.attendees || [],
-          observations: aiCtx.observations || [],
-        };
-        return { extractedData: merged, confidence: 0.95 };
-      }
-    } catch (aiErr: any) {
-      console.warn('AI document extraction notice (continuing with deterministic parsing):', aiErr?.message);
-    }
-
-    return { extractedData: baseline };
   }
 
   /**
@@ -377,62 +207,42 @@ export class DocumentService {
   }
 
   public async extractDataFromFile(filePath: string, documentType: string): Promise<any> {
-    const absPath = this.resolveDocumentPath(filePath);
-    const { rawText, tables, layoutPages } = await this.extractTextFromFile(absPath, {
-      includeLayout: documentType === 'ITP' || documentType === 'RFI',
-    });
+    const { rawText, tables } = await this.extractTextFromFile(filePath);
     let parsed: any = {};
-    if (documentType === 'RFI') parsed = this.parseRFI(rawText, layoutPages, tables);
-    else if (documentType === 'ITP') parsed = this.parseITP(rawText, layoutPages);
+    if (documentType === 'RFI') parsed = this.parseRFI(rawText);
+    else if (documentType === 'ITP') parsed = this.parseITP(rawText);
     else if (documentType === 'CALIBRATION_CERTIFICATE') parsed = this.parseCalibration(rawText);
     else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') parsed = this.parseOfferList(rawText, [], [], tables || []);
-    else parsed = { ...this.parseTestEvidenceText(rawText), rawText };
+    else parsed = { rawText };
 
-    const enriched = await this.enrichWithAiIfAvailable(absPath, rawText, documentType, parsed);
-    parsed = enriched.extractedData;
+    const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+    const isSparseText = rawText.trim().length < 100;
+    const isRfiOrItp = documentType === 'RFI' || documentType === 'ITP';
+
+    if (hasApiKey && (isRfiOrItp || isSparseText)) {
+      try {
+        const aiService = new AIService();
+        let aiExtracted: any = null;
+
+        if (!isSparseText && rawText.length > 50) {
+          aiExtracted = await aiService.extractFromText(rawText, documentType);
+        } else if (fs.existsSync(filePath)) {
+          aiExtracted = await aiService.extractFromDocumentFile(filePath, documentType);
+        }
+
+        if (aiExtracted && Object.keys(aiExtracted).length > 0) {
+          parsed = this.mergeAndNormalizeAiData(parsed, aiExtracted, documentType);
+        }
+      } catch (aiErr: any) {
+        console.warn('AI document extraction notice (continuing with deterministic parsing):', aiErr?.message);
+      }
+    }
 
     if (parsed.activities && Array.isArray(parsed.activities)) {
       parsed.activities = this.normalizeActivityList(parsed.activities);
     }
 
     return parsed;
-  }
-
-  private isGarbageActivityText(name: string, clause = ''): boolean {
-    const clean = String(name || '').trim();
-    if (clean.length < 3) return true;
-    const lower = clean.toLowerCase();
-
-    // Filter out dates / month fragments / ordinals / time / phone / metadata headings
-    if (/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)(?:uary|ruary|ch|il|e|y|ust|tember|ober|ember)?[-\s'\d,]*$/i.test(clean)) return true;
-    if (/^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[-\s']\d{2,4}\b/i.test(clean)) return true;
-    if (/^(?:th|st|nd|rd)\b[\s,&0-9thndrstd]*/i.test(clean)) return true;
-    if (/^\d{1,2}(?:st|nd|rd|th)?\s*[,&\-\/]/i.test(clean)) return true;
-    if (/^\d{2}\.\d{4}$/.test(clause)) return true; // dates like 02.2026
-    if (lower.includes('am (ist)') || lower.includes('pm (ist)') || /^man-days\b/i.test(lower)) return true;
-    if (/^(?:inspection\s+location|vendor\s+location|sub\s*vendor\s+location|rfi\s+no|itp\s+ref|page\s+\d+)\s*:?$/i.test(clean)) return true;
-    if (/^tpi\s*(?:arco|adnoc|inspection)/i.test(lower)) return true;
-    if (/^(?:inspection\s+location|vendor\s+location|sub\s*vendor|mr\.|ms\.|tel\.|mob\.)/i.test(lower)) return true;
-    if (/^(?:and\s+(?:was|also|all)\b|as\s+per\s+approved\b|one\s+(?:sample|per)\b|per\s+type\b|on\s+sample\b)/i.test(lower)) return true;
-    if (/^(?:static|telecom|electrical|rota(?:t)?ing\s+equip|instrument|pipe\/fitting\/?\s*plates?|welding\/ndt|painting|valve|others|accepted(?:\s+with\s+comments)?|rejected|cancelled|hold\s+list|definitions|document\s+review\s+sheet|comment\s+resolution\s+sheet|transmittal(?:\s*\(acknowledgment\))?|reviewed\s+by|approved\s+by|equipment\s+name\s+document\s+no|approve\s*\(a\)|hold\s*\(h\)|witness\s*\(w\)|implementation\s+contractor\/vendor|contact\s+name)/i.test(lower)) return true;
-    if (/^(?:vendor\s*name(?:\s*&.*)?|sub[\s\-]*supplier(?:\s*&.*)?|sub[\s\-]*vendor(?:\s*&.*)?|supplier\s*name|client\s*name|customer\s*name|company\s*name|epc\s*contractor|project\s*name|project\s*no\.?|po\s*no\.?|purchase\s*order|notification\s*no\.?|itp\s*no\.?|itp\s*status|itp\s*pos\.?|scope\s+of\s+inspection|tested\s+component|applicable\s+documents|document\s+number|approval\s+status|qty|title|note|signature|verified\s+by|requested\s+by)$/i.test(lower)) return true;
-    if (/(?:^|\b)(?:tested\s+component\s+wood\s+cpy|itp\s+no\.?\s+itp\s+status\s+itp\s+pos|applicable\s+documents\s*\/\s*references)/i.test(lower)) return true;
-    if (/(?:^|\s)(?:ph:|mob:|e-mail\s*:|@ksb\.com|doc\s+class\s*-|security\s+code\s*:|issued\s+for\s+(?:approval|review|construction)|this\s+document\s+is\s+intended\s+for\s+use)/i.test(lower)) return true;
-    if (clause === '3.2' && /^(?:tpi|tpi\s*certification|certification|contractor\s*po|material\s*cert|arco|adnoc)/i.test(lower)) return true;
-    return false;
-  }
-
-  private cleanActivityDescription(raw: string): string {
-    return String(raw || '')
-      .replace(/\s+/g, ' ')
-      // Strip trailing RFI dates like "13th ,14th , 15th , 16th & 17th July 2026" or partial "15th" before comma
-      .replace(/\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*[,&\/\-]\s*\d{1,2}(?:st|nd|rd|th)?)*\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\s',]*\d{2,4}.*$/i, '')
-      .replace(/\s+\d{1,2}(?:st|nd|rd|th)$/i, '')
-      // Strip trailing uppercase intervention columns like "W 10% W 10% W 10%" or "W W W" or "R R R" (case-sensitive!)
-      .replace(/\s+(?:[WHRM]|RW|WR)(?:\s+\d{1,3}%)?(?:\s+(?:[WHRM]|RW|WR)(?:\s+\d{1,3}%)?){0,4}$/, '')
-      .replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*|Specialised Coating.*/gi, '')
-      .replace(/[\s\-:;,]+$/g, '')
-      .trim();
   }
 
   /**
@@ -444,34 +254,29 @@ export class DocumentService {
     const result: any[] = [];
 
     for (const a of activities) {
-      let clauseNumber = (a.clauseNumber || a.clause || a.itp_step_no || a.step || a.clause_no || '').toString()
-        .replace(/©/g, '(c)')
-        .replace(',', '.')
-        .replace(/\s+/g, '')
-        .trim();
-      const rawName = (a.activityName || a.activityDescription || a.activity || a.description || a.desc || a.name || (clauseNumber ? `Clause ${clauseNumber}` : '')).toString();
-      const activityName = this.cleanActivityDescription(rawName);
-
-      if (this.isGarbageActivityText(activityName, clauseNumber)) continue;
+      let clauseNumber = (a.clauseNumber || a.clause || a.itp_step_no || a.step || a.clause_no || '').toString().replace(',', '.').trim();
+      const activityName = (a.activityName || a.activity || a.description || a.desc || a.name || (clauseNumber ? `Clause ${clauseNumber}` : '')).toString().trim();
+      
+      if (!activityName || activityName.length < 3) continue;
+      if (clauseNumber === '3.2' || (clauseNumber.startsWith('3.2') && !clauseNumber.includes('('))) continue;
 
       // If clauseNumber is missing, auto-assign sequential scope number
       if (!clauseNumber) {
         clauseNumber = `Scope-${result.length + 1}`;
       }
 
-      // Deduplicate by clause (or exact name when both are non-placeholder)
+      // Deduplicate by clause or exact activity name
       const nameKey = activityName.toLowerCase();
-      const isPlaceholderName = /^clause\s+/i.test(nameKey);
-      if (seen.has(clauseNumber) || (!isPlaceholderName && seenNames.has(nameKey))) continue;
+      if (seen.has(clauseNumber) || seenNames.has(nameKey)) continue;
       seen.add(clauseNumber);
-      if (!isPlaceholderName) seenNames.add(nameKey);
+      seenNames.add(nameKey);
 
       result.push({
         clauseNumber,
         activityName,
         acceptanceCriteria: a.acceptanceCriteria || a.acceptance_criteria || 'Conform to approved ITP & project specifications',
         interventionTPIA: a.interventionTPIA || a.interventionPoint || a.intervention || 'W',
-        isMandatoryInRFI: a.isMandatoryInRFI !== undefined ? Boolean(a.isMandatoryInRFI) : true,
+        isMandatoryInRFI: true,
       });
     }
 
@@ -483,11 +288,9 @@ export class DocumentService {
    */
   public mergeAndNormalizeAiData(extractedData: any, aiExtracted: any, documentType: string): any {
     const merged = { ...extractedData, ...aiExtracted };
-    // Never leave raw unfiltered AI activities on merged when normalizeActivityList rejects them
-    merged.activities = Array.isArray(extractedData.activities) ? this.normalizeActivityList(extractedData.activities) : [];
 
-    // 1. Normalize activities (supporting either `activities` or `clauses` returned by AI)
-    const rawActs = aiExtracted.activities || aiExtracted.activities_requested || aiExtracted.clauses || aiExtracted.scopes || [];
+    // 1. Normalize activities
+    const rawActs = aiExtracted.activities || aiExtracted.activities_requested || aiExtracted.scopes || [];
     if (Array.isArray(rawActs) && rawActs.length > 0) {
       const normActs = this.normalizeActivityList(rawActs);
       if (normActs.length > 0) {
@@ -497,57 +300,20 @@ export class DocumentService {
           // Merge unique clauses and unique activity names so specific checks (e.g. Residual magnetism) are preserved
           const existingClauses = new Set<string>();
           const existingNames = new Set<string>();
-          const baseList = this.normalizeActivityList(extractedData.activities);
-          for (const a of baseList) {
+          for (const a of extractedData.activities) {
             const num = (a.clauseNumber || a.clause || '').replace(',', '.').trim();
             if (num) existingClauses.add(num);
-            if (a.activityName && !/^clause\s+/i.test(a.activityName)) existingNames.add(a.activityName.toLowerCase());
+            if (a.activityName) existingNames.add(a.activityName.toLowerCase());
           }
           for (const a of normActs) {
-            const existingIdx = baseList.findIndex(b => b.clauseNumber === a.clauseNumber);
-            if (existingIdx !== -1) {
-              // Upgrade placeholder name ("Clause 6.1") with full AI name & criteria
-              if (/^clause\s+/i.test(baseList[existingIdx].activityName) && !/^clause\s+/i.test(a.activityName)) {
-                baseList[existingIdx].activityName = a.activityName;
-              }
-              if (a.acceptanceCriteria && baseList[existingIdx].acceptanceCriteria?.startsWith('Conform to approved')) {
-                baseList[existingIdx].acceptanceCriteria = a.acceptanceCriteria;
-              }
-              continue;
-            }
-            const nameKey = a.activityName.toLowerCase();
-            if (!existingClauses.has(a.clauseNumber) && (!existingNames.has(nameKey) || /^clause\s+/i.test(nameKey))) {
-              baseList.push(a);
+            if (!existingClauses.has(a.clauseNumber) && !existingNames.has(a.activityName.toLowerCase())) {
+              extractedData.activities.push(a);
               existingClauses.add(a.clauseNumber);
-              if (!/^clause\s+/i.test(nameKey)) existingNames.add(nameKey);
+              existingNames.add(a.activityName.toLowerCase());
             }
           }
-          merged.activities = baseList;
+          merged.activities = extractedData.activities;
         }
-      }
-    }
-
-    // For ITP documents, keep `clauses` and `activities` synchronized so both importers work seamlessly
-    if (documentType === 'ITP') {
-      const existingClauses: any[] = Array.isArray(extractedData.clauses) ? extractedData.clauses : [];
-      const actSource: any[] = Array.isArray(merged.activities) && merged.activities.length > 0
-        ? merged.activities
-        : existingClauses;
-      merged.clauses = actSource.map((a: any) => {
-        const num = (a.clauseNumber || a.clause || '').toString().replace(',', '.').trim();
-        const prev = existingClauses.find((c: any) => (c.clauseNumber || '').replace(',', '.').trim() === num);
-        return {
-          clauseNumber: num,
-          activityDescription: a.activityName || a.activityDescription || prev?.activityDescription || `Clause ${num}`,
-          activityName: a.activityName || a.activityDescription || prev?.activityDescription || `Clause ${num}`,
-          referenceDocument: prev?.referenceDocument || a.referenceDocument || '',
-          verifyingRecord: prev?.verifyingRecord || a.verifyingRecord || '',
-          acceptanceCriteria: a.acceptanceCriteria || prev?.acceptanceCriteria || `Conform to approved ITP & project specifications (Clause ${num})`,
-          interventionTPIA: a.interventionTPIA || prev?.interventionTPIA || 'W',
-        };
-      });
-      if (!merged.activities || merged.activities.length === 0) {
-        merged.activities = this.normalizeActivityList(merged.clauses);
       }
     }
 
@@ -639,11 +405,7 @@ export class DocumentService {
   /**
    * Parse RFI document text to extract structured fields
    */
-  public parseRFI(
-    text: string,
-    layoutPages?: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }>,
-    tables?: string[][][]
-  ): any {
+  public parseRFI(text: string): any {
     const result: any = { documentType: 'RFI' };
 
     // Clean hyphenated word wraps like "P30339B-30-99-52-\n4607" -> "P30339B-30-99-52-4607"
@@ -680,13 +442,10 @@ export class DocumentService {
       result.epcContractor = result.contractorName;
     }
 
-    // 5. RFI / Notification number: matches "Notification No: NOI-...", "NOTIFICATION N°: P5 DBN...", "RFI-P30350...", etc.
-    const woodNotifMatch = cleanText.match(/NOTIFICATION\s*N[°o.]?\s*[:\-]\s*([^\t\r\n]+?)(?=\t|Rev\.?\s*N|$)/i);
+    // 5. RFI / Notification number: matches "Notification No: NOI-...", "RFI No: ...", "RFI-P30350...", etc.
     const explicitRfi = cleanText.match(/\b(RFI-[A-Za-z0-9\-_]+)\b/i) ||
                         cleanText.match(/\b(NOI-[A-Za-z0-9\-_]+)\b/i);
-    if (woodNotifMatch && woodNotifMatch[1].trim().length >= 5) {
-      result.rfiNumber = woodNotifMatch[1].replace(/\s+/g, ' ').trim();
-    } else if (explicitRfi) {
+    if (explicitRfi) {
       result.rfiNumber = explicitRfi[1].trim();
     } else {
       const notifMatch = cleanText.match(/(?:Notification|NOI|RFI)\s*(?:No|Number|#)?[.:,\s]*\s*([A-Za-z0-9\-_\s/]+?)(?=\s+Rev|\s+Equipment|\s+Materials|,|\n\s*\n|$)/i);
@@ -695,79 +454,55 @@ export class DocumentService {
       }
     }
 
-    // 5b. MR Number (Material Requisition) & Sub-vendor
-    const mrMatch = cleanText.match(/MR\s*(?:number|no\.?)\s*[:\-]\s*([^\t\r\n]+)/i);
-    if (mrMatch) result.mrNumber = mrMatch[1].replace(/\s+/g, ' ').trim();
-
-    const subVendorMatch = cleanText.match(/Sub[\-\s]*vendor(?:\s*Name)?\s*[:\-]\s*([^\t\r\n]+)/i);
-    if (subVendorMatch) result.subVendor = subVendorMatch[1].replace(/\s+/g, ' ').trim();
-
-    // 6. PO Number: e.g. "PO NO: 2745-2024-73004-AC", "PURCHASE ORDER N°: (LOA No.: 608200- PAB012)", or "PO.No.: P-AiP5-12-IC15-003"
-    const poMatch = cleanText.match(/PURCHASE\s*ORDER\s*N[°o.]?\s*[:\-]\s*\(?\s*(?:LOA\s*No\.?\s*[:\-]?\s*)?([A-Za-z0-9][A-Za-z0-9\-\s\/]{3,32}?)(?=\)|Rev|Date|\t|\r|\n|$)/i) ||
-                    cleanText.match(/PO\.?\s*NO\.?\s*[:]\s*([A-Za-z0-9\-\/]+)/i) ||
-                    cleanText.match(/VENDOR\s+PO\.?\s+NO\.?[.:,\s]*\s*([A-Za-z0-9\-]+)/i) ||
-                    cleanText.match(/CONTRACTOR\s+PO[.:,\s]*\s*([A-Za-z0-9\-\/]+)/i) ||
-                    cleanText.match(/PO\.?\s+NO\.?[.:,\s]*\s*(P-[A-Za-z0-9\-]+|\d{4,}[\w\-]*)/i);
-    if (poMatch) result.poNumber = poMatch[1].replace(/\s*-\s*/g, '-').replace(/\s+/g, ' ').trim();
+    // 6. PO Number: e.g. "PO NO: 2745-2024-73004-AC" or "VENDOR PO NO.: P-AiP5-12-IC15-003"
+    const poMatch = cleanText.match(/PO\s*NO[.:\s]*\s*([A-Za-z0-9\-\/]+)/i) ||
+                    cleanText.match(/VENDOR\s+PO\s+NO[.:,\s]*\s*([A-Za-z0-9\-]+)/i) ||
+                    cleanText.match(/CONTRACTOR\s+PO[.:,\s]*\s*(\S+)/i) ||
+                    cleanText.match(/PO\s+NO[.:,\s]*\s*(P-[A-Za-z0-9\-]+|\d{4,}[\w\-]*)/i);
+    if (poMatch) result.poNumber = poMatch[1].trim();
 
     const custPoMatch = cleanText.match(/P\.?O\.?\s*No[.:\s]*\s*([0-9]{5,}[\w\-]*)/i);
     if (custPoMatch) result.customerPoNumber = custPoMatch[1].trim();
 
     // 7. Supplier / Vendor
     const supplierMatch = cleanText.match(/(?:STEELSTRONG\s*VALVES\s*(?:\(INDIA\)\s*PVT\.?\s*LTD\.?)?|KSB\s*MIL\s*CONTROLS\s*LIMITED|SUNDYNE\s*INTERNATIONAL)/i) ||
-                          cleanText.match(/Vendor\s*Name(?:\s*&\s*Address)?\s*[:\-]+\s*([^\t\r\n,]+)/i) ||
-                          cleanText.match(/Manufacturer\s*&\s*Factory\s*[:\-]+\s*([^\r\n,]+)/i) ||
-                          cleanText.match(/Supplier\s*[:]+\s*([^\r\n,]+)/i);
+                          cleanText.match(/Vendor\s*Name\s*[:\-\s]*([^\r\n,]+)/i) ||
+                          cleanText.match(/Manufacturer\s*&\s*Factory\s*[:\-\s]*([^\r\n,]+)/i) ||
+                          cleanText.match(/Supplier\s*[:,\s]+\s*([^\r\n,]+)/i);
     if (supplierMatch) {
-      const candSupplier = (supplierMatch[1] || supplierMatch[0]).replace(/^[:\-&\s]+/, '').trim();
-      if (candSupplier.length >= 2 && /[A-Za-z]{2,}/.test(candSupplier)) {
-        result.supplierName = candSupplier;
-        result.vendorName = candSupplier;
-      }
+      result.supplierName = (supplierMatch[1] || supplierMatch[0]).trim();
+      result.vendorName = result.supplierName;
     }
 
-    // 8. Inspection dates (Prefer Required Date / Inspection Dates over document issue Date)
+    // 8. Inspection dates (Strict date parser: must contain month or valid date separator; EXCLUDES valve tag numbers!)
     const monthsPattern = "(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)";
-    const woodReqRange = cleanText.match(/Required\s*date\s*of\s*Inspection\s*[:\-]\s*From\s*\(date\)\s*[:\-]\s*([0-9]{1,2}[\/\-][0-9]{1,2}[\/\-][0-9]{2,4})[\s\S]{0,60}?to\s*\(date\)\s*[:\-]\s*([0-9]{1,2}[\/\-][0-9]{1,2}[\/\-][0-9]{2,4})/i);
-    const dateRegex = new RegExp(`(?:Inspection\\s*Date[s]?\\s*[:\\-\\s]+|Required\\s*date[^:\\r\\n]*[:\\-\\s]+|Date[s]?:?\\s*)([0-9]{1,2}(?:st|nd|rd|th)?(?:\\s*[,&/\\-]\\s*[0-9]{1,2}(?:st|nd|rd|th)?)*\\s*${monthsPattern}['\\s]*[0-9]{2,4}|[0-9]{1,2}[\\-/][0-9]{1,2}[\\-/][0-9]{2,4})`, 'i');
+    const dateRegex = new RegExp(`(?:Inspection\\s*Date[s]?\\s*[:\\-\\s]+|Date[s]?:?\\s*)([0-9]{1,2}(?:st|nd|rd|th)?(?:\\s*[,&/\\-]\\s*[0-9]{1,2}(?:st|nd|rd|th)?)*\\s*${monthsPattern}['\\s]*[0-9]{2,4}|[0-9]{1,2}[\\-/][0-9]{1,2}[\\-/][0-9]{2,4})`, 'i');
     const dateMatch = cleanText.match(dateRegex);
-    if (woodReqRange) {
-      result.inspectionDates = `${woodReqRange[1].trim()} to ${woodReqRange[2].trim()}`;
-    } else if (dateMatch && !/MOV|PCV|FCV/i.test(dateMatch[1])) {
+    if (dateMatch && !/MOV|PCV|FCV/i.test(dateMatch[1])) {
       result.inspectionDates = dateMatch[1].trim();
     } else {
       const fallbackDate = cleanText.match(/(\d{1,2}(?:st|nd|rd|th)?\s*[,&]\s*\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*['\s]*\d{2,4})/i);
       if (fallbackDate) result.inspectionDates = fallbackDate[1].trim();
     }
 
-    // 9. Location: Place of witness, Shop Address, or Vendor address
-    const shopAddrMatch = cleanText.match(/Shop\s*Address\s*[:\-]\s*([^\r\n]+)/i);
+    // 9. Location: Place of witness or Vendor address
     const witnessMatch = cleanText.match(/Place\s*of\s*Witness[\s\S]*?Address\s*([^\r\n]+(?:\r?\n[^\r\n]+){0,2})/i);
-    if (shopAddrMatch) {
-      result.inspectionLocation = shopAddrMatch[1].replace(/\s+/g, ' ').trim();
-    } else if (witnessMatch) {
+    if (witnessMatch) {
       result.inspectionLocation = witnessMatch[1].replace(/\s+/g, ' ').replace(/Subject.*$/i, '').trim();
     } else {
       const locMatch = text.match(/(Meladoor[^.]*India\.?)/i) || text.match(/(Survey\s*No[^.\n]+India\.?)/i);
       if (locMatch) result.inspectionLocation = locMatch[1].trim();
     }
 
-    // 10. ITP Reference & Revision: e.g. "2745-73004AC-X002-005", "P30339B-30-99-52-4607", "SDOC-30201_..."
-    const itpFullDocMatch = cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+)(?:\s*(?:REV\.?\s*([A-Z0-9]+))?)/i);
-    const sdocMatch = cleanText.match(/\b(SDOC-[A-Za-z0-9_\-\/]+(?:\s*\([^)\r\n]+\))?)/i) ||
-                      cleanText.match(/\b([A-Z]{2,8}-QAP\/[A-Z0-9_\-\/]+)\b/i);
-    const itpDocMatch = cleanText.match(/ITP\s*No[.:\s]*\s*(?!Status\b|Pos\b|Activity\b)([A-Za-z0-9\-_\/]+)/i) ||
+    // 10. ITP Reference & Revision: e.g. "2745-73004AC-X002-005", "P30339B-30-99-52-4607", "P30350-12-99-97-4786"
+    const itpFullDocMatch = cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+[\s\S]*?(?:ITP|INSPECTION\s*AND\s*TEST\s*PLAN)[^\r\n]*)/i);
+    const itpDocMatch = cleanText.match(/ITP\s*No[.:\s]*\s*([A-Za-z0-9\-_]+)/i) ||
                         cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+)/) ||
-                        cleanText.match(/ITP\s*(?:Ref\.?|NO)[.:,\s]*\s*(?!Status\b|Pos\b)([A-Za-z0-9\-_ \/]+?)(?=\s+ITP Activity|\s+Activity|\s+Witness|\s+Review|\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
+                        cleanText.match(/ITP\s*(?:Ref\.?|NO)[.:,\s]*\s*([A-Za-z0-9\-_ \/]+?)(?=\s+ITP Activity|\s+Activity|\s+Witness|\s+Review|\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
     const itpQapMatch = cleanText.match(/([A-Z0-9]+-[A-Z0-9]+-[0-9]+(?:-[A-Z0-9]+)?\s*QAP\s*R\d+\/[A-Z0-9]+)/i);
 
     if (itpFullDocMatch) {
       result.itpReference = itpFullDocMatch[1].replace(/\s+/g, ' ').trim();
-      if (itpFullDocMatch[2] && !result.itpRevision) {
-        result.itpRevision = itpFullDocMatch[2].trim();
-      }
-    } else if (sdocMatch) {
-      result.itpReference = sdocMatch[1].replace(/\s+/g, ' ').trim();
     } else if (itpDocMatch) {
       result.itpReference = itpDocMatch[1].trim();
     } else if (itpQapMatch) {
@@ -816,306 +551,85 @@ export class DocumentService {
     }
 
     // 12. Activities - Extract strictly as per RFI / Notification of Inspection
-    // Trim off attached Transmittal / CRS / bundled ITP pages (after the primary RFI body) so ITP clauses don't pollute RFI scope
-    const rawRfiScopeNormalized = cleanText.replace(/(\d+(?:\.\d+)*)\s*©/g, '$1 (c)');
-    const attachmentCut = rawRfiScopeNormalized.search(/\n\s*(?:TRANSMITTAL\s*\(ACKNOWLEDGMENT\)|COMMENT\s+RESOLUTION\s+SHEET\s*\(CRS\)|DOCUMENT\s+REVIEW\s+SHEET|THIS\s+DOCUMENT\s+IS\s+INTENDED\s+FOR\s+USE\s+BY\s+ADNOC)/i);
-    const rfiNormalizedText = attachmentCut > 250 ? rawRfiScopeNormalized.slice(0, attachmentCut) : rawRfiScopeNormalized;
-    // Stitch wrapped clause descriptions where PDF line-wraps split a single activity onto continuation lines
-    const rawRfiLines = rfiNormalizedText.split(/\r?\n/);
-    const stitchedRfiLines: string[] = [];
-    const clauseLineStartRe = /^\s*(?:Clause\s+)?\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-zA-Z0-9]+\))?(?:\s|$|[-–:])|^\s*\d{1,2}\s*\([a-zA-Z0-9]+\)/i;
-    const stopContinuationRe = /^\s*(?:\d{1,2}(?:st|nd|rd|th)\b|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)|Inspection\s+Location|Inspection\s+Class|Inspection\s+Date|Tag\s*No\.?|Vendor\s+Location|Sub\s*Vendor|Specialised|Witness\s*[-:]|Review\s*[-:]|Hold\s*[-:]|And\s+all|Activities\b|Remarks|Date\b|Phone|Tel|Mob|Mr\.|Ms\.|E-mail|---\s*PAGE)/i;
-
-    for (const ln of rawRfiLines) {
-      const trimmed = ln.trim();
-      if (!trimmed) {
-        stitchedRfiLines.push('');
-        continue;
-      }
-      if (
-        stitchedRfiLines.length > 0 &&
-        clauseLineStartRe.test(stitchedRfiLines[stitchedRfiLines.length - 1]) &&
-        !clauseLineStartRe.test(trimmed) &&
-        !stopContinuationRe.test(trimmed) &&
-        stitchedRfiLines[stitchedRfiLines.length - 1].length < 220
-      ) {
-        stitchedRfiLines[stitchedRfiLines.length - 1] += ' ' + trimmed;
-      } else {
-        stitchedRfiLines.push(trimmed);
-      }
-    }
-    const stitchedText = stitchedRfiLines.join('\n');
     const activities: any[] = [];
 
-    const detectTpiFromLine = (line: string, fallback = 'W'): string => {
-      const tpiParen = line.match(/(?:3\.2\s*TPI|TPIA|TPI|ADNOC)\s*[:=]\s*(H|WR|RW|W|R|M|A)\b/i);
-      if (tpiParen) {
-        const val = tpiParen[1].toUpperCase();
-        return val === 'WR' ? 'RW' : val;
-      }
-      const trailingCol = line.match(/\s+(H|RW|WR|W|R)(?:\s+\d+%)?(?:\s+(?:H|RW|WR|W|R)(?:\s+\d+%)?){1,3}$/);
-      if (trailingCol) {
-        const val = trailingCol[1].toUpperCase();
-        return val === 'WR' ? 'RW' : val;
-      }
-      return fallback;
-    };
-
-    const addRfiActivity = (rawClause: string, rawDesc: string, tpi = 'W') => {
-      const clause = rawClause.replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
-      if (!clause || clause === '10.00' || clause.includes(':')) return;
-      const cleaned = this.cleanActivityDescription(rawDesc);
-      if (this.isGarbageActivityText(cleaned, clause)) return;
-
-      const existingIdx = activities.findIndex(a => a.clauseNumber === clause);
-      if (existingIdx !== -1) {
-        if (/^clause\s+/i.test(activities[existingIdx].activityName) || cleaned.length > activities[existingIdx].activityName.length) {
-          activities[existingIdx].activityName = cleaned;
-        }
-        return;
-      }
-      activities.push({
-        clauseNumber: clause,
-        activityName: cleaned,
-        acceptanceCriteria: 'Conform to approved ITP & project specifications',
-        interventionTPIA: tpi,
-        isMandatoryInRFI: true,
-      });
-    };
-
-    // Pass 0 (Tabular Wood/NOI RFI tables): e.g. columns "ITP no. | ITP Status | ITP Pos. | Scope of Inspection | QTY | Date | Tested Component | WOOD | CPY | IA"
-    const tableDates: string[] = [];
-    const tableComponents: string[] = [];
-    const addTabularActivity = (clauseRaw: string, scopeRaw: string, tpiRaw = 'W', extraItpNo = '', extraRev = '', qtyRaw = '', dateRaw = '', compRaw = '') => {
-      const clause = String(clauseRaw || '').replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
-      const scope = String(scopeRaw || '').replace(/\s+/g, ' ').trim();
-      if (!clause || !/^\d{1,2}(?:\.\d{1,3}){1,3}(?:\([a-z0-9]+\))?$/i.test(clause)) return;
-      if (!scope || this.isGarbageActivityText(scope, clause)) return;
-      if (extraItpNo && (!result.itpReference || /^(?:Status|Pos|ITP)$/i.test(result.itpReference))) {
-        result.itpReference = extraItpNo.replace(/\s+/g, ' ').trim();
-      }
-      if (extraRev && !result.itpRevision) result.itpRevision = extraRev.trim();
-      if (dateRaw && !tableDates.includes(dateRaw)) tableDates.push(dateRaw);
-      if (compRaw && !tableComponents.includes(compRaw)) tableComponents.push(compRaw);
-      const tpiNorm = /^(H|RW|WR|W|R|M|A)$/i.test(tpiRaw.trim()) ? (tpiRaw.trim().toUpperCase() === 'WR' ? 'RW' : tpiRaw.trim().toUpperCase()) : 'W';
-      addRfiActivity(clause, scope, tpiNorm);
-    };
-
-    if (layoutPages && layoutPages.length > 0) {
-      for (const page of layoutPages) {
-        const headerIdx = page.rows.findIndex((r, ri) => {
-          const rowTxt = r.items.map(i => i.str).join(' ');
-          const twoRowTxt = ri + 1 < page.rows.length
-            ? `${rowTxt} ${page.rows[ri + 1].items.map(i => i.str).join(' ')}`
-            : rowTxt;
-          return /(?:ITP\s*Pos\.?|ITP\s*Step|ITP\s*Act)/i.test(twoRowTxt) &&
-                 /(?:Scope\s*of\s*Inspection|Activity|Activities)/i.test(twoRowTxt);
+    // Format A: Activities with clause numbers (e.g. "4.1 (a) - Assembled Valve - Body mount Leakage test", "19.5 Visual & Dimension (Trims) W RW RW RW")
+    const stepRegex = /(?:^|\n)\s*(\d{1,2}(?:[\.,]\d{1,2})?(?:\s*\([a-zA-Z0-9]+\))?)\s*[-:]?\s*([A-Za-z][^\n\r]+?)(?=(?:\s*\(Vendor|\s*\(Sub|\s*Vendor:|\s*CPECC|\s*ADNOC|\s*3\.2\s*TPI|\s+[WHR]\s+[A-Za-z0-9\s]+|\r|\n|$))/gi;
+    let sm;
+    while ((sm = stepRegex.exec(cleanText)) !== null) {
+      const clause = sm[1].replace(',', '.').replace(/\s+/g, '').trim();
+      if (clause === '3.2' || (clause.startsWith('3.2') && !clause.includes('(')) || clause === '10.00' || clause.includes(':')) continue;
+      
+      let actName = sm[2].replace(/\s+/g, ' ').trim();
+      actName = actName.replace(/\s+[WHR](?:\s+[WHR\w]+)*$/i, '').trim();
+      actName = actName.replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*|Specialised Coating.*/gi, '').trim();
+      
+      if (actName.toLowerCase().includes('am (ist)') || actName.toLowerCase().includes('pm (ist)')) continue;
+      if (actName.length >= 3 && !activities.some(a => a.clauseNumber === clause)) {
+        activities.push({
+          clauseNumber: clause,
+          activityName: actName,
+          acceptanceCriteria: 'Conform to approved ITP & project specifications',
+          interventionTPIA: 'W',
+          isMandatoryInRFI: true,
         });
-        if (headerIdx === -1) continue;
-        const headerBandItems = [
-          ...page.rows[headerIdx].items,
-          ...(headerIdx + 1 < page.rows.length && /Tested\s*Component|Component|CPY|WOOD|Status/i.test(page.rows[headerIdx + 1].items.map(i => i.str).join(' '))
-            ? page.rows[headerIdx + 1].items
-            : []),
-        ];
-        const findHdrX = (pat: RegExp, fb: number) => headerBandItems.find(it => pat.test(it.str))?.x ?? fb;
-        const itpNoX = findHdrX(/ITP\s*no/i, 20);
-        const itpStatusX = findHdrX(/ITP\s*Status|Status/i, itpNoX + 90);
-        const itpPosX = findHdrX(/ITP\s*Pos|ITP\s*Step|Clause/i, itpStatusX + 35);
-        const scopeX = findHdrX(/Scope\s*of\s*Inspection|Activity|Activities/i, itpPosX + 40);
-        const qtyX = findHdrX(/^QTY|Qty/i, scopeX + 110);
-        const dateX = findHdrX(/^Date/i, qtyX + 35);
-        const compX = findHdrX(/Tested\s*Component|Component/i, dateX + 55);
-        const tpiX = findHdrX(/^(?:WOOD|CPY|IA|TPIA|TPI)$/i, compX + 60);
-
-        const headerEndIdx = headerIdx + (headerBandItems.length > page.rows[headerIdx].items.length ? 1 : 0);
-        const headerBottomY = page.rows[headerEndIdx].y;
-        const dataRows = page.rows.slice(headerEndIdx + 1).filter(r => {
-          const t = r.items.map(i => i.str).join(' ').trim();
-          return t && !/^(?:APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER|Page\s+\d+\s+of)/i.test(t);
-        });
-        const stopAtIdx = page.rows.findIndex((r, idx) => idx > headerEndIdx && /APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER/i.test(r.items.map(i => i.str).join(' ')));
-        const boundedRows = stopAtIdx !== -1 ? page.rows.slice(headerEndIdx + 1, stopAtIdx) : dataRows;
-
-        const clauseRe = /^\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-zA-Z0-9]+\))?$/;
-        const anchors: Array<{ y: number; clause: string }> = [];
-        for (const dr of boundedRows) {
-          const cItem = dr.items.find(it => it.x >= itpPosX - 20 && it.x < scopeX - 10 && clauseRe.test(it.str.replace(/\s+/g, '')));
-          if (cItem) {
-            anchors.push({ y: dr.y, clause: cItem.str.replace(/\s+/g, '') });
-          }
-        }
-        for (let ai = 0; ai < anchors.length; ai++) {
-          const a = anchors[ai];
-          const topY = ai > 0 ? (anchors[ai - 1].y + a.y) / 2 : Math.min(a.y + 20, headerBottomY - 1);
-          const botY = ai + 1 < anchors.length ? (a.y + anchors[ai + 1].y) / 2 : a.y - 35;
-          const band = boundedRows.filter(r => r.y <= topY && r.y >= botY);
-          const itpParts: string[] = [];
-          const statusParts: string[] = [];
-          const scopeParts: string[] = [];
-          const qtyParts: string[] = [];
-          const dateParts: string[] = [];
-          const compParts: string[] = [];
-          const tpiTokens: string[] = [];
-          for (const br of band) {
-            for (const it of br.items) {
-              if (it.x < itpStatusX - 10) itpParts.push(it.str);
-              else if (it.x < itpPosX - 15) statusParts.push(it.str);
-              else if (it.x >= scopeX - 15 && it.x < qtyX - 10) scopeParts.push(it.str);
-              else if (it.x >= qtyX - 10 && it.x < dateX - 10) qtyParts.push(it.str);
-              else if (it.x >= dateX - 10 && it.x < compX - 10) dateParts.push(it.str);
-              else if (it.x >= compX - 10 && it.x < tpiX - 10) compParts.push(it.str);
-              else if (it.x >= tpiX - 15 && /^(H|RW|WR|W|R|M|A)$/i.test(it.str.trim())) tpiTokens.push(it.str.trim());
-            }
-          }
-          addTabularActivity(
-            a.clause,
-            scopeParts.join(' '),
-            tpiTokens[0] || 'W',
-            itpParts.join(''),
-            statusParts.join(' '),
-            qtyParts.join(' '),
-            dateParts.join(' '),
-            compParts.join(' ')
-          );
-        }
       }
     }
 
-    // Also inspect structured tables extracted by pdf-parse / docx for the same "ITP Pos. + Scope of Inspection" schema
-    if (activities.length === 0 && Array.isArray(tables) && tables.length > 0) {
-      for (const tbl of tables) {
-        if (!Array.isArray(tbl) || tbl.length < 2) continue;
-        const hdrRowIdx = tbl.findIndex(row => {
-          const joined = (row || []).join(' ');
-          return /(?:ITP\s*Pos\.?|ITP\s*Step|Clause)/i.test(joined) && /(?:Scope\s*of\s*Inspection|Activity|Activities)/i.test(joined);
-        });
-        if (hdrRowIdx === -1) continue;
-        const hdr = tbl[hdrRowIdx].map(c => String(c || '').toLowerCase());
-        const cPos = hdr.findIndex(h => /itp\s*pos|itp\s*step|clause/.test(h));
-        const cScope = hdr.findIndex(h => /scope\s*of\s*inspection|activit/.test(h));
-        const cItp = hdr.findIndex(h => /itp\s*no/.test(h));
-        const cStatus = hdr.findIndex(h => /itp\s*status/.test(h));
-        const cDate = hdr.findIndex(h => /^date/.test(h));
-        const cComp = hdr.findIndex(h => /component/.test(h));
-        const cTpi = hdr.findIndex(h => /\b(?:wood|cpy|tpia|tpi|ia)\b/.test(h));
-        if (cPos === -1 || cScope === -1) continue;
-        for (const r of tbl.slice(hdrRowIdx + 1)) {
-          addTabularActivity(
-            r[cPos] || '',
-            r[cScope] || '',
-            cTpi !== -1 ? (r[cTpi] || 'W') : 'W',
-            cItp !== -1 ? (r[cItp] || '') : '',
-            cStatus !== -1 ? (r[cStatus] || '') : '',
-            '',
-            cDate !== -1 ? (r[cDate] || '') : '',
-            cComp !== -1 ? (r[cComp] || '') : ''
-          );
-        }
-      }
-    }
-
-    // Inline collapsed Wood/NOI table fallback (handles .doc/.docx or single-line PDF text extraction where cells are flattened with spaces/tabs)
+    // Format B: Fallback regex if Format A did not find any
     if (activities.length === 0) {
-      const flatText = cleanText.replace(/\s+/g, ' ');
-      const woodRowRe = /\b((?:SDOC-[A-Za-z0-9_\-\/]+|[A-Z]{2,10}-[A-Za-z0-9_\-\/]{8,})(?:\s*\([^)\r\n]{4,60}\))?)\s+(?:Rev\.?\s*)?([A-Za-z0-9]{1,3})\s+(\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-z0-9]+\))?)\s+([A-Za-z][^\r\n]{4,180}?)(?=\s+\d+\s*(?:Set|Sets|Nos|No|Pcs|Pc|Ea|Unit|Units|Lot|Lots|Mtr|Kg|Item)\b|\s+\d{1,2}\/\d{1,2}\/\d{2,4}|\s+[WHRM](?:\s+[WHRM\-]){1,3}|$)/gi;
-      let wm;
-      while ((wm = woodRowRe.exec(flatText)) !== null) {
-        const tailChunk = flatText.slice(wm.index + wm[0].length, wm.index + wm[0].length + 120);
-        const dateInTail = tailChunk.match(/\b(\d{1,2}\/\d{1,2}\/\d{2,4})\b/);
-        const compInTail = tailChunk.match(/\b\d{1,2}\/\d{1,2}\/\d{2,4}\s+([A-Za-z][A-Za-z0-9\s\-]{2,40}?)(?=\s+[WHRM\-](?:\s+[WHRM\-]){1,3}|\s+SDOC-|$)/i);
-        const tpiInTail = tailChunk.match(/\s+(H|RW|WR|W|R)\s+(?:H|RW|WR|W|R|-)\b/i);
-        addTabularActivity(
-          wm[3],
-          wm[4],
-          tpiInTail ? tpiInTail[1] : 'W',
-          wm[1],
-          wm[2],
-          '',
-          dateInTail ? dateInTail[1] : '',
-          compInTail ? compInTail[1].trim() : ''
-        );
-      }
-    }
-
-    if (tableDates.length > 0 && !result.inspectionDates) {
-      result.inspectionDates = tableDates.join(', ');
-    }
-    if (tableComponents.length > 0 && !result.materialDescription) {
-      result.materialDescription = tableComponents.join(', ');
-    }
-
-    const usedTabularNoi = activities.length > 0;
-
-    if (!usedTabularNoi) {
-      // Format A: Multi-level clauses (e.g. "5.2.2", "6.1(a)", "6.3(c)", "19.5", "4.1(a) - Assembled Valve...")
-      const stepRegex = /(?:^|\n)\s*(?:Clause\s+)?(\d{1,2}(?:[.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]+)/gi;
-      let sm;
-      while ((sm = stepRegex.exec(stitchedText)) !== null) {
-        addRfiActivity(sm[1], sm[2], detectTpiFromLine(sm[2], 'W'));
-      }
-
-      // Format B: Fallback inline search for decimal/subclause patterns (same-line separator only; never cross newlines)
-      const activityRegex = /(?:Clause\s+)?(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)(?:[ \t]*[-–:][ \t]*|\t+|[ \t]+(?=[A-Z]))([A-Za-z][^\r\n,]{3,140}?)(?=[ \t]+\d+[ \t]*(?:Set|Nos|Pcs|Ea)\b|[ \t]+\d{1,2}\/\d{1,2}\/\d{2,4}|[ \t]+[WHRM](?:[ \t]+[WHRM\-]){1,3}|,|\r|\n|$)/gi;
-      let am;
-      while ((am = activityRegex.exec(stitchedText)) !== null) {
-        if (!am[2].includes('mm/y') && !/^(?:Witness|Review|Hold)\s*[-–:]/i.test(am[2])) {
-          addRfiActivity(am[1], am[2], detectTpiFromLine(am[2], 'W'));
+      const activityRegex = /(\d+\.\d+(?:\s*\([a-z0-9]+\))?)\s*[-–,\t]?\s*([A-Za-z][^\n,]{3,90})/g;
+      let match;
+      while ((match = activityRegex.exec(text)) !== null) {
+        const clause = match[1].replace(/\s+/g, '').trim();
+        if (clause === '3.2' || (clause.startsWith('3.2') && !clause.includes('('))) continue;
+        const rawDesc = match[2]
+          .replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*|Specialised Coating.*/gi, '')
+          .trim();
+        if (rawDesc && !activities.some(a => a.clauseNumber === clause) && !rawDesc.includes('mm/y')) {
+          activities.push({
+            clauseNumber: clause,
+            activityName: rawDesc,
+            acceptanceCriteria: 'Conform to approved ITP & project specifications',
+            interventionTPIA: 'W',
+            isMandatoryInRFI: true,
+          });
         }
       }
     }
 
-    // Format C: Explicit Witness / Review / Hold clause lists (e.g. "Witness- 6.1, 6.2(b), 6.3(c), 8.7" or "Review- 6.4(d), 8.1")
-    const wrRegex = /(Witness|Hold|Review)\s*[-–:]\s*([\d.,()\s©a-zA-Z/\r\n]{2,260}?)(?=\b(?:Review|Witness|Hold|Inspection|Remarks|And\s+all|Vendor|Place)\b|\n\s*\n|$)/gi;
-    let wrMatch;
-    while ((wrMatch = wrRegex.exec(rfiNormalizedText)) !== null) {
-      const label = wrMatch[1].toLowerCase();
-      const tpi = label.startsWith('h') ? 'H' : (label.startsWith('r') ? 'R' : 'W');
-      const listChunk = wrMatch[2];
-      const clauseTokenRe = /(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)/gi;
-      let tok;
-      while ((tok = clauseTokenRe.exec(listChunk)) !== null) {
-        const cNum = tok[1].replace(/\s+/g, '').trim();
-        const matchingSubClauses = activities.filter(
-          a => a.clauseNumber === cNum || a.clauseNumber.startsWith(cNum + '(')
-        );
-        if (matchingSubClauses.length === 0) {
-          addRfiActivity(cNum, `Clause ${cNum}`, tpi);
-        } else {
-          for (const found of matchingSubClauses) {
-            found.interventionTPIA = tpi;
-          }
+    // Format C: Scope of Inspection block (catches bullets, dashes, unnumbered lines, and specific tests like "Residual magnetism check")
+    const scopeMatch = cleanText.match(/(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)[\s\S]*?(?=\b(?:Attachments|Attendees|Signatures|Place\s*of\s*Witness|Witness|Review|Hold|Inspection\s*Notification|Note:|Remarks:|$))/i);
+    if (scopeMatch) {
+      const scopeLines = scopeMatch[0]
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l.length > 3);
+
+      for (const line of scopeLines) {
+        if (/^(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)/i.test(line)) continue;
+        if (/^(?:Contractor|Vendor|Manufacturer|Place of|Date|PO No|Job No|Project|Client|Notification|RFI)/i.test(line)) continue;
+        if (/^(?:Please find|We request|Kindly|This is to|Dear Sir)/i.test(line)) continue;
+
+        const cleanName = line.replace(/^[\s\-•*▪►\d+.)([\]]+/, '').replace(/\s+[WHR]\s*$/i, '').trim();
+        if (cleanName.length < 4 || cleanName.toLowerCase().includes('confidential') || cleanName.toLowerCase().includes('page ')) continue;
+
+        const clauseMatch = line.match(/^(\d{1,2}(?:\.\d{1,2})?(?:\s*\([a-z0-9]+\))?|[a-z]\))/i);
+        const clause = clauseMatch ? clauseMatch[1].replace(/\s+/g, '') : `Scope-${activities.length + 1}`;
+
+        if (!activities.some(a => a.activityName.toLowerCase() === cleanName.toLowerCase() || (clauseMatch && a.clauseNumber === clause))) {
+          activities.push({
+            clauseNumber: clause,
+            activityName: cleanName,
+            acceptanceCriteria: 'Conform to approved ITP & project specifications',
+            interventionTPIA: 'W',
+            isMandatoryInRFI: true,
+          });
         }
       }
     }
 
-    // Format D: Scope of Inspection block (only when no numbered RFI activities exist yet, to catch unnumbered bullet scopes)
-    if (activities.length === 0) {
-      const scopeMatch = rfiNormalizedText.match(/(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection)[\s\S]{0,1200}?(?=\b(?:APPLICABLE\s+DOCUMENTS|DOCUMENT\s+NUMBER|Approval\s+Status|Attachments|Attendees|Signatures|Place\s*of\s*Witness|Inspection\s*Notification|Inspection\s+Location|Implementation\s+Contractor|Contact\s+Name|Vendor\/Sub-vendor|Note:|Remarks:|TRANSMITTAL|COMMENT\s+RESOLUTION|$))/i);
-      if (scopeMatch) {
-        const scopeLines = scopeMatch[0]
-          .split(/\r?\n/)
-          .map(l => l.trim())
-          .filter(l => l.length > 3);
-
-        for (const line of scopeLines) {
-          if (/^(?:Scope\s*of\s*Inspection|Inspection\s*Activities|Activities\s*to\s*be\s*witnessed|Stage\s*of\s*Inspection|Tested\s*Component|QTY\b|ITP\s*no|ITP\s*Status|ITP\s*Pos)/i.test(line)) continue;
-          if (/^(?:Contractor|Vendor|Manufacturer|Sub[\s\-]*supplier|Place of|Date|PO No|Job No|Project|Client|Notification|RFI)/i.test(line)) continue;
-          if (/^(?:Please find|We request|Kindly|This is to|Dear Sir)/i.test(line)) continue;
-
-          const cleanName = line.replace(/^[\s\-•*▪►\d+.)([\]]+/, '').trim();
-          if (cleanName.toLowerCase().includes('confidential') || cleanName.toLowerCase().includes('page ')) continue;
-          if (this.isGarbageActivityText(cleanName)) continue;
-
-          // Only accept real decimal clauses (e.g. 3.9.5, 5.2.2) or subclauses (6.1(a)); never turn bare section indices "1", "2" into Clause 1 / Clause 2
-          const clauseM = line.match(/^(\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-z0-9]+\))?|\d{1,2}\s*\([a-z0-9]+\))/i);
-          const clause = clauseM ? clauseM[1].replace(/\s+/g, '') : `Scope-${activities.length + 1}`;
-          addRfiActivity(clause, cleanName, 'W');
-        }
-      }
-    }
-
-    if (activities.length > 0) result.activities = this.normalizeActivityList(activities);
+    if (activities.length > 0) result.activities = activities;
 
     // 11. Items extraction supporting multiple RFI styles:
     const months = /(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i;
@@ -1338,39 +852,33 @@ export class DocumentService {
   /**
    * Parse ITP document text to extract clauses, reference documents, and activities
    */
-  public parseITP(
-    text: string,
-    layoutPages?: Array<{ pageNumber: number; rows: Array<{ y: number; items: Array<{ x: number; str: string }> }> }>
-  ): any {
+  public parseITP(text: string): any {
     const result: any = { documentType: 'ITP' };
 
     // Clean hyphenated word wraps
     const cleanText = text.replace(/([A-Za-z0-9]+-)\s*[\r\n]+\s*([A-Za-z0-9]+)/g, '$1$2');
 
-    // ITP / Document Number (prefer full project ITP code like P30339B-30-99-52-4607 over partial numbers)
-    const adnocDoc = cleanText.match(/ADNOC\s+(?:Offshore|Onshore)\s+Document\s+No\.?\s*[:\s]*\s*([A-Za-z0-9\-_]+)/i) ||
-                     cleanText.match(/Contractor\s+Document\s+No\.?\s*[:\s]*\s*([A-Za-z0-9\-_]+)/i);
-    const fullProjectItpMatch = cleanText.match(/\b(P\d+[A-Z]?-\d+-\d+-\d+-\d+)\b/) ||
-                                cleanText.match(/\b(PNC105-[A-Za-z0-9\-]+)\b/i);
-    const genericItpMatch = cleanText.match(/ITP\s*NO[.:,\s]*\s*([A-Za-z0-9\-_ \/]+?)(?=\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
+    // ITP / Document Number
+    const adnocDoc = cleanText.match(/ADNOC\s+Offshore\s+Document\s+No\.?\s*[:\s]*\s*([^\r\n]+)/i) ||
+                     cleanText.match(/ADNOC\s+Onshore\s+Document\s+No\.?\s*[:\s]*\s*([^\r\n]+)/i) ||
+                     cleanText.match(/Contractor\s+Document\s+No\.?\s*[:\s]*\s*([^\r\n]+)/i) ||
+                     cleanText.match(/Document\s+No\.?\s*[:\s]*\s*([^\r\n]+)/i);
+    const itpMatch = cleanText.match(/(P\d+[A-Z]?-\d+-\d+-\d+-\d+)/) ||
+                     cleanText.match(/(PNC105-[A-Za-z0-9\-]+)/i) ||
+                     cleanText.match(/ITP\s*NO[.:,\s]*\s*([A-Za-z0-9\-_ \/]+?)(?=\s+REF|\s+REV|\s+VENDOR|,|\r|\n|$)/i);
 
-    if (fullProjectItpMatch) {
-      result.itpNumber = fullProjectItpMatch[1].trim();
-    } else if (adnocDoc && !/^TITLE$/i.test(adnocDoc[1])) {
-      result.itpNumber = adnocDoc[1].trim();
-    } else if (genericItpMatch) {
-      result.itpNumber = genericItpMatch[1].trim();
+    if (adnocDoc) {
+      result.itpNumber = adnocDoc[1].trim().split(/\s+/)[0];
+    } else if (itpMatch) {
+      result.itpNumber = (itpMatch[1] || itpMatch[2] || itpMatch[3]).trim();
     }
 
-    // Revision (avoid matching across newlines into CTA-VD transmittal IDs or matching "Review")
-    const revMatch = cleanText.match(/\bRevision[ \t]*[:][ \t]*([A-Za-z0-9]+)\b/i) ||
-                     cleanText.match(/\bRev\.?[ \t]*No\.?[ \t]*[:][ \t]*([A-Za-z0-9]+)\b/i) ||
-                     cleanText.match(/\bRev\.[ \t]*:[ \t]*([A-Za-z0-9]+)\b/i) ||
-                     cleanText.match(/\bRev[ \t]+([0-9]{1,2}|[A-Z])\b/);
-    if (revMatch) {
-      result.revision = revMatch[1].trim();
-      result.itpRevision = result.revision;
-    }
+    // Revision
+    const revMatch = cleanText.match(/\bRevision\s*[:\s]*([A-Za-z0-9]+)/i) ||
+                     cleanText.match(/\bRev\.?\s*[:\s]*([A-Za-z0-9]+)/i) ||
+                     cleanText.match(/\bRev\s+([A-Za-z0-9]+)\b/i) ||
+                     cleanText.match(/Revision[:\s]*(\d+|[A-Z])/i);
+    if (revMatch) result.revision = revMatch[1].trim();
 
     // Project Name / Subject
     const projMatch = cleanText.match(/(Lower\s*Zakum[\s\S]*?Project)/i) ||
@@ -1490,192 +998,31 @@ export class DocumentService {
       '19.13': { ref: 'Sundyne supplier documentation', record: 'Final inspection clearance report' },
     };
 
-    // Extract clause activities (supporting 2-4 level clauses: 3.1, 5.2.2, 6.1(a), 19.5, plus tabular rows)
-    const itpNormalizedText = cleanText.replace(/(\d+(?:\.\d+)*)\s*©/g, '$1 (c)');
+    // Extract clause activities (supporting subclauses and decimal notation: 4.1(a), 4.1, 19.5, 19.6, etc.)
     const clauses: any[] = [];
-    const isCommentNoise = (s: string) =>
-      /^(?:kindly\s+note|please\s+note|incorporated|same\s+is|and\s+(?:same|was|also)|have\s+already|not\s+applicable|as\s+per\s+ages|as\s+per\s+approved|one\s+(?:sample|per)\b|per\s+type\b|on\s+sample\b|specified\s+in\s+clause|page\s+\d+)/i.test(s.trim()) ||
-      s.trim().length < 4;
+    const clauseRegex = /(?:^|\n)\s*(\d{1,2}(?:[\.,]\d{1,2})?(?:\s*\([a-zA-Z0-9]+\))?)\s*[-:]?\s*([A-Za-z][^\n\r]{5,140})/gi;
+    let match;
+    while ((match = clauseRegex.exec(cleanText)) !== null) {
+      const clauseNum = match[1].replace(',', '.').replace(/\s+/g, '').trim();
+      let desc = match[2].trim().replace(/\s+/g, ' ');
+      desc = desc.replace(/\s+[WHR]\s+[WHR\s]+$/i, '').trim();
+      desc = desc.replace(/\(Vendor:.*|\(Sub-Vendor:.*|Vendor Location:.*|Meladoor.*|Sub Vendor Location:.*/gi, '').trim();
 
-    const pushItpClause = (rawClause: string, rawDesc: string, tpi = 'W') => {
-      const clauseNum = rawClause.replace(/©/g, '(c)').replace(',', '.').replace(/\s+/g, '').trim();
-      if (!clauseNum || /^\d{2}\.\d{4}$/.test(clauseNum)) return;
-      const desc = this.cleanActivityDescription(rawDesc);
-      if (!desc || isCommentNoise(desc) || this.isGarbageActivityText(desc, clauseNum)) return;
       const std = standardCriteriaMap[clauseNum];
       const criteriaStr = std ? `${std.ref}. Verifying record: ${std.record}` : `Conform to approved ITP & project specifications (Clause ${clauseNum})`;
+
       if (!clauses.some(c => c.clauseNumber === clauseNum)) {
         clauses.push({
           clauseNumber: clauseNum,
           activityDescription: desc,
-          activityName: desc,
           referenceDocument: std ? std.ref : '',
           verifyingRecord: std ? std.record : '',
           acceptanceCriteria: criteriaStr,
-          interventionTPIA: tpi,
+          interventionTPIA: 'W',
         });
-      }
-    };
-
-    // Pass 0 (Preferred for table-based ITP PDFs): Coordinate-aware column parsing from pdfjs layoutPages
-    if (layoutPages && layoutPages.length > 0) {
-      for (const page of layoutPages) {
-        const pageTopText = page.rows.slice(0, 12).map(r => r.items.map(i => i.str).join(' ')).join(' ');
-        if (/COMMENT\s+RESOLUTION\s+SHEET|ARCO\s+COMMENTS/i.test(pageTopText)) continue;
-
-        const headerRowIdx = page.rows.findIndex(r => {
-          const rowText = r.items.map(i => i.str).join(' ');
-          return /(?:Act\.?\s*No|Sl\.?\s*No|Clause\s*No)/i.test(rowText) &&
-                 /(?:Activity\s*Description|Inspection\s*Activity|Activity)/i.test(rowText);
-        });
-        if (headerRowIdx === -1) continue;
-
-        // Detect column boundaries across header row + adjacent multi-line header rows
-        const headerBand = page.rows.slice(Math.max(0, headerRowIdx - 2), Math.min(page.rows.length, headerRowIdx + 3));
-        const findColX = (pat: RegExp, fallback: number): number => {
-          for (const hr of headerBand) {
-            const it = hr.items.find(i => pat.test(i.str));
-            if (it) return it.x;
-          }
-          return fallback;
-        };
-
-        const descX = findColX(/(?:Activity\s*Description|Inspection\s*Activity|Activity)/i, 55);
-        const extX = findColX(/(?:Extent|Examina|Frequency)/i, 200);
-        const refX = findColX(/(?:Reference\s*Doc|Ref\.?\s*Doc)/i, 250);
-        const critX = findColX(/(?:Acceptance\s*Criteria|Criteria)/i, 360);
-        const verifX = findColX(/(?:Verifying|Verify|Record)/i, 460);
-        const tpiZoneStart = findColX(/(?:Sub\s*Vendor|Quality\s*Intervention|TPIA|KSB|Vendor|Witness)/i, 520);
-        const tpiaColX = findColX(/TPIA/i, -1);
-
-        const rawDataRows = page.rows.slice(headerRowIdx + 1).filter(r => {
-          const txt = r.items.map(i => i.str).join(' ').trim();
-          if (!txt) return false;
-          if (/^(?:Page\s+\d+\s+of|Security\s+Code|ADNOC\s+Classification|Notification\s+Period|where\s+3\.2|certification|Onshore|required\))/i.test(txt)) return false;
-          if (/^(?:Extent\s+of|Reference\s+Document|Verifying|Document|Remarks)$/i.test(txt)) return false;
-          return true;
-        });
-
-        const clauseRe = /^(\d{1,2}(?:\.\d{1,3}){1,3}(?:\s*\([a-zA-Z0-9]+\))?)$/;
-        const anchors: Array<{ idx: number; y: number; clauseNumber: string }> = [];
-        for (let ri = 0; ri < rawDataRows.length; ri++) {
-          const firstItem = rawDataRows[ri].items.find(it => it.x < descX - 4);
-          if (!firstItem) continue;
-          const normC = firstItem.str.replace(/©/g, '(c)').replace(/\s+/g, '');
-          if (clauseRe.test(normC)) {
-            anchors.push({ idx: ri, y: rawDataRows[ri].y, clauseNumber: normC });
-          }
-        }
-        if (anchors.length === 0) continue;
-
-        for (let ai = 0; ai < anchors.length; ai++) {
-          const anchor = anchors[ai];
-          const prevAnchorY = ai > 0 ? anchors[ai - 1].y : page.rows[headerRowIdx].y;
-          const nextAnchorY = ai + 1 < anchors.length ? anchors[ai + 1].y : -9999;
-          const bandTopY = ai > 0 ? (prevAnchorY + anchor.y) / 2 : anchor.y + 22;
-          const bandBottomY = ai + 1 < anchors.length ? (anchor.y + nextAnchorY) / 2 : anchor.y - 32;
-
-          const bandRows = rawDataRows.filter(r => r.y <= bandTopY && r.y >= bandBottomY);
-          const descParts: string[] = [];
-          const refParts: string[] = [];
-          const critParts: string[] = [];
-          const verifParts: string[] = [];
-          const tpiCandidates: Array<{ x: number; code: string }> = [];
-
-          for (const br of bandRows) {
-            const leftClause = br.items.find(it => it.x < descX - 4 && /^\d{1,2}$/.test(it.str));
-            if (leftClause) continue; // skip section header row
-            for (const it of br.items) {
-              const s = it.str.replace(/\s+/g, ' ').trim();
-              if (!s) continue;
-              if (it.x >= descX - 5 && it.x < extX - 15) {
-                descParts.push(s);
-              } else if (it.x >= refX - 10 && it.x < critX - 5) {
-                refParts.push(s);
-              } else if (it.x >= critX - 5 && it.x < verifX - 15) {
-                critParts.push(s);
-              } else if (it.x >= verifX - 15 && it.x < tpiZoneStart - 15) {
-                verifParts.push(s);
-              } else if (it.x >= tpiZoneStart - 15) {
-                const tokM = s.match(/^(H|RW|WR|W10%|W|R|M|A)$/i);
-                if (tokM) tpiCandidates.push({ x: it.x, code: tokM[1].toUpperCase() === 'WR' ? 'RW' : tokM[1].toUpperCase() });
-              }
-            }
-          }
-
-          let desc = descParts.join(' ').replace(/\s+/g, ' ').trim();
-          desc = desc.replace(/\(c\)/gi, '(c)').trim();
-          if (!desc || desc.length < 3 || isCommentNoise(desc) || this.isGarbageActivityText(desc, anchor.clauseNumber)) continue;
-
-          let chosenTpi = 'W';
-          if (tpiaColX > 0) {
-            const tpiaHit = tpiCandidates.find(c => Math.abs(c.x - tpiaColX) <= 30);
-            if (tpiaHit) chosenTpi = tpiaHit.code;
-            else if (tpiCandidates.length > 0) chosenTpi = tpiCandidates[tpiCandidates.length - 1].code;
-          } else if (tpiCandidates.length > 0) {
-            chosenTpi = tpiCandidates[tpiCandidates.length - 1].code;
-          }
-
-          const refDoc = refParts.join(' ').replace(/\s+/g, ' ').trim();
-          const critText = critParts.join(' ').replace(/\s+/g, ' ').trim();
-          const verifText = verifParts.join(' ').replace(/\s+/g, ' ').trim();
-          const std = standardCriteriaMap[anchor.clauseNumber];
-          const fullCriteria = [critText || refDoc || std?.ref, verifText ? `Verifying record: ${verifText}` : (std?.record ? `Verifying record: ${std.record}` : '')]
-            .filter(Boolean)
-            .join('. ') || `Conform to approved ITP & project specifications (Clause ${anchor.clauseNumber})`;
-
-          if (!clauses.some(c => c.clauseNumber === anchor.clauseNumber)) {
-            clauses.push({
-              clauseNumber: anchor.clauseNumber,
-              activityDescription: desc,
-              activityName: desc,
-              referenceDocument: refDoc || std?.ref || '',
-              verifyingRecord: verifText || std?.record || '',
-              acceptanceCriteria: fullCriteria,
-              interventionTPIA: chosenTpi,
-            });
-          }
-        }
       }
     }
-
-    // Fallback when coordinate layout did not yield clauses: Pass 1 & Pass 2 text regexes
-    if (clauses.length === 0) {
-      // Pass 1: Standard inline "5.2.2 - Activity Description" or "19.5 Visual & Dimensional..."
-      const clauseRegex = /(?:^|\n)\s*(\d{1,2}(?:[\.,]\d{1,2}){1,3}(?:\s*\([a-zA-Z0-9]+\))?|\d{1,2}\s*\([a-zA-Z0-9]+\))\s*[-–:]?\s*([A-Za-z][^\n\r]{4,160})/gi;
-      let match;
-      while ((match = clauseRegex.exec(itpNormalizedText)) !== null) {
-        pushItpClause(match[1], match[2], 'W');
-      }
-
-      // Pass 2: Tabular ITP rows where clause appears with percentage / intervention marker (e.g. "3.1 100% W" or "6.1(a) 100% H W R")
-      const itpLines = itpNormalizedText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      for (let i = 0; i < itpLines.length; i++) {
-        const m = itpLines[i].match(/^(\d{1,2}(?:\.\d{1,2}){1,3}(?:\s*\([a-z0-9]+\))?)\s+(?:\d{1,3}%\s*)?([HWRM])(?:\s+[HWRM\-\/NA]+)*$/i);
-        if (m) {
-          const cNum = m[1].replace(/\s+/g, '');
-          if (clauses.some(c => c.clauseNumber === cNum)) continue;
-          const descParts: string[] = [];
-          for (let j = i + 1; j < Math.min(i + 6, itpLines.length); j++) {
-            const nxt = itpLines[j];
-            if (/^(\d{1,2}(?:\.\d{1,2}){1,3}|Page\s+\d+\s+of)/i.test(nxt)) break;
-            if (/^(?:[HWRM]\s+){2,}/i.test(nxt)) break;
-            if (nxt.length >= 4 && !/^\d{1,3}%$/.test(nxt)) {
-              descParts.push(nxt);
-              if (descParts.join(' ').length >= 80) break;
-            }
-          }
-          if (descParts.length > 0) {
-            pushItpClause(cNum, descParts.join(' ').slice(0, 150), m[2].toUpperCase());
-          }
-        }
-      }
-    }
-
     result.clauses = clauses;
-    if (clauses.length > 0) {
-      result.activities = this.normalizeActivityList(clauses.map(c => ({ ...c, isMandatoryInRFI: false })));
-    }
 
     return result;
   }
@@ -2014,132 +1361,9 @@ export class DocumentService {
       ? fromTables.standardItems
       : fromText.standardItems;
 
-    let parsedOfferItems: any[] = bestAnnexure.length > 0
+    const parsedOfferItems: any[] = bestAnnexure.length > 0
       ? bestAnnexure
       : bestStandard;
-
-    // Fallback: if a Hydraulic Test Report or Test Dossier was uploaded as Offer List (or has no Offer table rows),
-    // synthesize offered spool/component items directly from the Hydraulic Test Reports.
-    if (parsedOfferItems.length === 0 && /HYDRAULIC\s*TEST\s*REPORT|RADIOGRAPHIC\s*EXAMINATION\s*REPORT/i.test(cleanText)) {
-      const ev = this.parseTestEvidenceText(cleanText);
-      if (ev.customerName && !result.customerName) result.customerName = ev.customerName;
-      if (ev.projectNumber && !result.projectName) result.projectName = ev.projectNumber;
-      const seenOfferTags = new Set<string>();
-      (ev.testReports || []).forEach((tr: any, idx: number) => {
-        const desc = String(tr?.itemDescription || '').trim();
-        if (!desc) return;
-        const slStr = String(idx + 1);
-        const drg = String(tr?.drawingNo || ev.drawingNumber || '').trim();
-        const tag = String(tr?.tagNumber || tr?.reportNumber || `PART-${slStr}`).trim();
-        const uniqueTag = seenOfferTags.has(tag.toLowerCase()) ? `${tag} - ${desc.replace(/^Steam Piping\s*-\s*/i, '')}` : tag;
-        seenOfferTags.add(uniqueTag.toLowerCase());
-        parsedOfferItems.push({
-          poItemNo: `'${slStr}`,
-          jobNo: String(tr?.projectNo || ev.projectNumber || '').trim(),
-          areaLocation: drg,
-          tagNumber: uniqueTag,
-          serialNumber: String(tr?.reportNumber ? `Report ${tr.reportNumber}` : '').trim(),
-          itemName: drg ? `${desc} (${drg})` : desc,
-          sizeInch: '',
-          rating: tr?.testPressure ? `${tr.testPressure} ${tr.pressureUnit || 'BAR G'}`.trim() : '',
-          valveSeries: desc,
-          bodyMaterial: String(tr?.materialGrade || '').trim(),
-          orderedQty: 1,
-          presentedQty: 1,
-          acceptedThisVisit: 1,
-          acceptedToDate: 1,
-        });
-      });
-      if (parsedOfferItems.length > 0) {
-        result.allOfferItemsAsPrimary = true;
-      }
-    }
-
-    return this.matchOfferListData(result, parsedOfferItems, cleanText, existingItems, existingActivities);
-  }
-
-  /**
-   * Normalize AI-extracted Offer List (e.g. from scanned PDFs) through the same matching pipeline.
-   */
-  public parseOfferListFromAi(aiOffer: any, existingItems: any[] = [], existingActivities: any[] = []): any {
-    const result: any = {
-      documentType: 'OFFER_LIST',
-      offerReference: aiOffer?.offerReference || '',
-      customerName: aiOffer?.customerName || '',
-      poNumber: aiOffer?.poNumber || '',
-      projectName: aiOffer?.projectName || '',
-      supplierName: aiOffer?.supplierName || '',
-      matchedItemIds: [] as string[],
-      matchedItems: [] as any[],
-      omittedItemIds: [] as string[],
-      omittedItems: [] as any[],
-      newItems: [] as any[],
-      matchedActivityIds: [] as string[],
-      matchedActivities: [] as any[],
-      omittedActivityIds: [] as string[],
-      omittedActivities: [] as any[],
-      newActivities: [] as any[],
-      offeredTags: [] as string[],
-      offeredClauses: [] as string[],
-      rfiHasNoDetails: false,
-      allOfferItemsAsPrimary: false,
-      summary: '',
-    };
-
-    const seenTags = new Set<string>();
-    const rawItems = Array.isArray(aiOffer?.items) ? aiOffer.items : [];
-    const parsedOfferItems: any[] = [];
-    rawItems.forEach((raw: any, idx: number) => {
-      const slStr = String(raw?.poItemNo || idx + 1).replace(/^['"`]/, '').trim() || `${idx + 1}`;
-      const baseTag = String(raw?.tagNumber || raw?.tagNo || raw?.serialNumber || raw?.itemName || `PART-${slStr}`).trim();
-      if (!baseTag) return;
-      const groupName = String(raw?.areaLocation || '').trim();
-      let uniqueTag = baseTag;
-      if (seenTags.has(uniqueTag.toLowerCase())) {
-        uniqueTag = groupName ? `${baseTag} (${groupName})` : `${baseTag}-${slStr}`;
-      }
-      seenTags.add(uniqueTag.toLowerCase());
-
-      const qty = Math.max(1, parseInt(String(raw?.quantity ?? raw?.presentedQty ?? 1).replace(/[^0-9]/g, ''), 10) || 1);
-      parsedOfferItems.push({
-        poItemNo: `'${slStr}`,
-        jobNo: String(raw?.jobNo || groupName || aiOffer?.projectNumber || '').trim(),
-        areaLocation: groupName,
-        tagNumber: uniqueTag,
-        serialNumber: String(raw?.serialNumber || raw?.tagNumber || baseTag).trim(),
-        itemName: String(raw?.itemName || raw?.description || baseTag).trim(),
-        sizeInch: String(raw?.sizeInch || '').trim(),
-        rating: String(raw?.rating || '').trim(),
-        valveSeries: groupName,
-        bodyMaterial: String(raw?.bodyMaterial || '').trim(),
-        orderedQty: qty,
-        presentedQty: qty,
-        acceptedThisVisit: qty,
-        acceptedToDate: qty,
-      });
-    });
-
-    const clauseText = Array.isArray(aiOffer?.clauses) ? aiOffer.clauses.join(' ') : '';
-    const syntheticText = [
-      aiOffer?.offerReference,
-      aiOffer?.customerName,
-      aiOffer?.poNumber,
-      aiOffer?.projectName,
-      clauseText,
-      parsedOfferItems.map(i => `${i.tagNumber} ${i.itemName} ${i.bodyMaterial}`).join('\n'),
-    ].filter(Boolean).join('\n');
-
-    return this.matchOfferListData(result, parsedOfferItems, syntheticText, existingItems, existingActivities);
-  }
-
-  private matchOfferListData(
-    result: any,
-    parsedOfferItems: any[],
-    cleanText: string,
-    existingItems: any[] = [],
-    existingActivities: any[] = []
-  ): any {
-    const norm = (s: any) => String(s || '').toLowerCase().replace(/[\s\-_()]/g, '');
 
     // 3. Determine if RFI has NO material details
     const isGenericPlaceholder = (item: any) => {
@@ -2181,6 +1405,7 @@ export class DocumentService {
       for (const item of existingItems) {
         let isOffered = false;
 
+        // Check drawing reference or tag match
         if (item.tagNumber) {
           const itemTagNorm = norm(item.tagNumber);
           if (parsedOfferItems.some(poi => norm(poi.tagNumber) === itemTagNorm)) {
@@ -2190,12 +1415,14 @@ export class DocumentService {
           }
         }
 
+        // Check serial number match
         if (!isOffered && item.serialNumber && item.serialNumber.length >= 4) {
           if (cleanText.toLowerCase().includes(item.serialNumber.toLowerCase())) {
             isOffered = true;
           }
         }
 
+        // Check PO item number match
         if (!isOffered && item.poItemNo) {
           const cleanPo = String(item.poItemNo || '').replace(/['"`]/g, '').trim();
           if (cleanPo && parsedOfferItems.some(poi => String(poi.poItemNo || '').replace(/['"`]/g, '').trim() === cleanPo)) {
@@ -2217,6 +1444,7 @@ export class DocumentService {
       result.matchedItemIds = Array.from(matchedItemIds);
       result.omittedItemIds = result.omittedItems.map((i: any) => i.id);
 
+      // Any offer items not present in RFI
       for (const poi of parsedOfferItems) {
         if (!existingItems.some((ei: any) => norm(ei.tagNumber) === norm(poi.tagNumber))) {
           result.newItems.push(poi);
@@ -2225,6 +1453,7 @@ export class DocumentService {
     }
 
     // 5. Match Activities from Offer comments / inspection notes
+    // e.g. "2.16 Visual & Dimension (SEAT RING & BALL)", "2.17 PMI (SEAT RING & BALL)"
     const matchedActIds = new Set<string>();
 
     for (const act of existingActivities || []) {
@@ -2232,18 +1461,21 @@ export class DocumentService {
       const actNameLower = String(act?.activityName || '').toLowerCase();
       const clauseNorm = String(act?.clauseNumber || '').toLowerCase().replace(',', '.');
 
+      // Check comments matching Visual & Dimension
       if (actNameLower.includes('visual') || actNameLower.includes('dimension') || clauseNorm === '19.5' || clauseNorm === '19.9') {
         if (cleanText.toLowerCase().includes('visual') || cleanText.toLowerCase().includes('dimension')) {
           isOffered = true;
         }
       }
 
+      // Check comments matching PMI
       if (actNameLower.includes('pmi') || actNameLower.includes('positive material') || clauseNorm === '19.6' || clauseNorm === '19.61') {
         if (cleanText.toLowerCase().includes('pmi') || cleanText.toLowerCase().includes('positive material')) {
           isOffered = true;
         }
       }
 
+      // Check generic clause mentions
       if (!isOffered && clauseNorm) {
         if (cleanText.includes(clauseNorm)) {
           isOffered = true;
@@ -2269,231 +1501,5 @@ export class DocumentService {
     }
 
     return result;
-  }
-
-  /**
-   * Deterministic parser for text-based Hydrostatic, NDE (LPI/RT/PMI), and Calibration Test Reports.
-   * Used when GEMINI_API_KEY is absent or as a structured baseline alongside AI extraction.
-   */
-  public parseTestEvidenceText(rawText: string): any {
-    const text = String(rawText || '').replace(/\r/g, '');
-
-    // Split multi-page Hydraulic / NDE reports cleanly: prefer "CS & QA Format No:" page header when repeated, else report title
-    const reportBlocks: string[] = (() => {
-      const formatHeaderRe = /CS\s*&\s*QA\s*Format\s*No:/gi;
-      const fmtMatches: number[] = [];
-      let m: RegExpExecArray | null;
-      while ((m = formatHeaderRe.exec(text)) !== null) {
-        fmtMatches.push(m.index);
-      }
-      const indices: number[] = fmtMatches.length >= 2 ? fmtMatches : [];
-      if (indices.length === 0) {
-        const splitRe = /HYDRAULIC\s*TEST\s*REPORT|RADIOGRAPHIC\s*EXAMINATION\s*REPORT/gi;
-        while ((m = splitRe.exec(text)) !== null) {
-          if (indices.length === 0 || m.index - indices[indices.length - 1] > 350) {
-            indices.push(m.index);
-          }
-        }
-      }
-      if (indices.length <= 1) return [text];
-      const blocks: string[] = [];
-      for (let i = 0; i < indices.length; i++) {
-        const end = i + 1 < indices.length ? indices[i + 1] : text.length;
-        const slice = text.slice(indices[i], end).trim();
-        if (slice.length > 40) blocks.push(slice);
-      }
-      return blocks.length > 0 ? blocks : [text];
-    })();
-
-    const projectMatch = text.match(/(?:TTL\s*Contract\s*Number|Project\s*(?:No\.?|Number)?|Proj\.?)[ \t]*[:\-]?[ \t]*([A-Z]{1,4}-?\d{3,6})/i) ||
-      text.match(/\b(C-\d{4})\b/);
-    const clauseMatch = text.match(/(?:ITP|QAP)[ \t]*(?:Clause|Sl\.?[ \t]*No\.?)?[ \t]*[:\-]?[ \t]*(\d+(?:\.\d+)+)/i) ||
-      text.match(/QAP[ \t]*[:\-]?[ \t]*([A-Z0-9\/\-]{6,})/i);
-    const drawingMatch = text.match(/(?:Drawing|Drg|Dwg)\.?(?:[ \t]*Number|[ \t]*No\.?)?[ \t]*[:\-][ \t]*([A-Z0-9][A-Z0-9\-\/]+(?:[ \t]+R\d+|[ \t]*Rev\.?[ \t]*[A-Z0-9]+)?)/i);
-    const stdMatchGlobal = text.match(/(?:Testing[ \t]*(?:Standard|Procedure)|Procedure[ \t]*No\.?|Ref\.?[ \t]*Code\/Std\.?)[ \t]*[:\-][ \t]*([A-Z0-9\/\-\.][A-Za-z0-9\/\-\. ]{2,40}?(?:R\d+|Rev\.?[ \t]*\d+|Art\.?[ \t]*\d+)?)(?:\r|\n|$)/i);
-    const extractTag = (src: string): string => {
-      const mTurbine = src.match(/Turbine[ \t]*Tag[ \t]*[:\-][ \t]*([^\r\n]{4,60})/i);
-      if (mTurbine) return mTurbine[1].trim();
-      const mEquip = src.match(/(?:Equipment[ \t]*Tag|Tag[ \t]*No\.?)[ \t]*[:\-][ \t]*([^\r\n]{4,60})/i);
-      if (mEquip && !/^&[ \t]*ITP|^No\.?$/i.test(mEquip[1].trim())) return mEquip[1].trim();
-      return '';
-    };
-    const globalTag = extractTag(text);
-
-    const extractGaugeAndDue = (block: string): { gauges: string[]; dueDate: string } => {
-      const gauges: string[] = [];
-      const bLines = block.split('\n').map(l => l.trim()).filter(Boolean);
-      const inlineG = block.match(/(?:Pressure[ \t]*Gauge[ \t]*(?:Number|No\.?|ID|Serial(?:[ \t]*No\.?)?)?|Gauge[ \t]*(?:Number|No\.?|ID))[ \t]*[:\-][ \t]*([^\r\n]+)/i);
-      if (inlineG && inlineG[1].trim() && !/^(calibration|due|date|testing|standard|13\)|q\.a)/i.test(inlineG[1].trim())) {
-        inlineG[1].split(',').map(s => s.trim()).filter(s => s && /\d/.test(s)).forEach(s => {
-          if (!gauges.includes(s)) gauges.push(s);
-        });
-      }
-      if (gauges.length === 0) {
-        const lblIdx = bLines.findIndex(l => /Pressure[ \t]*Gauge[ \t]*Number/i.test(l));
-        if (lblIdx !== -1) {
-          for (let k = lblIdx + 1; k < Math.min(bLines.length, lblIdx + 8); k++) {
-            const cand = bLines[k];
-            if (/^\d{2}-\d{2}-\d{4}$/.test(cand) || /^SBC\/|^ASME|^Hydraulic/i.test(cand)) continue;
-            const toks = cand.split(/[,;\s]+/).map(s => s.trim()).filter(s => /^(?:KPG[A-Z0-9]{4,}|[A-Z]-\d{3,6}-\d{3,6}|\d+-\d{3,6}-\d{3,6})$/i.test(s));
-            toks.forEach(s => { if (!gauges.includes(s)) gauges.push(s); });
-          }
-        }
-      }
-
-      let dueDate = '';
-      const inlineDue = block.match(/(?:Pr\.?[ \t]*Gauge[ \t]*Cal(?:ibration)?[ \t]*Due[ \t]*Date|Cal(?:ibration)?[ \t]*Due(?:[ \t]*Date)?|Valid[ \t]*Upto)[ \t]*[:\-][ \t]*(\d{2,4}[-\/.]\d{1,2}[-\/.]\d{2,4})/i);
-      if (inlineDue) {
-        dueDate = inlineDue[1].trim();
-      } else {
-        const dIdx = bLines.findIndex(l => /Calibration[ \t]*Due[ \t]*Date/i.test(l));
-        if (dIdx !== -1) {
-          for (let k = dIdx + 1; k < Math.min(bLines.length, dIdx + 6); k++) {
-            const dm = bLines[k].match(/^(\d{2}-\d{2}-\d{4})$/);
-            if (dm) { dueDate = dm[1]; break; }
-          }
-        }
-      }
-      return { gauges, dueDate };
-    };
-
-    const extractReportNo = (block: string, idx: number): string => {
-      const m1 = block.match(/(?:Test|Inspection|Hydro(?:static)?|NDE)?[ \t]*Report[ \t]*(?:No\.?|Number|#)[ \t]*[:\-][ \t]*([A-Z0-9][A-Z0-9\/\-\.]{1,32})/i);
-      if (m1 && !/^(customer|date|ttl|na|qad)$/i.test(m1[1].trim()) && /\d/.test(m1[1])) {
-        return m1[1].trim();
-      }
-      const bLines = block.split('\n').map(l => l.trim()).filter(Boolean);
-      const rIdx = bLines.findIndex(l => /^Report[ \t]*(?:No\.?|Number)[ \t]*:/i.test(l));
-      if (rIdx !== -1) {
-        for (let k = rIdx + 1; k < Math.min(bLines.length, rIdx + 15); k++) {
-          const dtNum = bLines[k].match(/\d{2}-\d{2}-\d{4}[\s\t]+(\d{3,6})\b/);
-          if (dtNum) return dtNum[1];
-          if (/^\d{3,6}$/.test(bLines[k])) return bLines[k];
-        }
-      }
-      return `Report-${idx + 1}`;
-    };
-
-    const testReports: any[] = [];
-    const instrumentMap = new Map<string, { instrumentName: string; serialNumber: string; certificateNo: string; calibratedDate: string; expiryDate: string }>();
-
-    reportBlocks.forEach((block, idx) => {
-      const bLines = block.split('\n').map(l => l.trim()).filter(Boolean);
-      const blockType = /hydraulic|hydro\b/i.test(block) ? 'Hydrostatic Test'
-        : /radiograph|\brt\b/i.test(block) ? 'RT'
-        : /lpi|liquid[ \t]*penetrant|dpt/i.test(block) ? 'LPI'
-        : /\bpmi\b|positive[ \t]*material/i.test(block) ? 'PMI'
-        : 'Inspection Test';
-
-      const reportNo = extractReportNo(block, idx);
-
-      // Item description (same-line only first, then Spool/Job Description fallback)
-      let itemDesc = '';
-      const inlineDesc = block.match(/Item[ \t]*Description[ \t]*[:\-][ \t]*([^\r\n]+)/i);
-      if (inlineDesc && inlineDesc[1].trim() && !/^(PO[ \t]*Number|Drawing|NA|Witnessed)$/i.test(inlineDesc[1].trim())) {
-        itemDesc = inlineDesc[1].trim();
-      }
-      if (!itemDesc) {
-        const spoolLine = bLines.find(l => /^(?:Steam|Oil|Condensate|Gland|Drain|Lube)?[ \t]*(?:Piping[ \t]*-[ \t]*)?(?:Steam|Oil)[ \t]*Spool[^\n]*/i.test(l));
-        if (spoolLine) itemDesc = spoolLine;
-      }
-      if (!itemDesc) {
-        const jobDesc = block.match(/Job[ \t]*Description[ \t]*[:\-][ \t]*([^\r\n]+)/i);
-        if (jobDesc) itemDesc = jobDesc[1].trim();
-      }
-
-      // Pressure: same-line first, then look ahead after Test Pressure label
-      let testPressure: number | null = null;
-      let pressureUnit = '';
-      const pSpec = block.match(/Test[ \t]*Pressure[ \t]*(?:Actual|Specified)[ \t]*[:\-][ \t]*(\d+(?:\.\d+)?)[ \t]*(BAR[ \t]*G|kg\/cm[²2]?|kgf\/cm[²2]?|bar|psi|MPa)/i);
-      if (pSpec) {
-        testPressure = parseFloat(pSpec[1]);
-        pressureUnit = pSpec[2].trim();
-      } else {
-        const pAny = block.match(/(\d+(?:\.\d+)?)[ \t]*(BAR[ \t]*G|kg\/cm[²2]?|kgf\/cm[²2]?|bar|psi|MPa)\b/i);
-        if (pAny) {
-          testPressure = parseFloat(pAny[1]);
-          pressureUnit = pAny[2].trim();
-        }
-      }
-
-      // Holding time
-      let holdingTimeMin: number | null = null;
-      const holdInline = block.match(/Hold(?:ing)?[ \t]*Time[ \t]*(?:Actual|specified)?[ \t]*[:\-][ \t]*(\d+(?:\.\d+)?)[ \t]*(min(?:ute)?s?|hrs?|hours?)/i) ||
-        block.match(/(\d+)[ \t]*Minutes\b/i);
-      if (holdInline) {
-        const val = parseFloat(holdInline[1]);
-        holdingTimeMin = holdInline[2] && /hr|hour/i.test(holdInline[2]) ? Math.round(val * 60) : Math.round(val);
-      }
-
-      // Testing standard per block
-      let blockStd = '';
-      const stdInline = block.match(/(?:Testing[ \t]*Standard|Ref\.?[ \t]*Code\/Std\.?)[ \t]*[:\-][ \t]*([^\r\n]+)/i);
-      if (stdInline && stdInline[1].trim() && !/^(13\)|q\.a|hydraulic)/i.test(stdInline[1].trim())) {
-        blockStd = stdInline[1].trim();
-      } else {
-        const stdLine = bLines.find(l => /^(?:SBC\/SOP\/[A-Z0-9 ]+|ASME[ \t]+Sec[^\n]+)$/i.test(l));
-        if (stdLine) blockStd = stdLine;
-      }
-
-      const bDrg = block.match(/Drawing[ \t]*Number[ \t]*[:\-][ \t]*([A-Z0-9\-\/]+(?:[ \t]+R\d+)?)/i)?.[1]?.trim() || drawingMatch?.[1]?.trim() || '';
-      const bProj = block.match(/(?:TTL[ \t]*Contract[ \t]*Number|Project[ \t]*(?:No\.?|Number)?)[ \t]*[:\-]?[ \t]*([A-Z]{1,4}-?\d{3,6})/i)?.[1]?.trim() || projectMatch?.[1] || '';
-      const bTag = extractTag(block) || globalTag;
-      const bMat = block.match(/Material[ \t]*[:\-][ \t]*([^\r\n]{4,120})/i)?.[1]?.trim() || '';
-      const bDate = block.match(/(?:Test[ \t]*Date|Exam\.?[ \t]*Date)[ \t]*[:\-][ \t]*(\d{2}[-\/]\d{2}[-\/]\d{4})/i)?.[1] ||
-        block.match(/Report[ \t]*Number[ \t]*[:\-][ \t]*[A-Z0-9\/\-\.]+[ \t]+(\d{2}[-\/]\d{2}[-\/]\d{4})/i)?.[1] ||
-        bLines.find(l => /\d{2}-\d{2}-\d{4}[\s\t]+\d{3,6}\b/.test(l))?.match(/(\d{2}-\d{2}-\d{4})/)?.[1] || '';
-
-      const { gauges, dueDate } = extractGaugeAndDue(block);
-      for (const sn of gauges) {
-        if (!instrumentMap.has(sn.toLowerCase())) {
-          instrumentMap.set(sn.toLowerCase(), {
-            instrumentName: 'Pressure Gauge',
-            serialNumber: sn,
-            certificateNo: reportNo ? `Ref Report ${reportNo}` : '',
-            calibratedDate: '',
-            expiryDate: dueDate,
-          });
-        }
-      }
-
-      testReports.push({
-        reportNumber: reportNo,
-        testType: blockType,
-        itemDescription: itemDesc,
-        projectNo: bProj,
-        tagNumber: bTag,
-        drawingNo: bDrg,
-        testMedium: block.match(/(?:Test\s*Medium|Medium|Fluid)\s*[:\-]\s*(Water|DM\s*Water|Air|Nitrogen|Oil|N2)/i)?.[1] || (/hydro/i.test(blockType) ? 'Water' : ''),
-        testPressure,
-        pressureUnit,
-        holdingTimeMin,
-        leakageObserved: /no\s*visible\s*leakage/i.test(block) ? 'No visible leakage and pressure drop observed' : '',
-        status: 'ACCEPTABLE',
-        testDate: bDate,
-        testingStandard: blockStd || stdMatchGlobal?.[1]?.trim() || '',
-        gaugeSerialNumber: gauges.join(', '),
-        gaugeCalDueDate: dueDate,
-        materialGrade: /REFER\s*TEST/i.test(bMat) ? '' : bMat,
-        heatNumber: '',
-        remarks: '',
-      });
-    });
-
-    const instruments = Array.from(instrumentMap.values());
-    const firstValidClause = text.match(/(\d+\.\d+\.\d+)/)?.[1] || clauseMatch?.[1] || '';
-    const custMatch = text.match(/Customer\s*[:\-]\s*\r?\n?\s*([^\r\n]+(?:\r?\n\([^\r\n]+\)[^\r\n]*)?)/i);
-
-    return {
-      itpClause: /^\d+(?:\.\d+)+$/.test(firstValidClause) ? firstValidClause : '',
-      projectNumber: projectMatch?.[1] || '',
-      customerName: custMatch ? custMatch[1].replace(/\s+/g, ' ').trim() : '',
-      turbineTag: globalTag,
-      drawingNumber: drawingMatch?.[1]?.trim() || '',
-      testingStandard: testReports[0]?.testingStandard || stdMatchGlobal?.[1]?.trim() || '',
-      summaryNotes: `Extracted ${testReports.length} test record(s) from embedded document text.`,
-      testReports,
-      instruments,
-    };
   }
 }
