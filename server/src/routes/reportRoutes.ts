@@ -259,29 +259,17 @@ router.post('/templates/upload', upload.single('file'), async (req, res) => {
     const formatType = (rawType === 'FR' ? 'FR' : rawType === 'TS' ? 'TS' : 'IR') as 'IR' | 'FR' | 'TS';
     let finalFileName = req.file.originalname;
 
-    // If file is uploaded as .doc, check if it's already an OpenXML file (starts with PK) or binary .doc
+    // If file is uploaded as .doc, auto-convert OpenXML-in-.doc or legacy binary .doc -> .docx (Word COM on Windows, LibreOffice on Linux)
     if (req.file.originalname.toLowerCase().endsWith('.doc')) {
-      const buffer = fs.readFileSync(req.file.path);
       const docxPath = req.file.path.replace(/\.doc$/i, '.docx');
-      if (buffer.length > 4 && buffer[0] === 0x50 && buffer[1] === 0x4b) {
-        fs.copyFileSync(req.file.path, docxPath);
-        finalFileName = path.basename(docxPath);
-        await reportService.updateTemplateCategory(finalFileName, formatType);
+      const converted = await reportService.convertDocToDocx(req.file.path, docxPath);
+      if (converted && fs.existsSync(converted)) {
+        finalFileName = path.basename(converted);
       } else {
-        // Binary .doc: convert using Word COM via powershell if on windows
-        try {
-          const psScript = path.resolve(__dirname, '../../../convert_doc.ps1');
-          if (fs.existsSync(psScript) && process.platform === 'win32') {
-            const { execSync } = require('child_process');
-            execSync(`powershell -ExecutionPolicy Bypass -File "${psScript}" -InputPath "${req.file.path}" -OutputPath "${docxPath}"`, { timeout: 30000 });
-            if (fs.existsSync(docxPath)) {
-              finalFileName = path.basename(docxPath);
-              await reportService.updateTemplateCategory(finalFileName, formatType);
-            }
-          }
-        } catch (convErr) {
-          console.warn('Could not auto-convert .doc to .docx:', convErr);
-        }
+        try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
+        return res.status(400).json({
+          error: `Legacy .doc file "${req.file.originalname}" could not be converted to .docx on this server. Please save it as ".docx" in Microsoft Word and upload again (or select the built-in Wood P5-DBN Official IR Format).`,
+        });
       }
     }
 

@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import fs from 'fs';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import { XMLValidator } from 'fast-xml-parser';
 import prisma from '../db/prisma';
 import { buildCleanPhotoCaption } from './aiService';
@@ -217,9 +218,103 @@ export class ReportService {
     return combinedLogs.slice(0, limit);
   }
 
+  private selectFallbackTemplateName(requestedName: string, inspection?: any): string {
+    const combined = `${requestedName || ''} ${inspection?.selectedTemplate || ''} ${inspection?.reportNumber || ''}`.toLowerCase();
+    const isFR = /\b(fr|fir)\b|flash/.test(combined) || String(requestedName || '').toLowerCase().includes('fr');
+    if (isFR) return 'NPCC-ADNOC-Flash-Report-Template.docx';
+
+    if (/p5[\s._-]*dbn|po\.?\s*608200|ab[\s._-]*013|tbwes|triveni|habshan|ir[\s._-]*p5/.test(combined)) {
+      if (fs.existsSync(path.join(TEMPLATES_DIR, 'P5-DBN-IR-Format.docx'))) {
+        return 'P5-DBN-IR-Format.docx';
+      }
+      if (fs.existsSync(path.join(TEMPLATES_DIR, '( UPDATED ) P5-DBN-Vendor PO #- Vendor Name-IR-XXXX. (1).docx'))) {
+        return '( UPDATED ) P5-DBN-Vendor PO #- Vendor Name-IR-XXXX. (1).docx';
+      }
+    }
+    return 'master-template.docx';
+  }
+
+  private async isValidOpenXmlDocx(filePath: string): Promise<boolean> {
+    try {
+      if (!fs.existsSync(filePath)) return false;
+      const buf = fs.readFileSync(filePath);
+      if (buf.length < 100 || buf[0] !== 0x50 || buf[1] !== 0x4b) return false;
+      const z = await JSZip.loadAsync(buf);
+      return Boolean(z.file('word/document.xml'));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Cross-platform legacy .doc -> OpenXML .docx converter:
+   *  - Already-OpenXML files uploaded with .doc extension: copies cleanly
+   *  - Windows: Microsoft Word COM via convert_doc.ps1
+   *  - Linux (Render/Docker) or fallback: LibreOffice Writer headless (`soffice --headless --convert-to docx`)
+   * Uses execFileSync with argv arrays so spaces and parentheses `(1) (1).doc` never break shell parsing.
+   */
+  public async convertDocToDocx(inputPath: string, outputPath?: string): Promise<string | null> {
+    if (!inputPath || !fs.existsSync(inputPath)) return null;
+    const targetDocx = outputPath || (inputPath.toLowerCase().endsWith('.docx') ? inputPath : inputPath.replace(/\.doc$/i, '.docx'));
+
+    if (targetDocx !== inputPath && await this.isValidOpenXmlDocx(targetDocx)) {
+      return targetDocx;
+    }
+
+    if (await this.isValidOpenXmlDocx(inputPath)) {
+      if (targetDocx !== inputPath) {
+        fs.copyFileSync(inputPath, targetDocx);
+      }
+      return targetDocx;
+    }
+
+    // 1. Windows Word COM conversion
+    if (process.platform === 'win32') {
+      const psScript = path.resolve(__dirname, '../../../convert_doc.ps1');
+      if (fs.existsSync(psScript)) {
+        try {
+          execFileSync(
+            'powershell',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psScript, '-InputPath', inputPath, '-OutputPath', targetDocx],
+            { timeout: 35000, stdio: 'pipe' }
+          );
+          if (await this.isValidOpenXmlDocx(targetDocx)) {
+            return targetDocx;
+          }
+        } catch (err: any) {
+          console.warn('[ReportService] Word COM .doc -> .docx conversion failed:', err?.message || err);
+        }
+      }
+    }
+
+    // 2. LibreOffice Writer headless conversion (Linux / Render / Docker / Windows with LibreOffice)
+    const outDir = path.dirname(targetDocx);
+    const loBins = process.platform === 'win32'
+      ? ['soffice', 'C:\\Program Files\\LibreOffice\\program\\soffice.exe', 'C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe']
+      : ['soffice', 'libreoffice', '/usr/bin/soffice', '/usr/bin/libreoffice'];
+
+    for (const bin of loBins) {
+      try {
+        execFileSync(
+          bin,
+          ['--headless', '--norestore', '--invisible', '--convert-to', 'docx', '--outdir', outDir, inputPath],
+          { timeout: 45000, stdio: 'pipe' }
+        );
+        const loProduced = path.join(outDir, `${path.basename(inputPath, path.extname(inputPath))}.docx`);
+        if (loProduced !== targetDocx && fs.existsSync(loProduced)) {
+          fs.copyFileSync(loProduced, targetDocx);
+        }
+        if (await this.isValidOpenXmlDocx(targetDocx)) {
+          return targetDocx;
+        }
+      } catch {}
+    }
+
+    return null;
+  }
+
   async resolveTemplateWithDiagnostics(name: string, inspection?: any): Promise<TemplateResolutionResult> {
-    const isFR = String(name || '').toLowerCase().includes('fr') || String(name || '').toLowerCase().includes('flash') || String(name || '').toLowerCase().includes('fir');
-    const fallbackTemplate = isFR ? 'NPCC-ADNOC-Flash-Report-Template.docx' : 'master-template.docx';
+    const fallbackTemplate = this.selectFallbackTemplateName(name, inspection);
     const rawTarget = (name || inspection?.selectedTemplate || '').trim();
     const effectiveTarget = rawTarget || fallbackTemplate;
 
@@ -385,11 +480,15 @@ export class ReportService {
     fs.copyFileSync(sourcePath, destPath);
 
     if (ext === '.doc') {
-      const buffer = fs.readFileSync(destPath);
       const docxPath = destPath.replace(/\.doc$/i, '.docx');
-      if (buffer.length > 4 && buffer[0] === 0x50 && buffer[1] === 0x4b) {
-        fs.copyFileSync(destPath, docxPath);
-        finalName = path.basename(docxPath);
+      const converted = await this.convertDocToDocx(destPath, docxPath);
+      if (converted) {
+        finalName = path.basename(converted);
+      } else {
+        try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch {}
+        throw new Error(
+          `Legacy .doc file "${doc.originalFilename}" could not be converted to .docx on this server. Please save it as .docx in Microsoft Word or select a built-in template (e.g., Wood P5-DBN Official IR Format).`
+        );
       }
     }
 
@@ -597,8 +696,7 @@ export class ReportService {
 
     // 2. Load DOCX template using robust diagnostics
     const tplName = effectiveTplName || options?.templateName || (inspection as any).selectedTemplate || 'master-template.docx';
-    const isFR = String(tplName).toLowerCase().includes('fr') || String(tplName).toLowerCase().includes('flash') || String(tplName).toLowerCase().includes('fir');
-    const fallbackTemplate = isFR ? 'NPCC-ADNOC-Flash-Report-Template.docx' : 'master-template.docx';
+    const fallbackTemplate = this.selectFallbackTemplateName(tplName, inspection);
 
     const resolution = await this.resolveTemplateWithDiagnostics(tplName, inspection);
     this.lastResolution = resolution;
@@ -613,16 +711,46 @@ export class ReportService {
         throw new Error(`Template file "${path.basename(tplPath)}" is not a valid OpenXML document (missing ${docXmlPath})`);
       }
     } catch (zipErr: any) {
-      console.warn(`[ReportService] Failed to load template from "${tplPath}": ${zipErr?.message || zipErr}. Falling back to ${fallbackTemplate}`);
-      tplPath = path.join(TEMPLATES_DIR, fallbackTemplate);
-      const fallbackBuffer = fs.readFileSync(tplPath);
-      zip = await JSZip.loadAsync(fallbackBuffer);
-      resolution.resolvedPath = tplPath;
-      resolution.resolvedName = fallbackTemplate;
-      resolution.resolutionMethod = 'FALLBACK';
-      resolution.fallbackUsed = true;
-      resolution.fallbackReason = `Template file "${path.basename(tplPath)}" could not be opened as OpenXML Word (.docx) document: ${zipErr?.message || zipErr}. Safely fell back to "${fallbackTemplate}".`;
-      this.lastResolution = resolution;
+      // On-the-fly .doc -> .docx auto-conversion if a legacy binary .doc was stored as template
+      let recovered = false;
+      const failedTplName = path.basename(tplPath);
+      if (tplPath.toLowerCase().endsWith('.doc') && fs.existsSync(tplPath)) {
+        const convertedPath = await this.convertDocToDocx(
+          tplPath,
+          path.dirname(tplPath) === TEMPLATES_DIR
+            ? tplPath.replace(/\.doc$/i, '.docx')
+            : path.join(TEMPLATES_DIR, `${path.basename(tplPath, path.extname(tplPath))}.docx`)
+        );
+        if (convertedPath && fs.existsSync(convertedPath)) {
+          try {
+            const convZip = await JSZip.loadAsync(fs.readFileSync(convertedPath));
+            if (convZip.file(docXmlPath)) {
+              zip = convZip;
+              tplPath = convertedPath;
+              resolution.resolvedPath = convertedPath;
+              resolution.resolvedName = path.basename(convertedPath);
+              resolution.resolutionMethod = 'DOC_TO_DOCX_COUNTERPART';
+              resolution.fallbackUsed = false;
+              resolution.fallbackReason = undefined;
+              this.lastResolution = resolution;
+              recovered = true;
+            }
+          } catch {}
+        }
+      }
+
+      if (!recovered) {
+        console.warn(`[ReportService] Failed to load template from "${tplPath}": ${zipErr?.message || zipErr}. Falling back to ${fallbackTemplate}`);
+        tplPath = path.join(TEMPLATES_DIR, fallbackTemplate);
+        const fallbackBuffer = fs.readFileSync(tplPath);
+        zip = await JSZip.loadAsync(fallbackBuffer);
+        resolution.resolvedPath = tplPath;
+        resolution.resolvedName = fallbackTemplate;
+        resolution.resolutionMethod = 'FALLBACK';
+        resolution.fallbackUsed = true;
+        resolution.fallbackReason = `Template file "${failedTplName}" could not be opened as OpenXML Word (.docx) document: ${zipErr?.message || zipErr}. Safely fell back to "${fallbackTemplate}".`;
+        this.lastResolution = resolution;
+      }
     }
 
     // 3. Parse Document AI extractions early (latest extraction per document + project-level fallback)
@@ -5448,15 +5576,19 @@ ${rowsXml}
       }
     }
 
-    // 2. Try LibreOffice headless if available
-    try {
-      const { execSync } = require('child_process');
-      const outDir = path.dirname(pdfPath);
-      execSync(`soffice --headless --convert-to pdf --outdir "${outDir}" "${docPath}"`, { timeout: 60000, stdio: 'pipe' });
-      if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 1000) {
-        return pdfPath;
-      }
-    } catch {}
+    // 2. Try LibreOffice headless if available (execFileSync avoids shell quoting issues with parens/spaces)
+    const outDir = path.dirname(pdfPath);
+    const loBins = process.platform === 'win32'
+      ? ['soffice', 'C:\\Program Files\\LibreOffice\\program\\soffice.exe', 'C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe']
+      : ['soffice', 'libreoffice', '/usr/bin/soffice', '/usr/bin/libreoffice'];
+    for (const bin of loBins) {
+      try {
+        execFileSync(bin, ['--headless', '--norestore', '--invisible', '--convert-to', 'pdf', '--outdir', outDir, docPath], { timeout: 60000, stdio: 'pipe' });
+        if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 1000) {
+          return pdfPath;
+        }
+      } catch {}
+    }
 
     throw new Error('PDF conversion failed: Neither Microsoft Word COM nor LibreOffice is available on the server.');
   }
