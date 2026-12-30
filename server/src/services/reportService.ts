@@ -1117,6 +1117,14 @@ export class ReportService {
       doc: d,
       data: parseDocExt(d),
     }));
+    if (!rfiExtracted.subVendor) {
+      const suppSubVendor = supportingExtractions.find(s => s.data?.subVendor)?.data?.subVendor;
+      if (suppSubVendor) rfiExtracted.subVendor = suppSubVendor;
+    }
+    const supportingFindings = supportingExtractions.flatMap(s => Array.isArray(s.data?.findings) ? s.data.findings : []).filter(Boolean);
+    if (supportingFindings.length > 0 && !(inspection as any).supportingFindings) {
+      (inspection as any).supportingFindings = supportingFindings;
+    }
 
     // Merge fallback items from Offer List -> RFI -> Supporting Docs when inspection.items is blank or placeholder-only
     const normalizeRawItem = (raw: any, idx: number) => ({
@@ -1243,8 +1251,13 @@ export class ReportService {
       ? itpExtracted.clauses
       : (Array.isArray(itpExtracted.activities) ? itpExtracted.activities : []);
 
-    if (!(inspection as any).applicableStandards && Array.isArray(itpExtracted.standards) && itpExtracted.standards.length > 0) {
-      const cleanedStds = itpExtracted.standards.filter((s: any) => {
+    const supportingStandards = supportingExtractions.flatMap(s => Array.isArray(s.data?.standards) ? s.data.standards : []);
+    const combinedStandards = [
+      ...(Array.isArray(itpExtracted.standards) ? itpExtracted.standards : []),
+      ...supportingStandards,
+    ];
+    if (!(inspection as any).applicableStandards && combinedStandards.length > 0) {
+      const cleanedStds = combinedStandards.filter((s: any) => {
         const lbl = String(typeof s === 'string' ? s : (s?.docNo || s?.code || '')).trim();
         return lbl && !/^ASME\s+(?:Authorized|AI)$/i.test(lbl);
       });
@@ -1258,7 +1271,9 @@ export class ReportService {
 
     // Active inspection date: prefer explicit inspectionDates from Inspection/RFI over startDate fallback
     const rawDates = (inspection as any).inspectionDates || rfiExtracted.inspectionDates || rfiExtracted.inspectionDate;
-    const activeDate = options?.reportDate ? new Date(options.reportDate) : new Date(inspection.startDate);
+    const rawFallbackDate = inspection.startDate || (inspection as any).inspectionDate || Date.now();
+    const parsedDate = options?.reportDate ? new Date(options.reportDate) : new Date(rawFallbackDate);
+    const activeDate = !isNaN(parsedDate.getTime()) ? parsedDate : new Date();
     const dateFormatted = `${String(activeDate.getDate()).padStart(2, '0')}/${String(activeDate.getMonth() + 1).padStart(2, '0')}/${activeDate.getFullYear()}`;
     const dateStr = rawDates ? String(rawDates).trim() : dateFormatted;
     const dateLong = rawDates ? String(rawDates).trim() : activeDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
@@ -2397,7 +2412,7 @@ export class ReportService {
         const testParasXml = this.buildTestResultsParagraphsXml(attendedActivities, inspection.items || [], inspection.results || []);
         const certParasXml = this.buildCertificationReviewedParagraphsXml((inspection as any).certificationNotes, inspection);
         docXml = this.insertParagraphsBetweenHeadings(docXml, /RESULTS\s+OF\s+TESTS\s+AND\s+INSPECTION/i, /CERTIFICATION\s+REVIEWED/i, testParasXml, sec4MinIdx);
-        docXml = this.insertParagraphsBetweenHeadings(docXml, /CERTIFICATION\s+REVIEWED/i, /MEASURING\s*&(?:amp;)?/i, certParasXml, sec4MinIdx);
+        docXml = this.insertParagraphsBetweenHeadings(docXml, /CERTIFICATION\s+REVIEWED/i, /6\.\s*MEASURING\s*&|MEASURING\s*&(?:amp;)?\s*TEST\s*EQUIPMENT\s*CALIBRATION/i, certParasXml, sec4MinIdx);
       }
 
       // === 2.12 WOOD P5-DBN BOTTOM SECTIONS: 9-TPI, 10-ATTACHMENTS, 11-DELIVERY, 12-HSSE, MAN-HOURS ===
@@ -2417,20 +2432,20 @@ export class ReportService {
           ? 'Found satisfactory. Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; hydrostatic test barricade and safe pressure-testing exclusion zone verified with zero HSSE incidents.'
           : 'Found satisfactory. Tool Box Talk (TBT) and HSSE briefing conducted prior to inspection; mandatory PPE (safety helmet, safety shoes, safety glasses, and high-visibility vest) worn by all personnel; work area safety, lifting/handling clearances, and safe access verified with zero HSSE incidents.');
 
-      // Clear stale template NCR placeholders (e.g., "//" or "Time: 20 HOURS") when there are zero observations
+      // Clear stale template NCR placeholders (e.g., "//" or "Time: 20 HOURS") safely inside <w:t> runs across NCR -> Sec 3
       if ((inspection.observations || []).length === 0) {
         const ncrIdx = docXml.indexOf('NON-CONFORMANCE STATUS');
         if (ncrIdx !== -1) {
-          const ncrTblStart = this.findPrecedingTableStart(docXml, ncrIdx);
-          const ncrTblEnd = ncrTblStart !== -1 ? this.findMatchingTableEnd(docXml, ncrTblStart) : -1;
-          if (ncrTblStart !== -1 && ncrTblEnd !== -1) {
-            let ncrSlice = docXml.substring(ncrTblStart, ncrTblEnd)
+          const nextSec3 = docXml.indexOf('APPLICABLE REFERENCE', ncrIdx);
+          const ncrEnd = nextSec3 !== -1 && nextSec3 < ncrIdx + 16000
+            ? nextSec3
+            : Math.min(docXml.length, ncrIdx + 12000);
+          if (ncrEnd > ncrIdx) {
+            const ncrSlice = docXml.substring(ncrIdx, ncrEnd)
               .replace(/<w:t([^>]*)>\s*\/\/\s*<\/w:t>/g, '<w:t$1></w:t>')
-              .replace(/(Time:\s*)<[^>]+>[^<]*HOURS?[^<]*(<\/w:t>)/gi, '$1<$2')
+              .replace(/(<w:t[^>]*>[^<]*?\bTime:\s*)\d+\s*HOURS?([^<]*<\/w:t>)/gi, '$1$2')
               .replace(/(<w:t[^>]*>\s*Time:\s*<\/w:t>[\s\S]{0,400}<w:t[^>]*>)\s*\d+\s*HOURS?\s*(<\/w:t>)/gi, '$1$2');
-            if (this.hasBalancedWordStructure(ncrSlice)) {
-              docXml = docXml.substring(0, ncrTblStart) + ncrSlice + docXml.substring(ncrTblEnd);
-            }
+            docXml = docXml.substring(0, ncrIdx) + ncrSlice + docXml.substring(ncrEnd);
           }
         }
       }
@@ -2449,9 +2464,17 @@ export class ReportService {
         }
       } else if (isUnifiedIrFormat) {
         const sec9MinIdx = Math.max(0, docXml.indexOf('OUTSTANDING MATTERS'), docXml.indexOf('AREAS OF CRITICAL CONCERN'));
+        const hsseHeadingIdx = docXml.indexOf('HEALTH, SAFETY, SECURITY', sec9MinIdx);
+        const hsseHeadingEnd = hsseHeadingIdx !== -1 ? docXml.indexOf('</w:p>', hsseHeadingIdx) : -1;
+        const hsseHeadingPara = (hsseHeadingIdx !== -1 && hsseHeadingEnd !== -1)
+          ? docXml.substring(hsseHeadingIdx, hsseHeadingEnd)
+          : '';
+        const hsseParaText = /Found\s+satisfactory/i.test(hsseHeadingPara.replace(/<[^>]+>/g, ' '))
+          ? hsseText.replace(/^Found\s+satisfactory\.?\s*/i, '')
+          : hsseText;
         const tpiPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml((inspection as any).tpiAuthority || 'NA (Inspected by Wood / OCA Global TPI)')}</w:t></w:r></w:p>`;
         const attPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(attText)}</w:t></w:r></w:p>`;
-        const hssePara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(hsseText)}</w:t></w:r></w:p>`;
+        const hssePara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(hsseParaText)}</w:t></w:r></w:p>`;
         docXml = this.insertParagraphsBetweenHeadings(docXml, /T\.P\.I\.\s+OR\s+STATUTORY/i, /ATTACHMENTS/i, tpiPara, sec9MinIdx);
         docXml = this.insertParagraphsBetweenHeadings(docXml, /signed\s+ITP,\s*etc\.\)/i, /PRESENT\s+DELIVERY/i, attPara, sec9MinIdx);
         docXml = this.insertParagraphsBetweenHeadings(docXml, /HEALTH,\s*SAFETY,\s*SECURITY/i, /PHOTOS/i, hssePara, sec9MinIdx);
@@ -2657,7 +2680,15 @@ export class ReportService {
             const org = compVal ? (a.representedOrg ? `${compVal} (OBO ${a.representedOrg})` : compVal) : String(a.representedOrg || '');
             const contact = [a.email, a.phone].filter(Boolean).join(' / ') || 'NA';
             return [nameVal, titleVal, org, contact];
-          });
+          }).filter((row: string[]) => row.some(c => c.trim().length > 0));
+          if (attRowsData.length === 0 && inspection.inspector?.fullName) {
+            attRowsData.push([
+              String(inspection.inspector.fullName),
+              'Inspection Engineer',
+              String(inspection.inspector.organization || 'KTI'),
+              String((inspection.inspector as any).phone || (inspection.inspector as any).email || 'NA'),
+            ]);
+          }
           docXml = this.replaceTableDataRowsPreservingTemplate(docXml, flashAttIdx, attRowsData, {
             minDataRows: 1,
             stopAtRowRegex: /MATERIAL\s+READY\s+FOR\s+TEST/i,
@@ -2778,7 +2809,15 @@ export class ReportService {
           ? docXml.substring(absRow0End, tblEnd - 8)
           : '';
         if (absRow0End > photoHeaderIdx && absRow0End <= tblEnd - 8 && this.hasBalancedWordStructure(removedSlice)) {
-          docXml = docXml.substring(0, absRow0End) + photoResult.rowsXml + docXml.substring(tblEnd - 8);
+          // Ensure outer multi-row table keeps explicit visible black grid borders
+          const borderBlock = `<w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="000000"/><w:left w:val="single" w:sz="6" w:space="0" w:color="000000"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/><w:right w:val="single" w:sz="6" w:space="0" w:color="000000"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="000000"/></w:tblBorders>`;
+          let prefixXml = docXml.substring(0, absRow0End);
+          const tblPrStart = prefixXml.indexOf('<w:tblPr', tblStart);
+          const tblPrEnd = tblPrStart !== -1 ? prefixXml.indexOf('</w:tblPr>', tblPrStart) : -1;
+          if (tblPrStart !== -1 && tblPrEnd !== -1 && !prefixXml.substring(tblPrStart, tblPrEnd).includes('<w:tblBorders')) {
+            prefixXml = prefixXml.substring(0, tblPrEnd) + borderBlock + prefixXml.substring(tblPrEnd);
+          }
+          docXml = prefixXml + photoResult.rowsXml + docXml.substring(tblEnd - 8);
         }
       } else {
         const photoResult = await this.embedUploadedPhotos(zip, photos);
@@ -2832,6 +2871,29 @@ export class ReportService {
           }
         }
 
+        // Wood templates (0080/0086) often place old photos at rows 0..N inside the SAME <w:tbl> whose bottom rows hold MAN-HOURS!
+        // Strip those leading old photo/caption/spacer rows inside that MAN-HOURS table before inserting our clean bordered photo table.
+        if (nextSectionStart !== -1 && docXml.startsWith('<w:tbl', nextSectionStart) && enclosingTcEnd === -1) {
+          const mhTblEnd = this.findMatchingTableEnd(docXml, nextSectionStart);
+          if (mhTblEnd !== -1) {
+            const mhTblXml = docXml.substring(nextSectionStart, mhTblEnd);
+            const mhRows = this.extractDirectChildRows(mhTblXml);
+            const mhRowIdx = mhRows.findIndex(r =>
+              /MAN-HOURS|Inspection results|KTI Middle East Inspector|SIGNATURES/i.test(
+                r.xml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+              )
+            );
+            if (mhRowIdx > 0) {
+              const leadingXml = mhRows.slice(0, mhRowIdx).map(r => r.xml).join('');
+              if (/<w:drawing|<w:pict|Clause|Photo/i.test(leadingXml) || leadingXml.replace(/<[^>]+>/g, '').trim() === '') {
+                const keptHeader = mhTblXml.substring(0, mhRows[0].start);
+                const keptRows = mhTblXml.substring(mhRows[mhRowIdx].start);
+                docXml = docXml.substring(0, nextSectionStart) + keptHeader + keptRows + docXml.substring(mhTblEnd);
+              }
+            }
+          }
+        }
+
         // If no subsequent section marker is found, replace up to enclosing cell end (if any), final <w:sectPr, or </w:body>
         let replaceEnd = nextSectionStart;
         if (enclosingTcEnd !== -1 && enclosingTcEnd >= replaceStart && (replaceEnd === -1 || replaceEnd > enclosingTcEnd)) {
@@ -2851,7 +2913,10 @@ export class ReportService {
         if (replaceStart !== -1 && replaceEnd >= replaceStart) {
           const removedSlice = docXml.substring(replaceStart, replaceEnd);
           if (this.hasBalancedWordStructure(removedSlice)) {
-            docXml = docXml.substring(0, replaceStart) + photoResult.tableXml + docXml.substring(replaceEnd);
+            const spacerPara = (replaceEnd < docXml.length && docXml.startsWith('<w:tbl', replaceEnd) && photoResult.hasPhotos)
+              ? `<w:p><w:pPr><w:spacing w:before="80" w:after="40"/></w:pPr></w:p>`
+              : '';
+            docXml = docXml.substring(0, replaceStart) + photoResult.tableXml + spacerPara + docXml.substring(replaceEnd);
           }
         }
       }
@@ -4700,7 +4765,16 @@ export class ReportService {
         : '');
     const mrNo = (inspection as any).mrNumber || rfiExtracted.mrNumber || itpExtracted.mrNumber || 'NA';
     const inspClass = (inspection as any).inspectionClass || 'NA';
-    const effectiveVendor = project.supplierName || rfiExtracted.vendorName || rfiExtracted.supplierName || itpExtracted.supplier || '';
+    const sanitizeHeaderField = (val: any) => {
+      const s = String(val || '').replace(/\s+/g, ' ').trim();
+      if (/^(&\s*Location|Vendor\s*&\s*Location|Vendor\s*Name\s*&?|Location)$/i.test(s)) return '';
+      return s;
+    };
+    const effectiveVendor = sanitizeHeaderField(project.supplierName) ||
+      sanitizeHeaderField(rfiExtracted.vendorName) ||
+      sanitizeHeaderField(rfiExtracted.supplierName) ||
+      sanitizeHeaderField(itpExtracted.supplier) ||
+      '';
     let effectiveOrderNo = (project.poNumber && project.poNumber !== 'Not specified' ? project.poNumber : '') ||
       (rfiExtracted.poNumber && rfiExtracted.poNumber !== 'Not specified' ? rfiExtracted.poNumber : '') ||
       (itpExtracted.poNumber || '');
@@ -4793,32 +4867,40 @@ export class ReportService {
           return c;
         }));
       } else if (/\bVENDOR\b/i.test(pText) && !/SUB\s*VENDOR/i.test(pText) && /ORDER\s*NO/i.test(pText)) {
-        replacements.set(i, updateRowCells(rows[i].xml, (c) => {
-          if (c.length >= 2) {
-            c[0] = this.fillCellPreservingStyle(c[0], 'VENDOR');
-            c[1] = this.fillCellPreservingStyle(c[1], 'ORDER NO.');
-          }
-          return c;
-        }));
         if (i + 1 < rows.length && !/SUB\s*VENDOR|ADDRESS\s*FOR|REPORT\s*CHECK/i.test(plainText(rows[i + 1].xml))) {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 2) {
+              c[0] = this.fillCellPreservingStyle(c[0], 'VENDOR');
+              c[1] = this.fillCellPreservingStyle(c[1], 'ORDER NO.');
+            }
+            return c;
+          }));
           replacements.set(i + 1, updateRowCells(rows[i + 1].xml, (c) => {
             if (c.length >= 2) {
-              c[0] = this.fillCellPreservingStyle(c[0], effectiveVendor);
+              c[0] = this.fillCellPreservingStyle(c[0], effectiveVendor || 'NA');
               c[1] = this.fillCellPreservingStyle(c[1], effectiveOrderNo);
             }
             return c;
           }));
           i++;
+        } else {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 2) {
+              c[0] = setLabelWithValueCell(c[0], 'VENDOR', effectiveVendor || 'NA');
+              c[1] = setLabelWithValueCell(c[1], 'ORDER NO.', effectiveOrderNo);
+            }
+            return c;
+          }));
         }
       } else if (/SUB\s*VENDOR/i.test(pText) && /ORDER\s*DATE/i.test(pText)) {
-        replacements.set(i, updateRowCells(rows[i].xml, (c) => {
-          if (c.length >= 2) {
-            c[0] = this.fillCellPreservingStyle(c[0], 'SUB VENDOR');
-            c[1] = this.fillCellPreservingStyle(c[1], 'ORDER DATE');
-          }
-          return c;
-        }));
         if (i + 1 < rows.length && !/ADDRESS\s*FOR|INSPECTION\s*LOCATION|REPORT\s*CHECK/i.test(plainText(rows[i + 1].xml))) {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 2) {
+              c[0] = this.fillCellPreservingStyle(c[0], 'SUB VENDOR');
+              c[1] = this.fillCellPreservingStyle(c[1], 'ORDER DATE');
+            }
+            return c;
+          }));
           replacements.set(i + 1, updateRowCells(rows[i + 1].xml, (c) => {
             if (c.length >= 2) {
               c[0] = this.fillCellPreservingStyle(c[0], effectiveSubVendor);
@@ -4827,16 +4909,24 @@ export class ReportService {
             return c;
           }));
           i++;
+        } else {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 2) {
+              c[0] = setLabelWithValueCell(c[0], 'SUB VENDOR', effectiveSubVendor);
+              c[1] = setLabelWithValueCell(c[1], 'ORDER DATE', orderDate);
+            }
+            return c;
+          }));
         }
       } else if (/ADDRESS\s*FOR\s*ORDER/i.test(pText)) {
-        replacements.set(i, updateRowCells(rows[i].xml, (c) => {
-          if (c.length >= 2) {
-            c[0] = this.fillCellPreservingStyle(c[0], 'ADDRESS FOR ORDER');
-            c[1] = this.fillCellPreservingStyle(c[1], 'SUB-ORDER NO.');
-          }
-          return c;
-        }));
         if (i + 1 < rows.length && !/INSPECTION\s*LOCATION|INSPECTOR|REPORT\s*CHECK/i.test(plainText(rows[i + 1].xml))) {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 2) {
+              c[0] = this.fillCellPreservingStyle(c[0], 'ADDRESS FOR ORDER');
+              c[1] = this.fillCellPreservingStyle(c[1], 'SUB-ORDER NO.');
+            }
+            return c;
+          }));
           replacements.set(i + 1, updateRowCells(rows[i + 1].xml, (c) => {
             if (c.length >= 2) {
               c[0] = this.fillCellPreservingStyle(c[0], addressForOrder);
@@ -4845,30 +4935,43 @@ export class ReportService {
             return c;
           }));
           i++;
+        } else {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 2) {
+              c[0] = setLabelWithValueCell(c[0], 'ADDRESS FOR ORDER', addressForOrder);
+              c[1] = setLabelWithValueCell(c[1], 'SUB-ORDER NO.', subOrderNo);
+            }
+            return c;
+          }));
         }
       } else if (/INSPECTION\s*LOCATION/i.test(pText)) {
-        replacements.set(i, updateRowCells(rows[i].xml, (c) => {
-          if (c.length >= 1) c[0] = this.fillCellPreservingStyle(c[0], 'INSPECTION LOCATION (Address for inspection)');
-          return c;
-        }));
         if (i + 1 < rows.length && !/INSPECTOR|NOTIFICATION|REPORT\s*CHECK/i.test(plainText(rows[i + 1].xml))) {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 1) c[0] = this.fillCellPreservingStyle(c[0], 'INSPECTION LOCATION (Address for inspection)');
+            return c;
+          }));
           replacements.set(i + 1, updateRowCells(rows[i + 1].xml, (c) => {
             if (c.length >= 1) c[0] = this.fillCellPreservingStyle(c[0], inspectionLocation);
             return c;
           }));
           i++;
+        } else {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 1) c[0] = setLabelWithValueCell(c[0], 'INSPECTION LOCATION (Address for inspection)', inspectionLocation);
+            return c;
+          }));
         }
       } else if (/INSPECTOR\s*NAME/i.test(pText)) {
-        replacements.set(i, updateRowCells(rows[i].xml, (c) => {
-          if (c.length >= 4) {
-            c[0] = this.fillCellPreservingStyle(c[0], 'INSPECTOR NAME:');
-            c[1] = this.fillCellPreservingStyle(c[1], 'DATE OF VISIT');
-            c[2] = this.fillCellPreservingStyle(c[2], 'DATE OF NEXT VISIT');
-            c[3] = this.fillCellPreservingStyle(c[3], 'INSPECTION AGENCY');
-          }
-          return c;
-        }));
         if (i + 1 < rows.length && !/NOTIFICATION|REPORT\s*CHECK/i.test(plainText(rows[i + 1].xml))) {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 4) {
+              c[0] = this.fillCellPreservingStyle(c[0], 'INSPECTOR NAME:');
+              c[1] = this.fillCellPreservingStyle(c[1], 'DATE OF VISIT');
+              c[2] = this.fillCellPreservingStyle(c[2], 'DATE OF NEXT VISIT');
+              c[3] = this.fillCellPreservingStyle(c[3], 'INSPECTION AGENCY');
+            }
+            return c;
+          }));
           replacements.set(i + 1, updateRowCells(rows[i + 1].xml, (c) => {
             if (c.length >= 4) {
               c[0] = this.fillCellPreservingStyle(c[0], inspectorName);
@@ -4883,16 +4986,30 @@ export class ReportService {
             return c;
           }));
           i++;
+        } else {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 4) {
+              c[0] = setLabelWithValueCell(c[0], 'INSPECTOR NAME:', inspectorName);
+              c[1] = setLabelWithValueCell(c[1], 'DATE OF VISIT', dateStr);
+              c[2] = setLabelWithValueCell(c[2], 'DATE OF NEXT VISIT', nextVisitDate);
+              c[3] = setLabelWithValueCell(c[3], 'INSPECTION AGENCY', inspectionAgency);
+            } else if (c.length === 3) {
+              c[0] = setLabelWithValueCell(c[0], 'INSPECTOR NAME:', inspectorName);
+              c[1] = setLabelWithValueCell(c[1], 'DATE OF VISIT', dateStr);
+              c[2] = setLabelWithValueCell(c[2], 'INSPECTION AGENCY', inspectionAgency);
+            }
+            return c;
+          }));
         }
       } else if (/NOTIFICATION\s*NUMBER/i.test(pText)) {
-        replacements.set(i, updateRowCells(rows[i].xml, (c) => {
-          if (c.length >= 2) {
-            c[0] = this.fillCellPreservingStyle(c[0], 'NOTIFICATION NUMBER :');
-            c[1] = this.fillCellPreservingStyle(c[1], 'STAGE INSPECTION');
-          }
-          return c;
-        }));
         if (i + 1 < rows.length && !/REPORT\s*CHECK/i.test(plainText(rows[i + 1].xml))) {
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 2) {
+              c[0] = this.fillCellPreservingStyle(c[0], 'NOTIFICATION NUMBER :');
+              c[1] = this.fillCellPreservingStyle(c[1], 'STAGE INSPECTION');
+            }
+            return c;
+          }));
           replacements.set(i + 1, updateRowCells(rows[i + 1].xml, (c) => {
             if (c.length >= 2) {
               c[0] = this.fillCellPreservingStyle(c[0], effectiveNotificationNo || effectiveReportNo);
@@ -4901,6 +5018,24 @@ export class ReportService {
             return c;
           }));
           i++;
+        } else {
+          const stagePhase = /final|release|shipment/i.test(`${inspection.inspectionType || ''} ${stageInspection}`) ? 'Final' : 'In Process';
+          replacements.set(i, updateRowCells(rows[i].xml, (c) => {
+            if (c.length >= 4) {
+              c[0] = setLabelWithValueCell(c[0], 'NOTIFICATION NUMBER :', effectiveNotificationNo || effectiveReportNo);
+              c[1] = this.fillCellPreservingStyle(c[1], 'STAGE INSPECTION');
+              c[2] = this.fillCellPreservingStyle(c[2], stagePhase);
+              c[3] = this.fillCellPreservingStyle(c[3], stageInspection);
+            } else if (c.length === 3) {
+              c[0] = setLabelWithValueCell(c[0], 'NOTIFICATION NUMBER :', effectiveNotificationNo || effectiveReportNo);
+              c[1] = this.fillCellPreservingStyle(c[1], 'STAGE INSPECTION');
+              c[2] = this.fillCellPreservingStyle(c[2], stageInspection || stagePhase);
+            } else if (c.length === 2) {
+              c[0] = setLabelWithValueCell(c[0], 'NOTIFICATION NUMBER :', effectiveNotificationNo || effectiveReportNo);
+              c[1] = setLabelWithValueCell(c[1], 'STAGE INSPECTION', stageInspection);
+            }
+            return c;
+          }));
         }
       }
     }
@@ -5772,13 +5907,13 @@ ${rowsXml}
 
           if (width && height && width > 0 && height > 0) {
             if (width >= height) {
-              // Landscape (fits comfortably inside 5130 dxa = 256.5pt column)
-              widthPt = 235;
-              heightPt = Math.max(115, Math.min(220, Math.round(widthPt * (height / width))));
+              // Landscape (fits cleanly inside 5130 dxa = 256.5pt column; matches neighbor portrait height)
+              widthPt = 230;
+              heightPt = Math.max(115, Math.min(168, Math.round(widthPt * (height / width))));
             } else {
-              // Portrait
-              heightPt = 200;
-              widthPt = Math.max(115, Math.min(225, Math.round(heightPt * (width / height))));
+              // Portrait (compact height keeps side-by-side photo rows balanced without huge vertical whitespace)
+              heightPt = 172;
+              widthPt = Math.max(105, Math.min(220, Math.round(heightPt * (width / height))));
             }
           }
 
@@ -5808,35 +5943,38 @@ ${rowsXml}
       };
     }
 
-    // 2. Build 2-column table (10260 dxa aligns cleanly with Page/Section tables without right overflow)
+    // 2. Build 2-column table (10260 dxa aligns cleanly with Page/Section tables with crisp visible grid borders)
+    const tcBorderXml = `<w:tcBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:left w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:right w:val="single" w:sz="4" w:space="0" w:color="000000"/></w:tcBorders>`;
+    const tblBorderXml = `<w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="000000"/><w:left w:val="single" w:sz="6" w:space="0" w:color="000000"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/><w:right w:val="single" w:sz="6" w:space="0" w:color="000000"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="000000"/></w:tblBorders>`;
+
     let rowsXml = '';
     for (let i = 0; i < photoCards.length; i += 2) {
       const left = photoCards[i];
       const right = photoCards[i + 1];
 
-      // Row of images
+      // Row of images (cantSplit + keepNext keeps image pairs attached to their caption row below)
       const leftImg = left.rId
         ? this.buildImageXml(left.rId, i * 2 + 1050, left.widthPt, left.heightPt, left.caption)
-        : `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:i/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">[Photo Attached: ${escapeXml(left.caption)}]</w:t></w:r>`;
+        : `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:i/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr><w:t xml:space="preserve">[Photo Attached: ${escapeXml(left.caption)}]</w:t></w:r>`;
       const rightImg = right
         ? (right.rId
           ? this.buildImageXml(right.rId, i * 2 + 1051, right.widthPt, right.heightPt, right.caption)
-          : `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:i/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">[Photo Attached: ${escapeXml(right.caption)}]</w:t></w:r>`)
+          : `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:i/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr><w:t xml:space="preserve">[Photo Attached: ${escapeXml(right.caption)}]</w:t></w:r>`)
         : '';
 
-      rowsXml += `<w:tr w:rsidR="00ED010A">
-  <w:tc><w:tcPr><w:tcW w:w="5130" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/></w:pPr>${leftImg}</w:p></w:tc>
-  <w:tc><w:tcPr><w:tcW w:w="5130" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/></w:pPr>${rightImg}</w:p></w:tc>
+      rowsXml += `<w:tr w:rsidR="00ED010A"><w:trPr><w:cantSplit/></w:trPr>
+  <w:tc><w:tcPr><w:tcW w:w="5130" w:type="dxa"/>${tcBorderXml}<w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:keepNext/><w:spacing w:before="40" w:after="40"/><w:jc w:val="center"/></w:pPr>${leftImg}</w:p></w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="5130" w:type="dxa"/>${tcBorderXml}<w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:keepNext/><w:spacing w:before="40" w:after="40"/><w:jc w:val="center"/></w:pPr>${rightImg}</w:p></w:tc>
 </w:tr>`;
 
-      // Row of captions
-      rowsXml += `<w:tr w:rsidR="00ED010A">
-  <w:tc><w:tcPr><w:tcW w:w="5130" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(left.caption)}</w:t></w:r></w:p></w:tc>
-  <w:tc><w:tcPr><w:tcW w:w="5130" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="18"/></w:rPr><w:t>${right ? escapeXml(right.caption) : ''}</w:t></w:r></w:p></w:tc>
+      // Row of captions (compact 8pt bold centered so long clause titles wrap cleanly without orphan chars)
+      rowsXml += `<w:tr w:rsidR="00ED010A"><w:trPr><w:cantSplit/></w:trPr>
+  <w:tc><w:tcPr><w:tcW w:w="5130" w:type="dxa"/>${tcBorderXml}<w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="40" w:after="40"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr><w:t>${escapeXml(left.caption)}</w:t></w:r></w:p></w:tc>
+  <w:tc><w:tcPr><w:tcW w:w="5130" w:type="dxa"/>${tcBorderXml}<w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="40" w:after="40"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr><w:t>${right ? escapeXml(right.caption) : ''}</w:t></w:r></w:p></w:tc>
 </w:tr>`;
     }
 
-    const tableXml = `<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="10260" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="5130"/><w:gridCol w:w="5130"/></w:tblGrid>${rowsXml}</w:tbl>`;
+    const tableXml = `<w:tbl><w:tblPr><w:tblW w:w="10260" w:type="dxa"/>${tblBorderXml}<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="5130"/><w:gridCol w:w="5130"/></w:tblGrid>${rowsXml}</w:tbl>`;
 
     return { tableXml, rowsXml, hasPhotos: true };
   }
@@ -6079,9 +6217,23 @@ ${rowsXml}
     if (result.includes('INSPECTION REPORT (continuation)')) {
       const rows = [...result.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
       if (rows.length >= 2) {
-        const r1Tcs = [...rows[1].matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+        const r0Tcs = [...rows[0].matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
+        if (r0Tcs.length >= 3) {
+          const r0Text = r0Tcs.map(c => c.replace(/<[^>]+>/g, ' ')).join(' ');
+          if (/LOA\s*[-:]|\bCONTRACT\s*-\s*\w|\bCLIENT\s*-\s*\w/i.test(r0Text)) {
+            const tr0Open = rows[0].match(/<w:tr(\s[^>]*)?>/)?.[0] || '<w:tr>';
+            const tr0Pr = rows[0].match(/<w:trPr[\s\S]*?<\/w:trPr>/)?.[0] || '';
+            const c0Clean = this.fillCellPreservingStyle(r0Tcs[0], 'ORDER NO.');
+            const c1Clean = this.fillCellPreservingStyle(r0Tcs[1], 'CONTRACT');
+            const c2Clean = this.fillCellPreservingStyle(r0Tcs[2], 'CLIENT');
+            const newRow0 = `${tr0Open}${tr0Pr}${c0Clean}${c1Clean}${c2Clean}${r0Tcs.slice(3).join('')}</w:tr>`;
+            result = result.replace(rows[0], () => newRow0);
+          }
+        }
+        const rowsAfterR0 = [...result.matchAll(/<w:tr[\s>][\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+        const r1Tcs = [...rowsAfterR0[1].matchAll(/<w:tc[\s>][\s\S]*?<\/w:tc>/g)].map(m => m[0]);
         if (r1Tcs.length >= 3) {
-          let newRow1 = rows[1];
+          let newRow1 = rowsAfterR0[1];
           const updated0 = this.fillCellPreservingStyle(r1Tcs[0], values.poNumber || '');
           const updated1 = this.fillCellPreservingStyle(r1Tcs[1], values.jobNo || '');
           const updated2 = this.fillCellPreservingStyle(r1Tcs[2], values.customerName || '');
@@ -6089,7 +6241,7 @@ ${rowsXml}
           const trPrMatch = newRow1.match(/<w:trPr[\s\S]*?<\/w:trPr>/);
           const restCells = r1Tcs.slice(3).join('');
           newRow1 = `${trOpenMatch ? trOpenMatch[0] : '<w:tr>'}${trPrMatch ? trPrMatch[0] : ''}${updated0}${updated1}${updated2}${restCells}</w:tr>`;
-          result = result.replace(rows[1], newRow1);
+          result = result.replace(rowsAfterR0[1], () => newRow1);
         }
       }
     }

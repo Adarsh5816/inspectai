@@ -83,73 +83,97 @@ export class AIService {
 
   constructor(config?: AIServiceConfig) {
     this.apiKey = config?.apiKey || process.env.GEMINI_API_KEY || '';
-    this.model = config?.model || process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
+    this.model = config?.model || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   }
 
   private isEnabled(): boolean {
     return Boolean(this.apiKey && this.apiKey.trim().length > 0);
   }
 
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   /**
-   * Raw call to Google Gemini GenerateContent API
+   * Raw call to Google Gemini GenerateContent API with stable model preference,
+   * schema-safe fallback (excluding Gemma when JSON schema / systemInstruction is active),
+   * and bounded exponential backoff on transient 429/503 responses.
    */
   public async callGemini(contents: any[], systemInstruction?: string, responseSchema?: any): Promise<any> {
     if (!this.isEnabled()) {
       throw new Error('GEMINI_API_KEY is not configured.');
     }
 
-    const candidateModels = Array.from(new Set([
+    const requiresStrictJson = Boolean(responseSchema || systemInstruction);
+    const stableGeminiModels = [
       this.model,
-      'gemini-3-flash-preview',
-      'gemini-3.6-flash',
-      'gemma-4-26b-a4b-it',
-      'gemma-4-31b-it',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.0-flash',
       'gemini-flash-latest',
-      'gemini-3.1-flash-lite'
-    ]));
+    ];
+    const candidateModels = Array.from(new Set(
+      requiresStrictJson
+        ? stableGeminiModels.filter(m => m && !/^gemma/i.test(m))
+        : [...stableGeminiModels, 'gemma-3-27b-it']
+    ));
     let lastError: Error | null = null;
 
     for (const modelToTry of candidateModels) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelToTry}:generateContent?key=${this.apiKey}`;
-        const body: any = { contents };
-        if (systemInstruction) {
-          body.systemInstruction = { parts: [{ text: systemInstruction }] };
-        }
-        const generationConfig: any = { temperature: 0.1 };
-        if (responseSchema && responseSchema.properties) {
-          generationConfig.responseMimeType = 'application/json';
-          generationConfig.responseSchema = responseSchema;
-        } else if (responseSchema) {
-          generationConfig.responseMimeType = 'application/json';
-        }
-        body.generationConfig = generationConfig;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelToTry}:generateContent?key=${this.apiKey}`;
+      const body: any = { contents };
+      if (systemInstruction) {
+        body.systemInstruction = { parts: [{ text: systemInstruction }] };
+      }
+      const generationConfig: any = { temperature: 0.05 };
+      if (responseSchema && responseSchema.properties) {
+        generationConfig.responseMimeType = 'application/json';
+        generationConfig.responseSchema = responseSchema;
+      } else if (responseSchema) {
+        generationConfig.responseMimeType = 'application/json';
+      }
+      body.generationConfig = generationConfig;
 
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        });
+      // Retry transient 429 / 503 up to 2 times with short backoff before failing over to next model
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
 
-        if (!res.ok) {
-          const errText = await res.text();
-          if (res.status === 503 || res.status === 404 || res.status === 429) {
-            console.warn(`Model ${modelToTry} returned ${res.status}, trying fallback model...`);
-            lastError = new Error(`Gemini API Error (${res.status}): ${errText}`);
+          if (!res.ok) {
+            const errText = await res.text();
+            if ((res.status === 429 || res.status === 503) && attempt === 0) {
+              console.warn(`Model ${modelToTry} returned ${res.status}, backing off before retry...`);
+              lastError = new Error(`Gemini API Error (${res.status}): ${errText}`);
+              await this.sleep(650);
+              continue;
+            }
+            if (res.status === 503 || res.status === 404 || res.status === 429) {
+              console.warn(`Model ${modelToTry} returned ${res.status}, trying fallback model...`);
+              lastError = new Error(`Gemini API Error (${res.status}): ${errText}`);
+              break;
+            }
+            throw new Error(`Gemini API Error (${res.status}): ${errText}`);
+          }
+
+          const data: any = await res.json();
+          const candidate = data.candidates?.[0];
+          const text = candidate?.content?.parts?.[0]?.text;
+          if (!text) {
+            throw new Error('Gemini API returned empty response.');
+          }
+          return text;
+        } catch (err: any) {
+          lastError = err;
+          if (attempt === 0 && /fetch|network|timeout|ECONNRESET|ETIMEDOUT/i.test(err?.message || '')) {
+            await this.sleep(500);
             continue;
           }
-          throw new Error(`Gemini API Error (${res.status}): ${errText}`);
+          break;
         }
-
-        const data: any = await res.json();
-        const candidate = data.candidates?.[0];
-        const text = candidate?.content?.parts?.[0]?.text;
-        if (!text) {
-          throw new Error('Gemini API returned empty response.');
-        }
-        return text;
-      } catch (err: any) {
-        lastError = err;
       }
     }
 
@@ -157,12 +181,17 @@ export class AIService {
   }
 
   /**
-   * High-accuracy text-based AI document extraction for RFI and ITP documents.
-   * Chunks large texts or extracts key sections to guarantee 100% reliable 200 responses.
+   * High-accuracy text-based AI document extraction for RFI, ITP, and supporting test/calibration documents.
+   * Captures up to 35k chars (head + tail for long docs) for consistent multi-page extraction.
    */
   public async extractFromText(rawText: string, documentType: string): Promise<ExtractedInspectionDocument> {
+    const cleanText = String(rawText || '');
+    const cleanSample = cleanText.length <= 35000
+      ? cleanText
+      : `${cleanText.substring(0, 24000)}\n\n...[TRUNCATED MIDDLE]...\n\n${cleanText.substring(cleanText.length - 10000)}`;
+
     const isRfi = documentType === 'RFI';
-    const cleanSample = rawText.substring(0, 10000);
+    const isItp = documentType === 'ITP';
 
     const prompt = isRfi
       ? `You are a Principal QA/QC Third-Party Inspection Engineer analyzing a Request For Inspection (RFI) / Inspection Notification document.
@@ -171,7 +200,8 @@ Extract all structured data into a valid JSON object matching this schema:
   "rfiNumber": "string (Official RFI or Inspection Notification number, e.g. RFI-P30350-P-AiP5-12-IC15-003-069 or NOI-...)",
   "client": "string (Operating Company / End Client e.g. ADNOC, ADNOC OFFSHORE, ADNOC ONSHORE)",
   "contractor": "string (EPC Contractor e.g. CPECC, NMDC, NPCC, Archirodon)",
-  "vendor": "string (Manufacturer / Supplier e.g. KSB MIL Controls Limited, Steelstrong Valves)",
+  "vendor": "string (Manufacturer / Supplier ONLY — never return '& Location' or form labels)",
+  "subVendor": "string (Sub-vendor or test laboratory name if listed, otherwise empty string)",
   "poNumber": "string (Contractor PO No or Customer PO No)",
   "poRevision": "string",
   "projectNumber": "string",
@@ -207,7 +237,8 @@ CRITICAL INSTRUCTIONS FOR ACTIVITIES:
 
 DOCUMENT TEXT:
 ${cleanSample}`
-      : `You are a Principal QA/QC Third-Party Inspection Engineer analyzing an Inspection and Test Plan (ITP).
+      : isItp
+        ? `You are a Principal QA/QC Third-Party Inspection Engineer analyzing an Inspection and Test Plan (ITP).
 Extract all structured data into a valid JSON object matching this schema:
 {
   "itpNumber": "string (ITP document number e.g. P30350-12-99-97-4786, PNC105-PMVALVEITP)",
@@ -246,6 +277,43 @@ Extract all structured data into a valid JSON object matching this schema:
       "interventionTPIA": "string (H, W, R, M)"
     }
   ]
+}
+
+DOCUMENT TEXT:
+${cleanSample}`
+        : `You are a Principal QA/QC Third-Party Inspection Engineer analyzing a supporting technical document (Type: ${documentType} — e.g. Lab Test Report, Hydrotest Report, PMI/NDT Report, Material Certificate, or Calibration Certificate).
+Extract ONLY factual data explicitly stated in the text into a valid JSON object matching this schema:
+{
+  "subVendor": "string (Testing laboratory, calibration agency, or sub-supplier name if stated, else empty string)",
+  "vendor": "string (Main vendor/manufacturer if stated, else empty string)",
+  "poNumber": "string (PO / Order number if stated)",
+  "standards": [
+    {
+      "docNo": "string (Test standard or procedure code e.g. ASTM G28 Method A, ASTM A182, ASME Sec V)",
+      "revision": "string",
+      "description": "string"
+    }
+  ],
+  "instruments": [
+    {
+      "instrumentName": "string (e.g. Digital Weighing Balance, Metallurgical Microscope, Pressure Gauge)",
+      "serialNumber": "string (Exact Serial No. / Asset ID e.g. VI-E1-ME-001, 2100082, PG-01)",
+      "certificateNo": "string (Calibration certificate no. if listed)",
+      "expiryDate": "string (Calibration due / valid up to date if listed)"
+    }
+  ],
+  "items": [
+    {
+      "itemNo": "string",
+      "tagNo": "string (Tag No., Heat No., or Specimen ID)",
+      "description": "string (Component, material grade, or test specimen description)",
+      "quantity": "number or string"
+    }
+  ],
+  "findings": [
+    "string (Exact measured result / acceptance comparison e.g. 'IGC ASTM G28 Method A: Weight loss 0.0011 g, corrosion rate 0.20 mpy against max 1.50 mpy limit — Acceptable')"
+  ],
+  "summaryNarrative": "string (Concise 1-2 sentence technical summary of test/calibration findings)"
 }
 
 DOCUMENT TEXT:

@@ -138,6 +138,9 @@ export class DocumentService {
       } else if (documentType === 'CALIBRATION_CERTIFICATE') {
         extractedData = this.parseCalibration(rawText);
         confidence = 0.88;
+      } else if (documentType === 'TEST_EVIDENCE' || documentType === 'OTHER') {
+        extractedData = this.parseTestEvidence(rawText, documentType);
+        confidence = 0.85;
       } else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') {
         extractedData = this.parseOfferList(rawText, [], [], extractResult.tables || []);
         confidence = 0.95;
@@ -149,12 +152,12 @@ export class DocumentService {
         };
       }
 
-      // Run AI document extraction whenever GEMINI_API_KEY is configured for intelligent reconciliation
+      // Run AI document extraction across RFI, ITP, TEST_EVIDENCE, CALIBRATION_CERTIFICATE, OTHER, or sparse/scanned PDFs
       const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
       const isSparseText = rawText.trim().length < 100;
-      const isRfiOrItp = documentType === 'RFI' || documentType === 'ITP';
+      const shouldRunAi = ['RFI', 'ITP', 'TEST_EVIDENCE', 'CALIBRATION_CERTIFICATE', 'OTHER'].includes(documentType);
 
-      if (hasApiKey && (isRfiOrItp || isSparseText)) {
+      if (hasApiKey && (shouldRunAi || isSparseText)) {
         try {
           const aiService = new AIService();
           let aiExtracted: any = null;
@@ -212,14 +215,15 @@ export class DocumentService {
     if (documentType === 'RFI') parsed = this.parseRFI(rawText);
     else if (documentType === 'ITP') parsed = this.parseITP(rawText);
     else if (documentType === 'CALIBRATION_CERTIFICATE') parsed = this.parseCalibration(rawText);
+    else if (documentType === 'TEST_EVIDENCE' || documentType === 'OTHER') parsed = this.parseTestEvidence(rawText, documentType);
     else if (documentType === 'OFFER_LIST' || documentType === 'OFFER_LETTER') parsed = this.parseOfferList(rawText, [], [], tables || []);
     else parsed = { rawText };
 
     const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
     const isSparseText = rawText.trim().length < 100;
-    const isRfiOrItp = documentType === 'RFI' || documentType === 'ITP';
+    const shouldRunAi = ['RFI', 'ITP', 'TEST_EVIDENCE', 'CALIBRATION_CERTIFICATE', 'OTHER'].includes(documentType);
 
-    if (hasApiKey && (isRfiOrItp || isSparseText)) {
+    if (hasApiKey && (shouldRunAi || isSparseText)) {
       try {
         const aiService = new AIService();
         let aiExtracted: any = null;
@@ -369,10 +373,37 @@ export class DocumentService {
       if (!merged.contractorName) merged.contractorName = contractorVal;
       if (!merged.epcContractor) merged.epcContractor = contractorVal;
     }
-    const vendorVal = aiExtracted.vendor || aiExtracted.vendorName || aiExtracted.supplierName;
+    // Guard supplier against label noise like "VENDOR & Location" or "NA"
+    const cleanAiVendor = (v: any) => {
+      const s = String(v || '').replace(/\s+/g, ' ').trim();
+      return /^(&\s*Location|Vendor\s*&\s*Location|Vendor\s*Name\s*&?|Location|N\/?A|TBD)$/i.test(s) ? '' : s;
+    };
+    const vendorVal = cleanAiVendor(aiExtracted.vendor || aiExtracted.vendorName || aiExtracted.supplierName);
     if (vendorVal) {
-      if (!merged.supplierName) merged.supplierName = vendorVal;
-      if (!merged.vendorName) merged.vendorName = vendorVal;
+      if (!merged.supplierName || /^(&\s*Location|Location)$/i.test(String(merged.supplierName).trim())) merged.supplierName = vendorVal;
+      if (!merged.vendorName || /^(&\s*Location|Location)$/i.test(String(merged.vendorName).trim())) merged.vendorName = vendorVal;
+    }
+
+    // Sub-vendor, standards, instruments & test findings from supporting lab reports / certs
+    if (aiExtracted.subVendor && !merged.subVendor) merged.subVendor = aiExtracted.subVendor;
+    if (Array.isArray(aiExtracted.standards) && aiExtracted.standards.length > 0) {
+      merged.standards = Array.from(new Set([...(merged.standards || []), ...aiExtracted.standards].filter(Boolean)));
+    }
+    if (Array.isArray(aiExtracted.instruments) && aiExtracted.instruments.length > 0) {
+      const prevInst = Array.isArray(merged.instruments) ? merged.instruments : [];
+      const seenSerials = new Set(prevInst.map((x: any) => String(x.serialNumber || x.instrumentName || '').toLowerCase()));
+      for (const inst of aiExtracted.instruments) {
+        const key = String(inst.serialNumber || inst.instrumentName || '').toLowerCase();
+        if (key && !seenSerials.has(key)) {
+          prevInst.push(inst);
+          seenSerials.add(key);
+        }
+      }
+      merged.instruments = prevInst;
+    }
+    if (aiExtracted.summaryNarrative && !merged.summaryNarrative) merged.summaryNarrative = aiExtracted.summaryNarrative;
+    if (Array.isArray(aiExtracted.findings) && aiExtracted.findings.length > 0) {
+      merged.findings = Array.from(new Set([...(merged.findings || []), ...aiExtracted.findings].filter(Boolean)));
     }
 
     // Dates & Location
@@ -470,8 +501,11 @@ export class DocumentService {
                           cleanText.match(/Manufacturer\s*&\s*Factory\s*[:\-\s]*([^\r\n,]+)/i) ||
                           cleanText.match(/Supplier\s*[:,\s]+\s*([^\r\n,]+)/i);
     if (supplierMatch) {
-      result.supplierName = (supplierMatch[1] || supplierMatch[0]).trim();
-      result.vendorName = result.supplierName;
+      const candVendor = (supplierMatch[1] || supplierMatch[0]).replace(/\s+/g, ' ').trim();
+      if (candVendor && !/^(&\s*Location|Location|N\/?A|TBD)$/i.test(candVendor)) {
+        result.supplierName = candVendor;
+        result.vendorName = candVendor;
+      }
     }
 
     // 8. Inspection dates (Strict date parser: must contain month or valid date separator; EXCLUDES valve tag numbers!)
@@ -1031,15 +1065,73 @@ export class DocumentService {
    * Parse calibration certificate text
    */
   public parseCalibration(text: string): any {
-    const result: any = { documentType: 'CALIBRATION_CERTIFICATE' };
-    const certMatch = text.match(/(?:Certificate\s*No\.?|Cert\s*#?)\s*([A-Za-z0-9\-_/]+)/i);
+    const result: any = { documentType: 'CALIBRATION_CERTIFICATE', instruments: [] as any[] };
+    const certMatch = text.match(/(?:Certificate\s*No\.?|Cert\s*#?)\s*[:.]?\s*([A-Za-z0-9\-_/]+)/i);
     if (certMatch) result.certificateNumber = certMatch[1].trim();
-    const instMatch = text.match(/(?:Instrument|Gauge|Device|Equipment)\s*(?:Name|Type|Description)?[.:\s]*([^\r\n]{3,60})/i);
+    const instMatch = text.match(/(?:Instrument|Gauge|Device|Equipment|Description)\s*(?:Name|Type|Description)?[.:\s]*([^\r\n]{3,70})/i);
     if (instMatch) result.instrumentName = instMatch[1].trim();
-    const calDateMatch = text.match(/(?:Calibration\s*Date|Cal\s*Date)[.:\s]*([0-9\-\/\.]{8,12})/i);
+    const serialMatch = text.match(/(?:Serial\s*(?:No|Number|#)|ID\s*No\.?|Asset\s*(?:No|ID))[.:\s]*([A-Za-z0-9\-_/]{2,40})/i);
+    if (serialMatch) result.serialNumber = serialMatch[1].trim();
+    const calDateMatch = text.match(/(?:Calibration\s*Date|Cal\s*Date)[.:\s]*([0-9A-Za-z\-\/\.]{6,15})/i);
     if (calDateMatch) result.calibrationDate = calDateMatch[1].trim();
-    const expDateMatch = text.match(/(?:Due\s*Date|Expiry\s*Date|Valid\s*Upto)[.:\s]*([0-9\-\/\.]{8,12})/i);
+    const expDateMatch = text.match(/(?:Due\s*Date|Next\s*Cal(?:ibration)?\s*Due|Expiry\s*Date|Valid\s*Upto)[.:\s]*([0-9A-Za-z\-\/\.]{6,15})/i);
     if (expDateMatch) result.expiryDate = expDateMatch[1].trim();
+    if (result.instrumentName || result.certificateNumber || result.serialNumber) {
+      result.instruments.push({
+        instrumentName: result.instrumentName || 'Calibrated Instrument',
+        serialNumber: result.serialNumber || result.certificateNumber || 'NA',
+        certificateNo: result.certificateNumber || 'NA',
+        expiryDate: result.expiryDate || 'Valid',
+        calibrationDue: result.expiryDate || 'Valid',
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Deterministic parser for supporting lab / witness test reports (hydrotest, IGC, PMI, RT, UT, etc.)
+   * so standards, gauges/instruments, and test lab info are preserved even when AI quotas fluctuate.
+   */
+  public parseTestEvidence(text: string, documentType: string = 'TEST_EVIDENCE'): any {
+    const clean = String(text || '');
+    const result: any = {
+      documentType,
+      textPreview: clean.substring(0, 2000),
+      totalLength: clean.length,
+      standards: [] as any[],
+      instruments: [] as any[],
+      findings: [] as string[],
+    };
+
+    const stdMatches = clean.match(/\b(?:ASTM\s+[A-Z]?\d+(?:\s*Method\s*[A-Z])?|ASME\s+(?:B\d+\.\d+|Sec\.?\s*[IVX]+)|API\s+\d+[A-Z]?|BS\s+EN\s+\d+|ISO\s+\d+(?:-\d+)?|NACE\s+MR\d+)\b/gi) || [];
+    const seenStd = new Set<string>();
+    for (const s of stdMatches) {
+      const code = s.replace(/\s+/g, ' ').trim();
+      const key = code.toLowerCase();
+      if (!seenStd.has(key)) {
+        seenStd.add(key);
+        result.standards.push({ docNo: code, revision: '', description: code });
+      }
+    }
+
+    const labMatch = clean.match(/(?:Testing\s*(?:Lab|Laboratory)|Sub[\s-]*Vendor|NABL[\s\S]{0,40}?Lab(?:oratory)?)\s*[:\-]?\s*([A-Z][A-Za-z0-9\s&().,-]{4,80})/i);
+    if (labMatch && !/^NA$/i.test(labMatch[1].trim())) {
+      result.subVendor = labMatch[1].trim();
+    }
+
+    const instLines = clean.match(/(?:Pressure\s*Gauge|Digital\s*(?:Weighing\s*)?Balance|Microscope|PMI\s*Analyzer|UT\s*Flaw\s*Detector|Holiday\s*Detector|DFT\s*Gauge)[^\r\n]{0,120}/gi) || [];
+    const seenInst = new Set<string>();
+    for (const line of instLines.slice(0, 12)) {
+      const serial = line.match(/(?:S\/N|Serial\s*(?:No\.?)?|ID\s*No\.?|Tag)\s*[:#\-]?\s*([A-Za-z0-9\-_/]{2,30})/i)?.[1]?.trim() || 'NA';
+      const due = line.match(/(?:Due(?:\s*Date)?|Valid\s*(?:Up\s*to|Till))\s*[:\-]?\s*([0-9A-Za-z\-\/\.]{6,15})/i)?.[1]?.trim() || 'Valid';
+      const name = line.split(/(?:S\/N|Serial|ID\s*No|Due|Valid)/i)[0].replace(/[:\-|]+$/g, '').trim();
+      const key = `${name.toLowerCase()}|${serial.toLowerCase()}`;
+      if (name && !seenInst.has(key)) {
+        seenInst.add(key);
+        result.instruments.push({ instrumentName: name, serialNumber: serial, certificateNo: 'NA', expiryDate: due, calibrationDue: due });
+      }
+    }
+
     return result;
   }
 
