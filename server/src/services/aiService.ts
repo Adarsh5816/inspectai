@@ -197,9 +197,10 @@ export class AIService {
       ? `You are a Principal QA/QC Third-Party Inspection Engineer analyzing a Request For Inspection (RFI) / Inspection Notification document.
 Extract all structured data into a valid JSON object matching this schema:
 {
-  "rfiNumber": "string (Official RFI or Inspection Notification number, e.g. RFI-P30350-P-AiP5-12-IC15-003-069 or NOI-...)",
-  "client": "string (Operating Company / End Client e.g. ADNOC, ADNOC OFFSHORE, ADNOC ONSHORE)",
+  "rfiNumber": "string (Official RFI or Inspection Notification number, e.g. P5-DBN-608200-PAB198-FSL-0086, RFI-P30350-..., NOI-...)",
+  "client": "string (Operating Company / Client named in the Notification verbatim e.g. ADNOC GAS, ADNOC OFFSHORE, Takreer — empty if absent)",
   "contractor": "string (EPC Contractor e.g. CPECC, NMDC, NPCC, Archirodon)",
+  "inspectionAgency": "string (Third-party Inspection Agency / TPI body named in this Notification call e.g. KTI, TUV, SGS, BV, OCA Global — empty string if not stated)",
   "vendor": "string (Manufacturer / Supplier ONLY — never return '& Location' or form labels)",
   "subVendor": "string (Sub-vendor or test laboratory name if listed, otherwise empty string)",
   "poNumber": "string (Contractor PO No or Customer PO No)",

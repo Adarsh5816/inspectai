@@ -1452,11 +1452,21 @@ export class ReportService {
     }
     const effectiveProjectName = project.projectName || rfiExtracted.projectName || itpExtracted.projectName || '';
 
-    const baseClient = String(project.customerName || '').trim();
-    const docClient = String(rfiExtracted.clientName || rfiExtracted.customerName || itpExtracted.clientName || itpExtracted.customerName || '').trim();
-    const effectiveClient = (baseClient && docClient && docClient.toLowerCase().startsWith(baseClient.toLowerCase()) && docClient.length > baseClient.length)
-      ? docClient
-      : (baseClient || docClient || '');
+    const inspInputClient = String((inspection as any).clientName || (inspection as any).customerName || '').trim();
+    const baseClient = String(project.customerName || '').replace(/^Not\s*specified$/i, '').trim();
+    const rfiClient = String(rfiExtracted.clientName || rfiExtracted.customerName || '').trim();
+    const itpClient = String(itpExtracted.clientName || itpExtracted.customerName || '').trim();
+    const resolveClient = (): string => {
+      if (inspInputClient) return inspInputClient;
+      if (rfiClient) {
+        if (baseClient && baseClient.toLowerCase().startsWith(rfiClient.toLowerCase()) && baseClient.length > rfiClient.length) {
+          return baseClient; // User input refined the doc client (e.g. "ADNOC GAS" vs "ADNOC")
+        }
+        return rfiClient; // Pull per-call Client directly from Notification when present
+      }
+      return baseClient || itpClient || '';
+    };
+    const effectiveClient = resolveClient();
     if (effectiveClient && effectiveClient !== project.customerName) {
       (project as any).customerName = effectiveClient;
     }
@@ -2527,7 +2537,15 @@ export class ReportService {
         const hsseParaText = /Found\s+satisfactory/i.test(hsseHeadingPara.replace(/<[^>]+>/g, ' '))
           ? hsseText.replace(/^Found\s+satisfactory\.?\s*/i, '')
           : hsseText;
-        const tpiPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml((inspection as any).tpiAuthority || 'NA (Inspected by Wood / OCA Global TPI)')}</w:t></w:r></w:p>`;
+        const resolvedAgency = String(
+          (inspection as any).inspectionAgency ||
+          rfiExtracted.inspectionAgency ||
+          itpExtracted.inspectionAgency ||
+          inspection.inspector?.organization ||
+          ''
+        ).trim();
+        const defaultTpi = resolvedAgency ? `NA (Inspected by ${resolvedAgency})` : 'NA';
+        const tpiPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml((inspection as any).tpiAuthority || defaultTpi)}</w:t></w:r></w:p>`;
         const attPara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(attText)}</w:t></w:r></w:p>`;
         const hssePara = `<w:p><w:pPr><w:ind w:left="567"/><w:spacing w:after="60" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(hsseParaText)}</w:t></w:r></w:p>`;
         docXml = this.insertParagraphsBetweenHeadings(docXml, /T\.P\.I\.\s+OR\s+STATUTORY/i, /ATTACHMENTS/i, tpiPara, sec9MinIdx);
@@ -2737,10 +2755,17 @@ export class ReportService {
             return [nameVal, titleVal, org, contact];
           }).filter((row: string[]) => row.some(c => c.trim().length > 0));
           if (attRowsData.length === 0 && inspection.inspector?.fullName) {
+            const fallbackOrg = String(
+              (inspection as any).inspectionAgency ||
+              rfiExtracted.inspectionAgency ||
+              itpExtracted.inspectionAgency ||
+              inspection.inspector.organization ||
+              ''
+            ).trim();
             attRowsData.push([
               String(inspection.inspector.fullName),
               'Inspection Engineer',
-              String(inspection.inspector.organization || 'KTI'),
+              fallbackOrg || 'NA',
               String((inspection.inspector as any).phone || (inspection.inspector as any).email || 'NA'),
             ]);
           }
@@ -4760,11 +4785,14 @@ export class ReportService {
       itpExtracted.projectNumber ||
       project.projectName ||
       '';
-    const baseProjClient = String(project.customerName || '').trim();
-    const extractedClient = String(rfiExtracted.clientName || rfiExtracted.customerName || itpExtracted.clientName || itpExtracted.customerName || '').trim();
-    const effectiveClientName = (baseProjClient && extractedClient && extractedClient.toLowerCase().startsWith(baseProjClient.toLowerCase()) && extractedClient.length > baseProjClient.length)
-      ? extractedClient
-      : (baseProjClient || extractedClient || '');
+    const inspInputClient = String((inspection as any).clientName || (inspection as any).customerName || '').trim();
+    const baseProjClient = String(project.customerName || '').replace(/^Not\s*specified$/i, '').trim();
+    const rfiClient = String(rfiExtracted.clientName || rfiExtracted.customerName || '').trim();
+    const itpClient = String(itpExtracted.clientName || itpExtracted.customerName || '').trim();
+    const effectiveClientName = inspInputClient
+      || (rfiClient
+        ? ((baseProjClient && baseProjClient.toLowerCase().startsWith(rfiClient.toLowerCase()) && baseProjClient.length > rfiClient.length) ? baseProjClient : rfiClient)
+        : (baseProjClient || itpClient || ''));
     const equipmentDesc = inspection.materialDescription ||
       rfiExtracted.materialDescription ||
       itpExtracted.materialDescription ||
@@ -4801,7 +4829,13 @@ export class ReportService {
       : (rawSuppAddr || inspectionLocation);
     const subOrderNo = rfiExtracted.subOrderNo || 'NA';
     const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted.inspectorName || '';
-    const inspectionAgency = inspection.inspector?.organization || (inspection as any).inspectionAgency || rfiExtracted.inspectionAgency || 'KTI';
+    const inspectionAgency = String(
+      (inspection as any).inspectionAgency ||
+      rfiExtracted.inspectionAgency ||
+      itpExtracted.inspectionAgency ||
+      inspection.inspector?.organization ||
+      ''
+    ).trim();
     const stageActs = (attendedActivities && attendedActivities.length > 0) ? attendedActivities : (inspection.activities || []);
     const stageInspection = stageActs.length > 0
       ? stageActs.map((a: any) => a.activityName).filter(Boolean).slice(0, 2).join(' / ')

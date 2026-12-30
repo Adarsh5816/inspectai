@@ -413,6 +413,7 @@ export class DocumentService {
     }
     if (aiExtracted.location && !merged.inspectionLocation) merged.inspectionLocation = aiExtracted.location;
     if (aiExtracted.contactPerson && !merged.contactPerson) merged.contactPerson = aiExtracted.contactPerson;
+    if (aiExtracted.inspectionAgency && !merged.inspectionAgency) merged.inspectionAgency = aiExtracted.inspectionAgency;
 
     // ITP & RFI numbers
     if (aiExtracted.itpNumber && !merged.itpReference) merged.itpReference = aiExtracted.itpNumber;
@@ -457,12 +458,15 @@ export class DocumentService {
                       cleanText.match(/\b(P\d{4,6}[A-Z]?)\b/);
     if (projMatch) result.projectNumber = projMatch[1].trim();
 
-    // 3. Client / Operating Company Name (e.g. ADNOC, ADNOC OFFSHORE, ADNOC ONSHORE, ARAMCO)
-    const clientMatch = cleanText.match(/(ADNOC\s*(?:OFFSHORE|ONSHORE|GAS|SOUR\s*GAS)?)/i) ||
-                        cleanText.match(/(?:Client|Company)\s*[:\-\s]+\s*([A-Za-z0-9\s&()\-]+?)(?=\s+Contractor|\s+Vendor|,|\r|\n|$)/i);
-    if (clientMatch) {
-      result.clientName = (clientMatch[1] || clientMatch[0]).trim();
-      result.customerName = result.clientName;
+    // 3. Client / Operating Company Name: check explicit Client / End User label first, then well-known operator names
+    const explicitClientMatch = cleanText.match(/(?:End\s*Client|Operating\s*Company|Client|Company)\s*[:\-–]\s*([A-Za-z0-9\s&().,\-]+?)(?=\s+(?:EPC\s*)?Contractor|\s+Vendor|\s+Project|\s+PO\s*No|\s+RFI|\s+NOI|,|\r|\n|$)/i);
+    const opClientMatch = cleanText.match(/\b(ADNOC\s*(?:GAS|OFFSHORE|ONSHORE|SOUR\s*GAS|REFINING)?)\b/i);
+    const pickedClient = (explicitClientMatch && explicitClientMatch[1] && !/^(Name|Address|Details|N\/?A|TBD)$/i.test(explicitClientMatch[1].trim()))
+      ? explicitClientMatch[1].replace(/\s+/g, ' ').trim()
+      : (opClientMatch ? (opClientMatch[1] || opClientMatch[0]).replace(/\s+/g, ' ').trim() : '');
+    if (pickedClient) {
+      result.clientName = pickedClient;
+      result.customerName = pickedClient;
     }
 
     // 4. Contractor Name (e.g. CPECC, NMDC, NPCC, Archirodon, Petrofac, Technip)
@@ -471,6 +475,15 @@ export class DocumentService {
     if (contractorMatch) {
       result.contractorName = (contractorMatch[1] || contractorMatch[0]).trim();
       result.epcContractor = result.contractorName;
+    }
+
+    // 4b. Inspection Agency / TPI Agency stated in the Notification (depends on the call — never hardcoded)
+    const agencyMatch = cleanText.match(/(?:Inspection\s*Agency|TPI(?:A)?\s*(?:Agency|Company|Name|Body)?|Third[\s-]*Party\s*(?:Inspection)?\s*Agency|Inspection\s*Body)\s*[:\-–]\s*([A-Za-z0-9\s&().,\/\-]{2,80}?)(?=\s+(?:Notification|RFI|NOI|Date|Stage|Inspector)|\r|\n|$)/i);
+    if (agencyMatch && agencyMatch[1]) {
+      const candAgency = agencyMatch[1].replace(/\s+/g, ' ').trim();
+      if (candAgency && !/^(Details|Name|N\/?A|TBD)$/i.test(candAgency)) {
+        result.inspectionAgency = candAgency;
+      }
     }
 
     // 5. RFI / Notification number: matches "P5-DBN-...", "RFI-...", "NOI-...", "NOI - P5-DBN-...", etc.
