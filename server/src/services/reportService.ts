@@ -1452,6 +1452,30 @@ export class ReportService {
     }
     const effectiveProjectName = project.projectName || rfiExtracted.projectName || itpExtracted.projectName || '';
 
+    const baseClient = String(project.customerName || '').trim();
+    const docClient = String(rfiExtracted.clientName || rfiExtracted.customerName || itpExtracted.clientName || itpExtracted.customerName || '').trim();
+    const effectiveClient = (baseClient && docClient && docClient.toLowerCase().startsWith(baseClient.toLowerCase()) && docClient.length > baseClient.length)
+      ? docClient
+      : (baseClient || docClient || '');
+    if (effectiveClient && effectiveClient !== project.customerName) {
+      (project as any).customerName = effectiveClient;
+    }
+
+    const rfiFileNotif = String((inspection as any).rfiDocument?.originalFilename || '')
+      .replace(/\.[^.]+$/, '')
+      .replace(/^(?:NOI|RFI|Notification)\s*[-_:.\s]+/i, '')
+      .trim();
+    if (!(inspection as any).notificationNo) {
+      const autoNotif = (inspection as any).noiNumber ||
+        (inspection as any).rfiReference ||
+        (inspection as any).rfiNumber ||
+        rfiExtracted.notificationNo ||
+        rfiExtracted.rfiNumber ||
+        (rfiFileNotif.length >= 6 ? rfiFileNotif : '') ||
+        (/P5[-.]?DBN|RFI|NOI/i.test(inspection.reportNumber || '') ? String(inspection.reportNumber).replace(/^IR[-.\s]+/i, '').trim() : '');
+      if (autoNotif) (inspection as any).notificationNo = autoNotif;
+    }
+
     const isFlashReport = (tplName || '').toLowerCase().includes('flash') ||
       docXml.includes('Items Inspected / Activities / Results') ||
       docXml.includes('Flash Report No');
@@ -4715,10 +4739,18 @@ export class ReportService {
     const rows = this.extractDirectChildRows(tblXml);
     if (rows.length < 10) return docXml;
 
+    const rfiFilenameNotif = String((inspection as any).rfiDocument?.originalFilename || '')
+      .replace(/\.[^.]+$/, '')
+      .replace(/^(?:NOI|RFI|Notification)\s*[-_:.\s]+/i, '')
+      .trim();
     const effectiveNotificationNo = (inspection as any).notificationNo ||
       (inspection as any).noiNumber ||
+      (inspection as any).rfiReference ||
+      (inspection as any).rfiNumber ||
       rfiExtracted.notificationNo ||
       rfiExtracted.rfiNumber ||
+      (rfiFilenameNotif.length >= 6 ? rfiFilenameNotif : '') ||
+      (/P5[-.]?DBN|RFI|NOI/i.test(inspection.reportNumber || '') ? String(inspection.reportNumber).replace(/^IR[-.\s]+/i, '').trim() : '') ||
       '';
     const effectiveReportNo = (inspection.reportNumber && inspection.reportNumber !== '001')
       ? inspection.reportNumber
@@ -4728,12 +4760,11 @@ export class ReportService {
       itpExtracted.projectNumber ||
       project.projectName ||
       '';
-    const effectiveClientName = project.customerName ||
-      rfiExtracted.clientName ||
-      rfiExtracted.customerName ||
-      itpExtracted.clientName ||
-      itpExtracted.customerName ||
-      '';
+    const baseProjClient = String(project.customerName || '').trim();
+    const extractedClient = String(rfiExtracted.clientName || rfiExtracted.customerName || itpExtracted.clientName || itpExtracted.customerName || '').trim();
+    const effectiveClientName = (baseProjClient && extractedClient && extractedClient.toLowerCase().startsWith(baseProjClient.toLowerCase()) && extractedClient.length > baseProjClient.length)
+      ? extractedClient
+      : (baseProjClient || extractedClient || '');
     const equipmentDesc = inspection.materialDescription ||
       rfiExtracted.materialDescription ||
       itpExtracted.materialDescription ||
@@ -4761,11 +4792,16 @@ export class ReportService {
     }
     const effectiveSubVendor = (project as any).subSupplierName || rfiExtracted.subVendor || 'NA';
     const orderDate = rfiExtracted.orderDate || '';
-    const addressForOrder = project.supplierAddress || rfiExtracted.supplierAddress || inspection.location || '';
+    const rawInspLoc = String(inspection.location || rfiExtracted.inspectionLocation || '').trim();
+    const rawSuppAddr = String(project.supplierAddress || rfiExtracted.supplierAddress || '').trim();
+    const inspectionLocation = rawInspLoc || rawSuppAddr;
+    // If supplierAddress is merely a truncated prefix of inspectionLocation, use the full address instead of clipping mid-street
+    const addressForOrder = (rawSuppAddr && inspectionLocation && inspectionLocation.toLowerCase().startsWith(rawSuppAddr.toLowerCase()) && inspectionLocation.length > rawSuppAddr.length)
+      ? inspectionLocation
+      : (rawSuppAddr || inspectionLocation);
     const subOrderNo = rfiExtracted.subOrderNo || 'NA';
-    const inspectionLocation = inspection.location || rfiExtracted.inspectionLocation || project.supplierAddress || '';
     const inspectorName = inspection.inspector?.fullName || (inspection as any).inspectorName || rfiExtracted.inspectorName || '';
-    const inspectionAgency = inspection.inspector?.organization || (inspection as any).inspectionAgency || rfiExtracted.inspectionAgency || '';
+    const inspectionAgency = inspection.inspector?.organization || (inspection as any).inspectionAgency || rfiExtracted.inspectionAgency || 'KTI';
     const stageActs = (attendedActivities && attendedActivities.length > 0) ? attendedActivities : (inspection.activities || []);
     const stageInspection = stageActs.length > 0
       ? stageActs.map((a: any) => a.activityName).filter(Boolean).slice(0, 2).join(' / ')

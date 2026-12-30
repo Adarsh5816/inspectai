@@ -473,15 +473,19 @@ export class DocumentService {
       result.epcContractor = result.contractorName;
     }
 
-    // 5. RFI / Notification number: matches "Notification No: NOI-...", "RFI No: ...", "RFI-P30350...", etc.
-    const explicitRfi = cleanText.match(/\b(RFI-[A-Za-z0-9\-_]+)\b/i) ||
-                        cleanText.match(/\b(NOI-[A-Za-z0-9\-_]+)\b/i);
+    // 5. RFI / Notification number: matches "P5-DBN-...", "RFI-...", "NOI-...", "NOI - P5-DBN-...", etc.
+    const explicitRfi = cleanText.match(/\b(P5[-.]DBN[-.][A-Za-z0-9.\-_]+)\b/i) ||
+                        cleanText.match(/\b(RFI-[A-Za-z0-9\-_]+)\b/i) ||
+                        cleanText.match(/\b(NOI-[A-Za-z0-9\-_]+)\b/i) ||
+                        cleanText.match(/(?:NOI|Notification|RFI)\s*(?:No\.?|Number|#)?\s*[:\-–]\s*([A-Z0-9][A-Za-z0-9.\-_\/]{4,})/i);
     if (explicitRfi) {
       result.rfiNumber = explicitRfi[1].trim();
+      result.notificationNo = explicitRfi[1].trim();
     } else {
       const notifMatch = cleanText.match(/(?:Notification|NOI|RFI)\s*(?:No|Number|#)?[.:,\s]*\s*([A-Za-z0-9\-_\s/]+?)(?=\s+Rev|\s+Equipment|\s+Materials|,|\n\s*\n|$)/i);
       if (notifMatch) {
         result.rfiNumber = notifMatch[1].replace(/[\r\n\t]+/g, ' ').trim();
+        result.notificationNo = result.rfiNumber;
       }
     }
 
