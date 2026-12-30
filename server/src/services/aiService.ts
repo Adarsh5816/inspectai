@@ -224,7 +224,7 @@ Extract all structured data into a valid JSON object matching this schema:
     {
       "itemNo": "string",
       "tagNo": "string",
-      "description": "string",
+      "description": "string (Full verbatim item description including dimensions e.g. OD x ID x Length, size, rating, material grade — never summarize to one word)",
       "quantity": "number or string"
     }
   ]
@@ -306,7 +306,7 @@ Extract ONLY factual data explicitly stated in the text into a valid JSON object
     {
       "itemNo": "string",
       "tagNo": "string (Tag No., Heat No., or Specimen ID)",
-      "description": "string (Component, material grade, or test specimen description)",
+      "description": "string (Full component, dimensions OD x ID x Length, material grade, or test specimen description verbatim)",
       "quantity": "number or string"
     }
   ],
